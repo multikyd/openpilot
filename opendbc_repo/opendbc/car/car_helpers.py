@@ -8,11 +8,11 @@ from opendbc.car.structs import CarParams, CarParamsT
 from opendbc.car.fingerprints import eliminate_incompatible_cars, all_legacy_fingerprint_cars
 from opendbc.car.fw_versions import ObdCallback, get_fw_versions_ordered, get_present_ecus, match_fw_to_car
 from opendbc.car.mock.values import CAR as MOCK
-from opendbc.car.values import BRANDS
+from opendbc.car.values import BRANDS, PLATFORMS
 from opendbc.car.vin import get_vin, is_valid_vin, VIN_UNKNOWN
 
+# KYD: Manual vehicle selection and CAN fingerprint storage use openpilot Params.
 from openpilot.common.params import Params
-
 
 FRAME_FINGERPRINT = 100  # 1s
 
@@ -148,53 +148,48 @@ def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_mu
                 "cached": cached, "fw_count": len(car_fw), "ecu_responses": list(ecu_rx_addrs), "vin_rx_addr": vin_rx_addr,
                 "vin_rx_bus": vin_rx_bus, "fingerprints": repr(finger), "fw_query_time": fw_query_time})
 
-  if Params().get("CarName", return_default=True):
-    car_fingerprint = Params().get("CarName", return_default=True).rstrip('\n')
-
   return car_fingerprint, finger, vin, car_fw, source, exact_match
+
+
+# KYD: Resolve a registered platform ID or a unique display name across all brands.
+def _resolve_manual_car(name: str) -> str | None:
+  if name in interfaces:
+    return name
+
+  matches = [platform_id for platform_id, platform in PLATFORMS.items()
+             if platform_id in interfaces and any(doc.name == name for doc in platform.config.car_docs)]
+  return matches[0] if len(matches) == 1 else None
+
+
+# KYD: Hyundai CarState reads FingerPrints during construction to detect available CAN messages.
+def _store_can_fingerprints(params: Params, fingerprints: dict[int, dict[int, int]]) -> None:
+  try:
+    params.put("FingerPrints", str(fingerprints), block=True)
+  except Exception:
+    carlog.exception("Failed to store KYD CAN fingerprints")
 
 
 def get_car(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_multiplexing: ObdCallback, alpha_long_allowed: bool,
             is_release: bool, cached_params: CarParamsT | None = None):
   candidate, fingerprints, vin, car_fw, source, exact_match = fingerprint(can_recv, can_send, set_obd_multiplexing, cached_params)
 
+  # KYD: Apply a valid manual selection once; a stale setting leaves detection intact.
+  params = Params()
+  selected_car = (params.get("CarName", return_default=True) or "").strip()
+  if selected_car:
+    manual_car = _resolve_manual_car(selected_car)
+    if manual_car is not None:
+      candidate = manual_car
+    else:
+      carlog.warning("Ignoring unknown or ambiguous KYD CarName: %r", selected_car)
+
   if candidate is None:
     carlog.error({"event": "car doesn't match any fingerprints", "fingerprints": repr(fingerprints)})
     candidate = "MOCK"
 
-  selected_car = Params().get("CarName", return_default=True)
-  if selected_car:
-    def find_car(name: str):
-      from opendbc.car.hyundai.values import CAR as HYUNDAI
-      from opendbc.car.gm.values import CAR as GM
-      from opendbc.car.toyota.values import CAR as TOYOTA
-      from opendbc.car.mazda.values import CAR as MAZDA
-      for platform in GM:
-        for doc in platform.config.car_docs:
-          if name == doc.name:
-            return platform
-      for platform in TOYOTA:
-        for doc in platform.config.car_docs:
-          if name == doc.name:
-            return platform
-      for platform in HYUNDAI:
-        for doc in platform.config.car_docs:
-          if name == doc.name:
-            return platform
-      for platform in MAZDA:
-        for doc in platform.config.car_docs:
-          if name == doc.name:
-            return platform
-      return None
-    found_car = find_car(selected_car)
-    if found_car is not None:
-      candidate = found_car
-
+  # KYD: Persist CAN diagnostics before the interface initializes CarState.
   print(f"SelectedCar = {candidate}")
-  try:
-    Params().put("FingerPrints", str(fingerprints))
-  except:
-    pass
+  _store_can_fingerprints(params, fingerprints)
   CarInterface = interfaces[candidate]
   CP: CarParams = CarInterface.get_params(candidate, fingerprints, car_fw, alpha_long_allowed, is_release, docs=False)
   CP.carVin = vin
@@ -202,7 +197,8 @@ def get_car(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_multip
   CP.fingerprintSource = source
   CP.fuzzyFingerprint = not exact_match
 
-  print("Kisa GitBranch = {}, {}".format(Params().get("GitBranch"), Params().get("GitCommitDate")))
+  # KYD: Keep the selected branch and commit date in the startup diagnostics.
+  print(f"Kisa GitBranch = {params.get('GitBranch')}, {params.get('GitCommitDate')}")
 
   return interfaces[CP.carFingerprint](CP)
 

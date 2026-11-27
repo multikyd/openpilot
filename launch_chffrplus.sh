@@ -68,8 +68,6 @@ function agnos_init {
     cp -f /data/openpilot/openpilot/selfdrive/assets/addon/key/GithubSshKeys_legacy /data/params/d/GithubSshKeys
     chmod 600 /data/params/d/GithubSshKeys
   fi
-
-  cat /data/openpilot/opendbc_repo/opendbc/car/hyundai/values.py | grep ' = Hyundai' | awk '{print $1}' > /data/params/d/CarList
 }
 
 function launch {

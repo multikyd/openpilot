@@ -1092,6 +1092,12 @@ def param_get():
     if not key:
         return jsonify({"error": "missing param name"}), 400
 
+    # KYD: Serve one live catalog to both flat-list and categorized KisaAgent versions.
+    if key == "CarList":
+        from openpilot.selfdrive.kisapilot.car_catalog import car_catalog
+        value, categories = car_catalog()
+        return jsonify({"param": key, "value": value, "value_type": "STRING", "categories": categories})
+
     value, value_type = get_param_value(key)
 
     return jsonify({
