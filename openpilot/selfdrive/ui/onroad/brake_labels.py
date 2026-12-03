@@ -7,6 +7,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 
+# KYD: Write opt-in brake-light labels and cropped samples off the render thread.
 class BrakeLabelWriter:
   def __init__(self, directory='/data/brake_labels'):
     self.directory = Path(directory)

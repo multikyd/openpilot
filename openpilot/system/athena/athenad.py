@@ -168,6 +168,7 @@ class AbortTransferException(Exception):
   pass
 
 
+# KYD: Keep the existing upload queue shared by reconnecting Athena sessions.
 class UploadQueueCache:
 
   @staticmethod
@@ -190,6 +191,7 @@ class UploadQueueCache:
       cloudlog.exception("athena.UploadQueueCache.cache.exception")
 
 
+# KYD: Keep the session thread lifecycle paired with the local Athena tests.
 def handle_long_poll(ws: WebSocket, exit_event: threading.Event | None) -> None:
   end_event = threading.Event()
 
@@ -409,6 +411,7 @@ def listDataDirectory(prefix='') -> list[str]:
   return scan_dir(Paths.log_root(), prefix)
 
 
+# KYD: Keep clip requests in the in-process worker queue.
 class VideoClips:
   @dataclass
   class Clip:

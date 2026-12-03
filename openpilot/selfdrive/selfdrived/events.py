@@ -487,7 +487,7 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
       "BRAKE!",
       "Emergency Braking: Risk of Collision",
       AlertStatus.critical, AlertSize.full,
-      Priority.HIGHEST, VisualAlert.fcw, AudibleAlert.stopStop, 2.),
+      Priority.HIGHEST, VisualAlert.fcw, AudibleAlert.urgentStopCue, 2.),
     ET.NO_ENTRY: NoEntryAlert("AEB: Risk of Collision"),
   },
 
@@ -496,7 +496,7 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
       "BRAKE!",
       "Stock AEB: Risk of Collision",
       AlertStatus.critical, AlertSize.full,
-      Priority.HIGHEST, VisualAlert.fcw, AudibleAlert.stopStop, 2.),
+      Priority.HIGHEST, VisualAlert.fcw, AudibleAlert.urgentStopCue, 2.),
     ET.NO_ENTRY: NoEntryAlert("Stock AEB: Risk of Collision"),
   },
 
@@ -509,7 +509,7 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
       "BRAKE!",
       "Risk of Collision",
       AlertStatus.critical, AlertSize.full,
-      Priority.HIGHEST, VisualAlert.fcw, AudibleAlert.stopStop, 2.),
+      Priority.HIGHEST, VisualAlert.fcw, AudibleAlert.urgentStopCue, 2.),
   },
 
   EventName.ldw: {
@@ -619,7 +619,7 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
       "Car Detected in Blindspot",
       "",
       AlertStatus.userPrompt, AlertSize.none,
-      Priority.LOW, VisualAlert.none, AudibleAlert.bsdWarning, .1),
+      Priority.LOW, VisualAlert.none, AudibleAlert.blindZoneCaution, .1),
   },
 
   EventName.laneChange: {
@@ -967,7 +967,7 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
       "Reverse\nGear",
       "",
       AlertStatus.normal, AlertSize.none,
-      Priority.LOWEST, VisualAlert.none, AudibleAlert.reverseGear, .2, creation_delay=0.5),
+      Priority.LOWEST, VisualAlert.none, AudibleAlert.reverseSelectedCue, .2, creation_delay=0.5),
     ET.SOFT_DISABLE: SoftDisableAlert("Reverse Gear"),
     ET.NO_ENTRY: NoEntryAlert("Reverse Gear"),
   },
@@ -1046,12 +1046,12 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
       Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
   },
   EventName.trafficStopping: {
-    ET.WARNING: EngagementAlert(AudibleAlert.stopping),
+    ET.WARNING: EngagementAlert(AudibleAlert.stopApproachCue),
     #ET.WARNING: Alert(
     #  "신호 감속정지중입니다.",
     #  "",
     #  AlertStatus.normal, AlertSize.small,
-    #  Priority.LOW, VisualAlert.none, AudibleAlert.stopping, 3.),
+    #  Priority.LOW, VisualAlert.none, AudibleAlert.stopApproachCue, 3.),
   },
   EventName.bumpApproaching: {
     ET.PERMANENT: Alert("", "", AlertStatus.normal, AlertSize.none,
@@ -1081,25 +1081,25 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
      ET.WARNING: EngagementAlert(AudibleAlert.refuse),
   },
   EventName.stopStop: {
-     ET.WARNING: EngagementAlert(AudibleAlert.stopStop),
+     ET.WARNING: EngagementAlert(AudibleAlert.urgentStopCue),
   },
   EventName.audioLaneChange: {
-     ET.WARNING: EngagementAlert(AudibleAlert.laneChange),
+     ET.WARNING: EngagementAlert(AudibleAlert.laneManeuverCue),
   },
   EventName.trafficSignGreen: {
-    ET.WARNING: EngagementAlert(AudibleAlert.trafficSignGreen),
+    ET.WARNING: EngagementAlert(AudibleAlert.signalProceed),
     #ET.WARNING: Alert(
     #  "출발합니다.",
     #  "",
     #  AlertStatus.normal, AlertSize.small,
-    #  Priority.LOW, VisualAlert.none, AudibleAlert.trafficSignGreen, 3.),
+    #  Priority.LOW, VisualAlert.none, AudibleAlert.signalProceed, 3.),
   },
   EventName.trafficSignChanged: {
     ET.WARNING: Alert(
       "신호가바뀌었어요.",
       "",
       AlertStatus.normal, AlertSize.small,
-      Priority.LOW, VisualAlert.none, AudibleAlert.trafficSignChanged, 1.),
+      Priority.LOW, VisualAlert.none, AudibleAlert.signalPhaseUpdate, 1.),
   },
   EventName.turningLeft: {
     ET.WARNING: Alert(
@@ -1187,7 +1187,7 @@ if HARDWARE.get_device_type() == 'mici':
         "Reverse\nGear",
         "",
         AlertStatus.normal, AlertSize.none,
-        Priority.LOWEST, VisualAlert.none, AudibleAlert.reverseGear, .2, creation_delay=0.5),
+        Priority.LOWEST, VisualAlert.none, AudibleAlert.reverseSelectedCue, .2, creation_delay=0.5),
       ET.SOFT_DISABLE: SoftDisableAlert("Reverse Gear"),
       ET.NO_ENTRY: NoEntryAlert("Reverse Gear"),
     },

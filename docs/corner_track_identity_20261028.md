@@ -4,7 +4,7 @@
 
 ## 변경
 
-ajouatom/openpilot 로컬604bc0a2의 0x235 계열 OBJ_OBJECT_ID/OBJ_AGE, 근접 중복 정리 및 슬롯 변경 추적 방식을 참고해 이식했습니다. DBC 필드만 추가한 것이 아니라 RadarInterface → 기존 MyTrack 가속도/횡속도 필터 → RadarD 측면·끼어들기 후보 → CutInAnticipation의 이력이 같은 ID를 사용하도록 연결했습니다.
+ajouatom/openpilot 로컬604bc0a2의 0x235 계열 OBJ_OBJECT_ID/OBJ_AGE, 근접 중복 정리 및 슬롯 변경 추적 방식을 참고해 이식했습니다. DBC 필드만 추가한 것이 아니라 RadarInterface → 기존 RadarTrackFilter 가속도/횡속도 필터 → RadarD 측면·끼어들기 후보 → CutInAnticipation의 이력이 같은 ID를 사용하도록 연결했습니다.
 
 - 32바이트 0x235~0x248에 객체 ID/관측 누적값 정의를 추가합니다. 기존 품질·위치 유효성 조건은 유지합니다.
 - 가까운 동일 ID 관측이 두 슬롯에 겹칠 때 오래 관측된/품질 좋은 하나를 선택합니다. 멀리 떨어진 동일 ID는 합치지 않습니다.
@@ -49,7 +49,7 @@ D:/9999.KYD/realdata/test1/00000037--aecba9c886--8, 전체480.24초/영상0.24�
 
 - 관련45개 테스트 통과: 슬롯 변경/객체 교체/동일 ID의 서로 다른 물체/중복/age 포화·초기화/불연속·누락·브랜드 구분, 실제 필터의 이력 유지, 끼어들기 확인과 완만한 상한 변화, 짧은 누락 회복 지연, 수동·stale 초기화, 강한 제동 우선 등입니다.
 - 확대118개 검사:117개 통과, 우회전 복귀 통합 검사 test_signal_stop_pedal_and_eco_gates의 accel_cap 항목1개 실패. 이번에 변경하지 않은 longitudinal_planner.py가 HEAD와 동일하며 HEAD 내용을 읽도록 한 검사에서도 같은 실패를 재현했습니다. 관련 없는 실패를 숨기거나 기준을 변경하지 않았습니다.
-- 재생은 실제 Python DBC 생성/신호 해석/CANParser(체크섬 포함)/RadarInterface/MyTrack/RadarD/사전 가속 제한 코드를 실행합니다. Windows에서 사용할 수 없는 native Cereal IPC 객체는 속성 객체로 대체하고 외부 타입 import를 분리했습니다. 앞차 출력을 고정한 단순 후보 계산만 수행한 것이 아닙니다.
+- 재생은 실제 Python DBC 생성/신호 해석/CANParser(체크섬 포함)/RadarInterface/RadarTrackFilter/RadarD/사전 가속 제한 코드를 실행합니다. Windows에서 사용할 수 없는 native Cereal IPC 객체는 속성 객체로 대체하고 외부 타입 import를 분리했습니다. 앞차 출력을 고정한 단순 후보 계산만 수행한 것이 아닙니다.
 - 기존/수정 모두 동일한 기록 CAN·모델·속도·페달·방향지시등을 입력했습니다. 인터페이스0.05초, radarDelay0을 사용했습니다. IPC all_checks는 모사했으며 네이티브 실행·실제 통신 시간/부하를 검증하지 않았습니다.
 - 사전 제어 입력 비교는 공통 normal_accel1.0m/s², 기록 aEgo를 기준으로 했습니다. 실제 플래너의 모든 내비·신호 조건과 a_desired를 다시 실행한 것이 아니고, MPC 최적화기·실제 차량의 폐루프 가감속을 재계산하지 않았습니다. 표의 시간/상한은 실제 actuation의 개선 보장이 아닙니다.
 - C4에 적용한 뒤 추적·끼어들기 로그와 실제 가감속/승차감을 추가 확인해야 합니다. 기존 앞차의 강한 제동을 부드럽게 만들기 위해 늦추는 변경은 하지 않았습니다.

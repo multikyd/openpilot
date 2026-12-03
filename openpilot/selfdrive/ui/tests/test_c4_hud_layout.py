@@ -32,6 +32,24 @@ def drawing_class(state, ray, name="HudRenderer"):
 
 
 class LayoutTest(unittest.TestCase):
+  def test_onroad_hud_texture_assets_exist(self):
+    for filename in ("hud_renderer.py", "long_indicator.py"):
+      source = ROOT / "mici/onroad" / filename
+      for call in ast.walk(ast.parse(source.read_text(encoding="utf-8-sig"))):
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute) or not call.args:
+          continue
+        asset = call.args[0]
+        if not isinstance(asset, ast.Constant) or not isinstance(asset.value, str):
+          continue
+        if call.func.attr == "texture":
+          path = asset.value
+        elif filename == "long_indicator.py" and call.func.attr == "_texture":
+          path = f"icons_mici/longitudinal/{asset.value}.png"
+        else:
+          continue
+        with self.subTest(path=path):
+          self.assertTrue((ROOT.parent / "assets" / path).is_file(), path)
+
   def test_shared_center_and_clearance(self):
     for x,y in ((0,0),(15,25)):
       car=layout.left_car_box(x,y)

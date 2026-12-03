@@ -57,22 +57,23 @@ sound_list: dict[int, tuple[str, int | None, float]] = {
   CRITICAL_MAX: ("critical_max.wav", None, MAX_VOLUME),
   DM_CRITICAL_MAX: ("dm_critical_max.wav", None, MAX_VOLUME),
 
-  AudibleAlert.trafficSignGreen: ("traffic_sign_green.wav", 1, MAX_VOLUME),
-  AudibleAlert.trafficSignChanged: ("traffic_sign_changed.wav", 1, MAX_VOLUME),
-  AudibleAlert.bsdWarning: ("audio_car_watchout.wav", None, MAX_VOLUME),
-  AudibleAlert.laneChange: ("audio_lane_change.wav", None, MAX_VOLUME),
-  AudibleAlert.stopStop: ("audio_stopstop.wav", None, MAX_VOLUME),
-  AudibleAlert.stopping: ("audio_stopping.wav", 1, MAX_VOLUME),
-  AudibleAlert.autoHold: ("audio_auto_hold.wav", None, MAX_VOLUME),
-  AudibleAlert.speedDown:  ("audio_speed_down.wav", None, MAX_VOLUME),
-  AudibleAlert.reverseGear: ("reverse_gear.wav", 1, MAX_VOLUME),
+  # KYD: additional driving cues and their packaged audio files.
+  AudibleAlert.signalProceed: ("traffic_sign_green.wav", 1, MAX_VOLUME),
+  AudibleAlert.signalPhaseUpdate: ("traffic_sign_changed.wav", 1, MAX_VOLUME),
+  AudibleAlert.blindZoneCaution: ("blind_zone_warning.wav", None, MAX_VOLUME),
+  AudibleAlert.laneManeuverCue: ("lane_change_prompt.wav", None, MAX_VOLUME),
+  AudibleAlert.urgentStopCue: ("stop_warning.wav", None, MAX_VOLUME),
+  AudibleAlert.stopApproachCue: ("approaching_stop.wav", 1, MAX_VOLUME),
+  AudibleAlert.brakeHoldCue: ("brake_hold.wav", None, MAX_VOLUME),
+  AudibleAlert.speedReductionCue:  ("reduce_speed.wav", None, MAX_VOLUME),
+  AudibleAlert.reverseSelectedCue: ("reverse_gear.wav", 1, MAX_VOLUME),
   AudibleAlert.dingdong: ("dingdong.wav", 1, MAX_VOLUME),
   AudibleAlert.bumpChime: ("bump_ding.wav", 1, MAX_VOLUME),
-  AudibleAlert.signalCoast: ("audio_signal_coast.wav", 1, MAX_VOLUME),
-  AudibleAlert.overtakeReturn: ("audio_overtake_return.wav", 1, MAX_VOLUME),
-  AudibleAlert.overtakeStart: ("audio_overtake_start.wav", 1, MAX_VOLUME),
-  AudibleAlert.tbtBlinkerLeft: ("audio_blinker_left.wav", 1, MAX_VOLUME),
-  AudibleAlert.tbtBlinkerRight: ("audio_blinker_right.wav", 1, MAX_VOLUME),
+  AudibleAlert.signalCoast: ("traffic_signal_coast.wav", 1, MAX_VOLUME),
+  AudibleAlert.overtakeReturn: ("return_lane_cue.wav", 1, MAX_VOLUME),
+  AudibleAlert.overtakeStart: ("passing_lane_cue.wav", 1, MAX_VOLUME),
+  AudibleAlert.tbtBlinkerLeft: ("left_turn_cue.wav", 1, MAX_VOLUME),
+  AudibleAlert.tbtBlinkerRight: ("right_turn_cue.wav", 1, MAX_VOLUME),
 }
 
 # critical alerts ramp up in volume, then switch to their max sound
@@ -94,6 +95,7 @@ def check_selfdrive_timeout_alert(sm):
 
 class Soundd:
   def __init__(self):
+    # KYD: Apply the configured alert-volume percentage to the microphone-based gain.
     self.soundVolumeAdjust = float(Params().get("AlertVolumePct"))/100.
     self.load_sounds()
 
@@ -115,7 +117,7 @@ class Soundd:
 
     # Load all sounds
     for sound in sound_list:
-      filename, play_count, volume = sound_list[sound]
+      filename, _, _ = sound_list[sound]
 
       with wave.open(BASEDIR + "/openpilot/selfdrive/assets/sounds/" + filename, 'r') as wavefile:
         assert wavefile.getnchannels() == 1

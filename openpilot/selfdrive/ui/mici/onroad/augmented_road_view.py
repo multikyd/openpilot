@@ -26,6 +26,10 @@ from openpilot.common.transformations.orientation import rot_from_euler
 from enum import IntEnum
 
 OpState = log.SelfdriveState.OpenpilotState
+VisualAlert = car.CarControl.HUDControl.VisualAlert
+DM_ALERTS = ('driverDistracted2', 'driverDistracted3')
+UNCOLORED_ALERTS = ('brakeHold', 'resumeRequired', 'laneChangeBlocked', 'driverUnresponsive1', 'driverUnresponsive2', 'driverUnresponsive3')
+DM_ICON_LEFT = 16
 CALIBRATED = log.ExtrinsicsCalibration.Status.calibrated
 NARROW_ROAD_CAM = VisionStreamType.VISION_STREAM_NARROW_ROAD
 WIDE_CAM = VisionStreamType.VISION_STREAM_WIDE_ROAD
@@ -236,6 +240,9 @@ class AugmentedRoadView(CameraView):
   def _render(self, rect: rl.Rectangle):
     # KYD UI: render the centered offroad message and clear the last lead.
     if not ui_state.started:
+      self._driver_state_renderer.set_warning(False)
+      self._driver_state_renderer.set_show_under_alerts(False)
+      self._alert_renderer.set_left_text_inset(0)
       self._brake_light_overlay.clear()
       rl.draw_rectangle_rec(rect, rl.BLACK)
       self._offroad_label.render(rect)
@@ -246,7 +253,7 @@ class AugmentedRoadView(CameraView):
     # Update calibration before rendering
     self._update_calibration()
 
-    alert_to_render, not_animating_out = self._alert_renderer.will_render()
+    alert_to_render, animating_out = self._alert_renderer.will_render()
     show_navigation = ui_state.navigation_enabled and ui_state.nav_destination_set and alert_to_render is None
 
     # KYD UI: reserve the right strip whether or not the navigation panel is open.
@@ -280,12 +287,24 @@ class AugmentedRoadView(CameraView):
       self._hud_renderer.set_can_draw_top_icons(alert_to_render is None)
       # critical alerts show a warning icon where the torque bar is
       self._hud_renderer.set_torque_bar_hidden(alert_to_render is not None and alert_to_render.status == log.SelfdriveState.AlertStatus.critical)
-      self._hud_renderer.set_wheel_critical_icon(alert_to_render is not None and not not_animating_out and
-                                                 alert_to_render.visual_alert == car.CarControl.HUDControl.VisualAlert.steerRequired)
-      # KYD UI: the already positioned DM and gap widgets belong inside the video.
-      self._render_left_panel(self._content_rect)
+      showing = alert_to_render is not None and not animating_out
+      event = alert_to_render.alert_type.split('/')[0] if alert_to_render is not None else ''
+      warning = showing and event not in UNCOLORED_ALERTS and (
+        alert_to_render.status != log.SelfdriveState.AlertStatus.normal or
+        alert_to_render.visual_alert == VisualAlert.steerRequired
+      )
+      dm_alert = event in DM_ALERTS and (ui_state.status != UIStatus.DISENGAGED or ui_state.always_on_dm)
+      dm_warning = warning and dm_alert
+      self._hud_renderer.set_wheel_critical_icon(warning and event not in DM_ALERTS)
+      self._driver_state_renderer.set_warning(dm_warning)
+      self._driver_state_renderer.set_show_under_alerts(dm_warning)
+      # KYD UI: reserve text space beside the camera-overlay DM icon through the alert fade.
+      self._alert_renderer.set_left_text_inset(DM_ICON_LEFT + self._driver_state_renderer.rect.width + 8 if dm_alert else 0)
+      self._render_left_panel(self._content_rect, draw_dm=not dm_warning)
       self._alert_renderer.render(self._content_rect)
       self._hud_renderer.render(self._content_rect)
+      if dm_warning:
+        self._render_driver_state(self._content_rect)
 
       # Draw fake rounded border
       rl.draw_rectangle_rounded_lines_ex(self._content_rect, 0.2 * 1.02, 10, 50, rl.BLACK)
@@ -312,14 +331,20 @@ class AugmentedRoadView(CameraView):
     self._brake_light_overlay.render(self, rect, ui_state.sm, camera, calibration, self.stream_type)
 
   # KYD UI: Anchor driver monitoring and the gap indicator over the video.
-  def _render_left_panel(self, rect: rl.Rectangle):
+  def _render_left_panel(self, rect: rl.Rectangle, draw_dm: bool):
     # KYD places the driver monitor and gap indicator over the left of the video.
     draw_left_widgets = not self._hud_renderer.drawing_top_icons()
-    self._driver_state_renderer.set_should_draw(draw_left_widgets and (ui_state.status != UIStatus.DISENGAGED or ui_state.always_on_dm))
-    self._driver_state_renderer.set_position(rect.x + 16, rect.y + 4)
-    self._driver_state_renderer.render()
+    if draw_dm:
+      self._driver_state_renderer.set_should_draw(draw_left_widgets and (ui_state.status != UIStatus.DISENGAGED or ui_state.always_on_dm))
+      self._driver_state_renderer.set_position(rect.x + DM_ICON_LEFT, rect.y + 4)
+      self._driver_state_renderer.render()
     self._long_indicator.set_should_draw(draw_left_widgets)
     self._long_indicator.render(rect)
+
+  def _render_driver_state(self, rect: rl.Rectangle):
+    self._driver_state_renderer.set_should_draw(True)
+    self._driver_state_renderer.set_position(rect.x + DM_ICON_LEFT, rect.y + 4)
+    self._driver_state_renderer.render()
 
   # KYD UI: Release the lead detector along with the camera and navigation widgets.
   def close(self):

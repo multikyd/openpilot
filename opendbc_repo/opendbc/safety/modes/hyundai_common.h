@@ -44,22 +44,20 @@ static void hyundai_common_cruise_state_check(const bool cruise_engaged) {
 
   // enter controls on rising edge of ACC and recent user button press, exit controls when ACC off
   if (!safety_setup.hyundai_longitudinal) {
-      safety.hyundai_last_button_interaction = 0U; // carrot
+      safety.hyundai_last_button_interaction = 0U;
     //if (cruise_engaged && !safety.cruise_engaged_prev && (safety.hyundai_last_button_interaction < HYUNDAI_PREV_BUTTON_SAMPLES)) {
     if (cruise_engaged) {
-      safety.controls_allowed = true;
+      enter_controls();
     }
 
     if (!cruise_engaged) {
-      if(safety.controls_allowed) print("controls_allowed1 = false\n");
-      safety.controls_allowed = false;
-      
+      exit_controls();
     }
     safety.cruise_engaged_prev = cruise_engaged;
   }
 }
 
-void hyundai_common_cruise_buttons_check(const uint8_t cruise_button, const bool main_button) {
+static void hyundai_common_cruise_buttons_check(const uint8_t cruise_button, const bool main_button) {
   if(main_button && main_button != safety.cruise_main_prev) {
     safety.acc_main_on = !safety.acc_main_on;
   }
@@ -76,13 +74,12 @@ void hyundai_common_cruise_buttons_check(const uint8_t cruise_button, const bool
     bool set = (cruise_button != HYUNDAI_BTN_SET) && (safety.cruise_button_prev == HYUNDAI_BTN_SET);
     bool res = (cruise_button != HYUNDAI_BTN_RESUME) && (safety.cruise_button_prev == HYUNDAI_BTN_RESUME);
     if (set || res) {
-      safety.controls_allowed = true;
+      enter_controls();
     }
 
     // exit controls on cancel press
     if (cruise_button == HYUNDAI_BTN_CANCEL) {
-      safety.controls_allowed = false;
-      print("controls_allowed2 = false\n");
+      exit_controls();
     }
 
     safety.cruise_button_prev = cruise_button;

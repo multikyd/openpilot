@@ -125,6 +125,8 @@ class ManagerProcess(ABC):
 
 
 class NativeProcess(ManagerProcess):
+  launcher: Callable[..., None]
+
   def __init__(self, name, cwd, cmdline, should_run, enabled=True):
     self.name = name
     self.cwd = cwd
@@ -149,6 +151,8 @@ class NativeProcess(ManagerProcess):
 
 
 class PythonProcess(ManagerProcess):
+  launcher: Callable[..., None]
+
   def __init__(self, name, module, should_run, enabled=True):
     self.name = name
     self.module = module
@@ -205,7 +209,7 @@ class DaemonProcess(ManagerProcess):
                                stdin=open('/dev/null'),
                                stdout=open('/dev/null', 'w'),
                                stderr=open('/dev/null', 'w'),
-                               preexec_fn=os.setpgrp)
+                               process_group=0)
 
     self.params.put(self.param_name, proc.pid, block=True)
 

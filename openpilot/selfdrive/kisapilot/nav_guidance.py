@@ -1,7 +1,9 @@
+import collections
 import fcntl
 import json
 import math
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -27,64 +29,68 @@ from openpilot.common.hardware import PC
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai.values import Buttons
 
-nav_type_mapping = {
-  12: ("turn", "left", 1),
-  16: ("turn", "sharp left", 1),
-  1000: ("turn", "slight left", 1),
-  1001: ("turn", "slight right", 2),
-  1002: ("fork", "slight left", 3),
-  1003: ("fork", "slight right", 4),
-  1006: ("off ramp", "left", 3),
-  1007: ("off ramp", "right", 4),
-  13: ("turn", "right", 2),
-  19: ("turn", "sharp right", 2),
-  102: ("off ramp", "slight left", 3),
-  105: ("off ramp", "slight left", 3),
-  112: ("off ramp", "slight left", 3),
-  115: ("off ramp", "slight left", 3),
-  101: ("off ramp", "slight right", 4),
-  104: ("off ramp", "slight right", 4),
-  111: ("off ramp", "slight right", 4),
-  114: ("off ramp", "slight right", 4),
-  7: ("fork", "left", 3),
-  44: ("fork", "left", 3),
-  17: ("fork", "left", 3),
-  75: ("fork", "left", 3),
-  76: ("fork", "left", 3),
-  118: ("fork", "left", 3),
-  6: ("fork", "right", 4),
-  43: ("fork", "right", 4),
-  73: ("fork", "right", 4),
-  74: ("fork", "right", 4),
-  123: ("fork", "right", 4),
-  124: ("fork", "right", 4),
-  117: ("fork", "right", 4),
-  131: ("rotary", "slight right", 5),
-  132: ("rotary", "slight right", 5),
-  140: ("rotary", "slight left", 5),
-  141: ("rotary", "slight left", 5),
-  133: ("rotary", "right", 5),
-  134: ("rotary", "sharp right", 5),
-  135: ("rotary", "sharp right", 5),
-  136: ("rotary", "sharp left", 5),
-  137: ("rotary", "sharp left", 5),
-  138: ("rotary", "sharp left", 5),
-  139: ("rotary", "left", 5),
-  142: ("rotary", "straight", 5),
-  14: ("turn", "uturn", 5),
-  201: ("arrive", "straight", 5),
-  51: ("notification", "straight", None),
-  52: ("notification", "straight", None),
-  53: ("notification", "straight", None),
-  54: ("notification", "straight", None),
-  55: ("notification", "straight", None),
-  153: ("", "", 6),  #TG
-  154: ("", "", 6),  #TG
-  249: ("", "", 6)   #TG
+# KYD: Keep the navigation app codes and their existing HUD and control meanings.
+_MANEUVER_BY_CODE = {
+  code: (label, modifier, action)
+  for label, modifier, action, codes in (
+    ('turn', 'left', 1, (12,)),
+    ('turn', 'sharp left', 1, (16,)),
+    ('turn', 'right', 2, (13,)),
+    ('turn', 'sharp right', 2, (19,)),
+    ('off ramp', 'slight left', 3, (102, 105, 112, 115)),
+    ('off ramp', 'slight right', 4, (101, 104, 111, 114)),
+    ('fork', 'left', 3, (7, 44, 17, 75, 76, 118)),
+    ('fork', 'right', 4, (6, 43, 73, 74, 123, 124, 117)),
+    ('rotary', 'slight right', 5, (131, 132)),
+    ('rotary', 'slight left', 5, (140, 141)),
+    ('rotary', 'right', 5, (133,)),
+    ('rotary', 'sharp right', 5, (134, 135)),
+    ('rotary', 'sharp left', 5, (136, 137, 138)),
+    ('rotary', 'left', 5, (139,)),
+    ('rotary', 'straight', 5, (142,)),
+    ('turn', 'uturn', 7, (14,)),
+    ('arrive', 'straight', 8, (201,)),
+    ('notification', 'straight', 0, (51, 52, 53, 54, 55)),
+    ('', '', 6, (153, 154, 249)),
+  )
+  for code in codes
 }
 
-import collections
-class GuidanceProcessor:
+# KYD: Keep the app field names at the packet boundary.
+_SAFETY_FIELD_DEFAULTS = (
+  ('nSdiType', -1),
+  ('nSdiSpeedLimit', 0),
+  ('nSdiSection', -1),
+  ('nSdiDist', -1),
+  ('nSdiBlockType', -1),
+  ('nSdiBlockSpeed', 0),
+  ('nSdiBlockDist', 0),
+  ('nSdiPlusType', -1),
+  ('nSdiPlusSpeedLimit', 0),
+  ('nSdiPlusDist', 0),
+  ('nSdiPlusBlockType', -1),
+  ('nSdiPlusBlockSpeed', 0),
+  ('nSdiPlusBlockDist', 0),
+)
+
+
+_TURN_FIELDS = (
+  ("nTBTDist", "nTBTDist", int, 0),
+  ("nTBTTurnType", "nTBTTurnType", int, -1),
+  ("szTBTMainText", "szTBTMainText", str, ""),
+  ("szNearDirName", "szNearDirName", str, ""),
+  ("szFarDirName", "szFarDirName", str, ""),
+  ("nTBTNextRoadWidth", "nTBTNextRoadWidth", int, 0),
+  ("nTBTDistNext", "nTBTDistNext", int, 0),
+  ("nTBTTurnTypeNext", "nTBTTurnTypeNext", int, -1),
+  ("szTBTMainTextNext", "szTBTMainText", None, ""),
+  ("nGoPosDist", "nGoPosDist", int, 0),
+  ("nGoPosTime", "nGoPosTime", int, 0),
+  ("szPosRoadName", "szPosRoadName", str, ""),
+)
+
+
+class NavigationGuidance:
   def __init__(self):
     self.params = Params()
     self.tbt_blinker = TbtBlinker()
@@ -105,128 +111,55 @@ class GuidanceProcessor:
     self.bump_save_time = 0.0
     self.bump_button_last = 0
 
-    self.nRoadLimitSpeed = 30
-    self.nRoadLimitSpeed_last = 30
-    self.nRoadLimitSpeed_counter = 0
-
-    self.guidance_level = 0     ## 1: NavigationService Active, 2: sdi active , 3: speed decel active, 4: section active, 5: bump active, 6: speed limit active
-    self.active_count = 0
-    self.active_sdi_count = 0
-    self.active_sdi_count_max = 200 # 20 sec
-
-    self.active_kisa_count = 0
-
-    self.nSdiType = -1
-    self.nSdiSpeedLimit = 0
-    self.nSdiSection = 0
-    self.nSdiDist = 0
-    self.nSdiBlockType = -1
-    self.nSdiBlockSpeed = 0
-    self.nSdiBlockDist = 0
-
-    self.nTBTDist = 0
-    self.nTBTTurnType = -1
-    self.szTBTMainText = ""
-    self.szNearDirName = ""
-    self.szFarDirName = ""
-    self.nTBTNextRoadWidth = 0
-
-    self.nTBTDistNext = 0
-    self.nTBTTurnTypeNext = -1
-    self.szTBTMainTextNext = ""
-
-    self.nGoPosDist = 0
-    self.nGoPosTime = 0
-    self.szPosRoadName = ""
-    self.nSdiPlusType = -1
-    self.nSdiPlusSpeedLimit = 0
-    self.nSdiPlusDist = 0
-    self.nSdiPlusBlockType = -1
-    self.nSdiPlusBlockSpeed = 0
-    self.nSdiPlusBlockDist = 0
-
-    self.goalPosX = 0.0
-    self.goalPosY = 0.0
-    self.szGoalName = ""
-    self.vpPosPointLatNavi = 0.0
-    self.vpPosPointLonNavi = 0.0
-    self.vpPosPointLat = 0.0
-    self.vpPosPointLon = 0.0
-    self.roadcate = 8
-    self.navi_highway_stamp = None
-    self.road_limit_raw = 0
-    self.road_limit_stamp = None
-
-    self.nPosSpeed = 0.0
-    self.nPosAngle = 0.0
-    self.nPosAnglePhone = 0.0
-
-    self.diff_angle_count = 0
-    self.last_calculate_gps_time = 0
-    self.last_update_gps_time = 0
-    self.last_update_gps_time_phone = 0
-    self.last_update_gps_time_navi = 0
-    self.navigation_packet_stamp = None
-    self.bearing_offset = 0.0
-    self.bearing_measured = 0.0
-    self.bearing = 0.0
-    self.gps_valid = False
-
-    self.phone_gps_accuracy = 0.0
-    self.gps_accuracy_device = 0.0
-    self.phone_latitude = 0.0
-    self.phone_longitude = 0.0
-    self.phone_gps_frame = 0
-
-    self.totalDistance = 0
-    self.xSpdLimit = 0
-    self.xSpdLimit_org = 0
-    self.xSpdDist = 0
-    self.xSpdType = -1
-
-    self.xTurnInfo = -1
-    self.xDistToTurn = 0
-    self.xTurnInfoNext = -1
-    self.xDistToTurnNext = 0
-
-    self.navType, self.navModifier = "invalid", ""
-    self.navTypeNext, self.navModifierNext = "invalid", ""
-
-    self.guidance_update_index = 0
-    self.command_index = 0
-    self.command_name = ""
-    self.command_argument = ""
-    self.last_command_index = 0
-
-    self.traffic_light_q = collections.deque(maxlen=int(2.0/0.1))  # 2 secnods
-    self.traffic_light_count = -1
-    self.traffic_state = 0
-
-    self.left_spd_sec = 0
-    self.left_tbt_sec = 0
-    self.left_sec = 100
-    self.max_left_sec = 100
-    self.distance_countdown_seconds = 100
-    self.sdi_inform = False
-
-
-    self.atc_paused = False
-    self.turn_progress = TurnProgress()
-    self.atc_activate_count = 0
-    self.gas_override_speed = 0
-    self.gas_pressed_state = False
-    self.source_last = "none"
-
-    self.desired_speed_vcruise = 0
-    self.desired_speed_vcruise_prev = 0
-    self.res_speed_override = False
-    self.cruise_button_last = 0
-
-    self.debugText = ""
-
-    self.lang = "en"
+    self._initialize_road_packet()
+    self._initialize_position_tracking()
+    self._initialize_assistance()
 
     self.update_params()
+
+  def _initialize_road_packet(self):
+    # KYD: Initialize the route and safety packet fields together.
+    self.nRoadLimitSpeed = self.nRoadLimitSpeed_last = 30
+    self.nRoadLimitSpeed_counter = 0
+    self.guidance_level = self.active_count = self.active_sdi_count = self.active_kisa_count = 0
+    self.active_sdi_count_max = 200
+    for key, default in _SAFETY_FIELD_DEFAULTS:
+      setattr(self, key, 0 if key in ("nSdiDist", "nSdiSection") else default)
+    for attr, _, _, default in _TURN_FIELDS:
+      setattr(self, attr, default)
+    self.navi_highway_stamp = self.road_limit_stamp = None
+    self.road_limit_raw = 0
+    self.roadcate = 8
+    self.goalPosX = self.goalPosY = 0.0
+    self.szGoalName = ""
+    self.navigation_packet_stamp = None
+
+  def _initialize_position_tracking(self):
+    self.vpPosPointLat = self.vpPosPointLon = self.vpPosPointLatNavi = self.vpPosPointLonNavi = 0.0
+    self.nPosSpeed = self.nPosAngle = self.nPosAnglePhone = 0.0
+    self.bearing_offset = self.bearing_measured = self.bearing = 0.0
+    self.phone_gps_accuracy = self.gps_accuracy_device = self.phone_latitude = self.phone_longitude = 0.0
+    self.diff_angle_count = self.phone_gps_frame = 0
+    self.last_calculate_gps_time = self.last_update_gps_time = self.last_update_gps_time_phone = self.last_update_gps_time_navi = 0
+    self.gps_valid = False
+
+  def _initialize_assistance(self):
+    self.xSpdType = self.xTurnInfo = self.xTurnInfoNext = -1
+    self.xSpdLimit = self.xSpdLimit_org = self.xSpdDist = self.xDistToTurn = self.xDistToTurnNext = self.totalDistance = 0
+    self.navType = self.navTypeNext = "invalid"
+    self.navModifier = self.navModifierNext = ""
+    self.guidance_update_index = self.command_index = self.last_command_index = 0
+    self.command_name = self.command_argument = ""
+    self.traffic_light_q = collections.deque(maxlen=20)
+    self.traffic_light_count, self.traffic_state = -1, 0
+    self.left_spd_sec = self.left_tbt_sec = 0
+    self.left_sec = self.max_left_sec = self.distance_countdown_seconds = 100
+    self.sdi_inform = self.atc_paused = self.gas_pressed_state = self.res_speed_override = False
+    self.turn_progress = TurnProgress()
+    self.atc_activate_count = self.gas_override_speed = self.cruise_button_last = 0
+    self.desired_speed_vcruise = self.desired_speed_vcruise_prev = 0
+    self.source_last = "none"
+    self.debugText = ""
 
   def update_params(self):
     self.autoNaviSpeedBumpSpeed = float(self.params.get("BumpTargetKph"))
@@ -249,22 +182,6 @@ class GuidanceProcessor:
     self.is_metric = self.params.get_bool("IsMetric")
     self.autoRoadSpeedLimitOffset = self.params.get("RoadLimitOffsetKph")
     self.autoGasSync = self.params.get_bool("SyncSetSpeedOnAccelerator")
-
-    try:
-      lang_val = self.params.get('LanguageSetting') or self.params.get('lang')
-    except Exception:
-      lang_val = None
-    if isinstance(lang_val, bytes):
-      try:
-        lang_val = lang_val.decode('utf8')
-      except Exception:
-        lang_val = None
-    if lang_val == "main_ko":
-      self.lang = "ko"
-    elif lang_val == "main_zh-CHS":
-      self.lang = "zh"
-    else:
-      self.lang = "en"
 
 
   def _update_cmd(self):
@@ -297,76 +214,54 @@ class GuidanceProcessor:
       except ValueError:
         pass
 
-  def traffic_light(self, x, y, color, cnf):
-    self.signal_vision = dict(ts=time.monotonic(), color=color, x=float(x), y=float(y),
-                             confidence=float(cnf) / (100 if float(cnf) > 1 else 1))
-    traffic_red = 0
-    traffic_green = 0
-    traffic_left = 0
-    traffic_red_trig = 0
-    traffic_green_trig = 0
-    traffic_left_trig = 0
-    for pdata in self.traffic_light_q:
-      px, py, pcolor,pcnf = pdata
-      if abs(x - px) < 0.2 and abs(y - py) < 0.2:
-        if pcolor in ["Green Light", "Left turn"]:
-          if color in ["Red Light", "Yellow Light"]:
-            traffic_red_trig += cnf
-            traffic_red += cnf
-          elif color in ["Green Light", "Left turn"]:
-            traffic_green += cnf
-        elif pcolor in ["Red Light", "Yellow Light"]:
-          if color in ["Green Light"]: #, "Left turn"]:
-            traffic_green_trig += cnf
-            traffic_green += cnf
-          elif color in ["Left turn"]:
-            traffic_left_trig += cnf
-            traffic_left += cnf
-          elif color in ["Red Light", "Yellow Light"]:
-            traffic_red += cnf
+  def traffic_light(self, image_x, image_y, lamp, confidence):
+    self.signal_vision = dict(ts=time.monotonic(), color=lamp, x=float(image_x), y=float(image_y),
+                             confidence=float(confidence) / (100 if float(confidence) > 1 else 1))
+    stop_weight = go_weight = stop_edge = go_edge = left_edge = 0
+    stopping_lamps = ("Red Light", "Yellow Light")
+    permissive_lamps = ("Green Light", "Left turn")
+    for prev_x, prev_y, prev_lamp, _ in self.traffic_light_q:
+      if not (abs(image_x - prev_x) < 0.2 and abs(image_y - prev_y) < 0.2):
+        continue
+      was_go = prev_lamp in permissive_lamps
+      was_stop = prev_lamp in stopping_lamps
+      if lamp in stopping_lamps:
+        if was_go or was_stop:
+          stop_weight += confidence
+        if was_go:
+          stop_edge += confidence
+      elif lamp == "Green Light":
+        if was_go or was_stop:
+          go_weight += confidence
+        if was_stop:
+          go_edge += confidence
+      elif lamp == "Left turn":
+        if was_go:
+          go_weight += confidence
+        if was_stop:
+          left_edge += confidence
 
-    #print(self.traffic_light_q)
-    if traffic_red_trig > 0:
-      self.traffic_state = 1
-      #self._add_log("Red light triggered")
-      #print("Red light triggered")
-    elif traffic_green_trig > 0 and traffic_green > traffic_red:  #주변에 red light의 cnf보다 더 크면 출발... 감지오류로 출발하는경우가 생김.
-      self.traffic_state = 2
-      #self._add_log("Green light triggered")
-      #print("Green light triggered")
-    elif traffic_left_trig > 0:
-      self.traffic_state = 3
-    elif traffic_red > 0:
-      self.traffic_state = 1
-      #self._add_log("Red light continued")
-      #print("Red light continued")
-    elif traffic_green > 0:
-      self.traffic_state = 2
-      #self._add_log("Green light continued")
-      #print("Green light continued")
-    else:
-      self.traffic_state = 0
-      #print("TrafficLight none")
-
-    self.traffic_light_q.append((x,y,color,cnf))
+    # KYD: A stop transition wins over a permissive transition for the same light.
+    decisions = (
+      (stop_edge > 0, 1),
+      (go_edge > 0 and go_weight > stop_weight, 2),
+      (left_edge > 0, 3),
+      (stop_weight > 0, 1),
+      (go_weight > 0, 2),
+    )
+    self.traffic_state = next((state for matches, state in decisions if matches), 0)
+    self.traffic_light_q.append((image_x, image_y, lamp, confidence))
 
 
-  def calculate_current_speed(self, left_dist, safe_speed_kph, safe_time, safe_decel_rate):
-    safe_speed = safe_speed_kph / 3.6
-    safe_dist = safe_speed * safe_time
-    decel_dist = left_dist - safe_dist
-
-    if decel_dist <= 0:
-      return safe_speed_kph
-
-    # v_i^2 = v_f^2 + 2ad
-    temp = safe_speed**2 + 2 * safe_decel_rate * decel_dist  # 공식에서 감속 적용
-
-    if temp < 0:
-      speed_mps = safe_speed
-    else:
-      speed_mps = math.sqrt(temp)
-    return max(safe_speed_kph, min(250, speed_mps * 3.6))
+  def calculate_current_speed(self, distance_m, target_kph, settle_seconds, decel_mps2):
+    target_mps = target_kph / 3.6
+    braking_room = distance_m - target_mps * settle_seconds
+    if braking_room <= 0:
+      return target_kph
+    # KYD: Keep the distance-based braking envelope and speed ceiling.
+    speed_squared = target_mps ** 2 + 2 * decel_mps2 * braking_room
+    allowed_mps = target_mps if speed_squared < 0 else math.sqrt(speed_squared)
+    return max(target_kph, min(250, allowed_mps * 3.6))
 
   def calculate_bump_speed(self, left_dist, target, speed=None, now=None, channel='main'):
     # Reach the crossing speed closer to the bump, using a moderately stronger
@@ -386,298 +281,21 @@ class GuidanceProcessor:
                                      left_dist, target, speed, approach_limit, channel)
 
   def _update_tbt(self):
-    #xTurnInfo : 1: left turn, 2: right turn, 3: left lane change, 4: right lane change, 5: rotary, 6: tg, 7: arrive or uturn
-    turn_type_mapping = {
-      12: ("turn", "left", 1),
-      16: ("turn", "sharp left", 1),
-      13: ("turn", "right", 2),
-      19: ("turn", "sharp right", 2),
-      102: ("off ramp", "slight left", 3),
-      105: ("off ramp", "slight left", 3),
-      112: ("off ramp", "slight left", 3),
-      115: ("off ramp", "slight left", 3),
-      101: ("off ramp", "slight right", 4),
-      104: ("off ramp", "slight right", 4),
-      111: ("off ramp", "slight right", 4),
-      114: ("off ramp", "slight right", 4),
-      7: ("fork", "left", 3),
-      44: ("fork", "left", 3),
-      17: ("fork", "left", 3),
-      75: ("fork", "left", 3),
-      76: ("fork", "left", 3),
-      118: ("fork", "left", 3),
-      6: ("fork", "right", 4),
-      43: ("fork", "right", 4),
-      73: ("fork", "right", 4),
-      74: ("fork", "right", 4),
-      123: ("fork", "right", 4),
-      124: ("fork", "right", 4),
-      117: ("fork", "right", 4),
-      131: ("rotary", "slight right", 5),
-      132: ("rotary", "slight right", 5),
-      140: ("rotary", "slight left", 5),
-      141: ("rotary", "slight left", 5),
-      133: ("rotary", "right", 5),
-      134: ("rotary", "sharp right", 5),
-      135: ("rotary", "sharp right", 5),
-      136: ("rotary", "sharp left", 5),
-      137: ("rotary", "sharp left", 5),
-      138: ("rotary", "sharp left", 5),
-      139: ("rotary", "left", 5),
-      142: ("rotary", "straight", 5),
-      14: ("turn", "uturn", 7),
-      201: ("arrive", "straight", 8),
-      51: ("notification", "straight", 0),
-      52: ("notification", "straight", 0),
-      53: ("notification", "straight", 0),
-      54: ("notification", "straight", 0),
-      55: ("notification", "straight", 0),
-      153: ("", "", 6),  #TG
-      154: ("", "", 6),  #TG
-      249: ("", "", 6)   #TG
-    }
-
-    if self.nTBTTurnType in turn_type_mapping:
-      self.navType, self.navModifier, self.xTurnInfo = turn_type_mapping[self.nTBTTurnType]
-    else:
-      self.navType, self.navModifier, self.xTurnInfo = "invalid", "", -1
-
-    if self.nTBTTurnTypeNext in turn_type_mapping:
-      self.navTypeNext, self.navModifierNext, self.xTurnInfoNext = turn_type_mapping[self.nTBTTurnTypeNext]
-    else:
-      self.navTypeNext, self.navModifierNext, self.xTurnInfoNext = "invalid", "", -1
-
-    if self.nTBTDist > 0 and self.xTurnInfo > 0:
+    no_maneuver = ("invalid", "", -1)
+    self.navType, self.navModifier, self.xTurnInfo = _MANEUVER_BY_CODE.get(self.nTBTTurnType, no_maneuver)
+    self.navTypeNext, self.navModifierNext, self.xTurnInfoNext = _MANEUVER_BY_CODE.get(self.nTBTTurnTypeNext, no_maneuver)
+    # KYD: The app sends the next leg's distance relative to the current turn.
+    if self.xTurnInfo > 0 and self.nTBTDist > 0:
       self.xDistToTurn = self.nTBTDist
-    if self.nTBTDistNext > 0 and self.xTurnInfoNext > 0:
-      self.xDistToTurnNext = self.nTBTDistNext + self.nTBTDist
-
-  def _get_sdi_descr(self, nSdiType):
-    # 多语言映射：ko（韩语，原始），zh（简体中文），en（英文）。
-    sdi_ko = {
-        0: "신호과속",
-        1: "과속 (고정식)",
-        2: "구간단속 시작",
-        3: "구간단속 끝",
-        4: "구간단속중",
-        5: "꼬리물기단속카메라",
-        6: "신호 단속",
-        7: "과속 (이동식)",
-        8: "고정식 과속위험 구간(박스형)",
-        9: "버스전용차로구간",
-        10: "가변 차로 단속",
-        11: "갓길 감시 지점",
-        12: "끼어들기 금지",
-        13: "교통정보 수집지점",
-        14: "방범용cctv",
-        15: "과적차량 위험구간",
-        16: "적재 불량 단속",
-        17: "주차단속 지점",
-        18: "일방통행도로",
-        19: "철길 건널목",
-        20: "어린이 보호구역(스쿨존 시작 구간)",
-        21: "어린이 보호구역(스쿨존 끝 구간)",
-        22: "과속방지턱",
-        23: "lpg충전소",
-        24: "터널 구간",
-        25: "휴게소",
-        26: "톨게이트",
-        27: "안개주의 지역",
-        28: "유해물질 지역",
-        29: "사고다발",
-        30: "급커브지역",
-        31: "급커브구간1",
-        32: "급경사구간",
-        33: "야생동물 교통사고 잦은 구간",
-        34: "우측시야불량지점",
-        35: "시야불량지점",
-        36: "좌측시야불량지점",
-        37: "신호위반다발구간",
-        38: "과속운행다발구간",
-        39: "교통혼잡지역",
-        40: "방향별차로선택지점",
-        41: "무단횡단사고다발지점",
-        42: "갓길 사고 다발 지점",
-        43: "과속 사발 다발 지점",
-        44: "졸음 사고 다발 지점",
-        45: "사고다발지점",
-        46: "보행자 사고다발지점",
-        47: "차량도난사고 상습발생지점",
-        48: "낙석주의지역",
-        49: "결빙주의지역",
-        50: "병목지점",
-        51: "합류 도로",
-        52: "추락주의지역",
-        53: "지하차도 구간",
-        54: "주택밀집지역(교통진정지역)",
-        55: "인터체인지",
-        56: "분기점",
-        57: "휴게소(lpg충전가능)",
-        58: "교량",
-        59: "제동장치사고다발지점",
-        60: "중앙선침범사고다발지점",
-        61: "통행위반사고다발지점",
-        62: "목적지 건너편 안내",
-        63: "졸음 쉼터 안내",
-        64: "노후경유차단속",
-        65: "터널내 차로변경단속",
-        66: "",
-    }
-
-    sdi_en = {
-        0: "Signal speed enforcement",
-        1: "Speed camera (fixed)",
-        2: "Section control start",
-        3: "Section control end",
-        4: "Under section control",
-        5: "Block-the-box camera",
-        6: "Signal violation enforcement",
-        7: "Speed camera (mobile)",
-        8: "Fixed speed camera zone (box)",
-        9: "Bus-only lane zone",
-        10: "Reversible/variable lane enforcement",
-        11: "Shoulder surveillance point",
-        12: "No cut-in",
-        13: "Traffic data collection point",
-        14: "Security CCTV",
-        15: "Overloaded vehicle risk zone",
-        16: "Improper loading enforcement",
-        17: "Parking enforcement point",
-        18: "One-way road",
-        19: "Railroad crossing",
-        20: "School zone start",
-        21: "School zone end",
-        22: "Speed bump",
-        23: "LPG station",
-        24: "Tunnel section",
-        25: "Rest area",
-        26: "Toll gate",
-        27: "Fog caution area",
-        28: "Hazardous materials area",
-        29: "Accident-prone section",
-        30: "Sharp curve area",
-        31: "Sharp curve section 1",
-        32: "Steep slope section",
-        33: "Wild animal crossing area",
-        34: "Poor visibility (right)",
-        35: "Poor visibility",
-        36: "Poor visibility (left)",
-        37: "Frequent signal violations",
-        38: "Frequent speeding",
-        39: "Traffic congestion area",
-        40: "Lane selection by direction",
-        41: "Frequent jaywalking accidents",
-        42: "Frequent shoulder accidents",
-        43: "Frequent speeding accidents",
-        44: "Frequent drowsy driving accidents",
-        45: "Accident-prone spot",
-        46: "Frequent pedestrian accidents",
-        47: "Frequent vehicle theft",
-        48: "Falling rock caution area",
-        49: "Icy road caution area",
-        50: "Bottleneck point",
-        51: "Merging road",
-        52: "Cliff/Drop caution area",
-        53: "Underpass section",
-        54: "Residential area (traffic calming)",
-        55: "Interchange",
-        56: "Junction",
-        57: "Rest area (LPG available)",
-        58: "Bridge",
-        59: "Frequent brake failure accidents",
-        60: "Center line invasion accidents",
-        61: "Violation-of-passage accidents",
-        62: "Destination on opposite side",
-        63: "Drowsy rest area",
-        64: "Old diesel control",
-        65: "Lane change enforcement in tunnel",
-        66: "",
-    }
-
-    sdi_zh = {
-        0: "信号测速/闯灯拍照",
-        1: "固定测速摄像头",
-        2: "区间测速开始",
-        3: "区间测速结束",
-        4: "区间测速中",
-        5: "路口压线摄像头",
-        6: "闯红灯拍照",
-        7: "流动测速摄像头",
-        8: "测速拍照",
-        9: "公交专用车道区间",
-        10: "可变/潮汐车道拍照",
-        11: "应急车道拍照",
-        12: "禁止加塞",
-        13: "交通信息采集点",
-        14: "治安监控",
-        15: "超载车辆风险区",
-        16: "装载不当拍照",
-        17: "违停拍照点",
-        18: "单行道",
-        19: "铁路道口",
-        20: "学校区域开始",
-        21: "学校区域结束",
-        22: "减速带",
-        23: "LPG加气站",
-        24: "隧道区间",
-        25: "服务区",
-        26: "ETC计费拍照",
-        27: "多雾路段",
-        28: "危险品区域",
-        29: "事故多发路段",
-        30: "急弯路段",
-        31: "急弯区段1",
-        32: "陡坡路段",
-        33: "野生动物出没路段",
-        34: "右侧视野不良点",
-        35: "视野不良点",
-        36: "左侧视野不良点",
-        37: "闯红灯多发",
-        38: "超速多发",
-        39: "交通拥堵区域",
-        40: "按方向选择车道点",
-        41: "行人乱穿马路多发处",
-        42: "应急车道事故多发",
-        43: "超速事故多发",
-        44: "疲劳驾驶事故多发",
-        45: "事故多发点",
-        46: "行人事故多发点",
-        47: "车辆盗窃多发点",
-        48: "落石危险路段",
-        49: "路面结冰危险",
-        50: "瓶颈路段",
-        51: "汇入道路",
-        52: "坠落危险路段",
-        53: "地下车道区间",
-        54: "居民区（交通缓和）",
-        55: "立交",
-        56: "分岔点",
-        57: "服务区（可加气）",
-        58: "桥梁",
-        59: "制动故障事故多发点",
-        60: "越线事故多发点",
-        61: "违法通行事故多发点",
-        62: "目的地在对面",
-        63: "瞌睡停车区",
-        64: "老旧柴油车管制",
-        65: "隧道内变道拍照",
-        66: "",
-    }
-
-    sdi_map = sdi_en
-    if self.lang == "ko":
-      sdi_map = sdi_ko
-    elif self.lang == "zh":
-      sdi_map = sdi_zh
-
-    return sdi_map.get(nSdiType, "")
+    if self.xTurnInfoNext > 0 and self.nTBTDistNext > 0:
+      self.xDistToTurnNext = self.nTBTDist + self.nTBTDistNext
 
   def _update_sdi(self):
     #sdiBlockType
-    # 1: startOSEPS: 구간단속시작
-    # 2: inOSEPS: 구간단속중
-    # 3: endOSEPS: 구간단속종료
-    # 0:감속안함,1:과속카메라,2:+사고방지턱,3:+이동식카메라
+
+
+
+
     # Section state is independent of the currently selected camera/sign.
     # The end camera may have no primary speed while block speed is still valid.
     sections = [(self.nSdiBlockSpeed, self.nSdiBlockDist, self.nSdiBlockType),
@@ -690,7 +308,7 @@ class GuidanceProcessor:
       self.xSpdLimit = self.nSdiSpeedLimit * self.autoNaviSpeedSafetyFactor
       self.xSpdDist = self.nSdiDist
       self.xSpdType = self.nSdiType
-      if self.nSdiType == 7 and self.autoNaviSpeedCtrlMode < 3: #이동식카메라
+      if self.nSdiType == 7 and self.autoNaviSpeedCtrlMode < 3:
         self.xSpdLimit = self.xSpdDist = 0
     elif (self.nSdiPlusType == 22 or self.nSdiType == 22) and self.roadcate > 1 and self.autoNaviSpeedCtrlMode >= 2: # speed bump, roadcate:0,1: highway
       self.xSpdLimit = self.autoNaviSpeedBumpSpeed
@@ -776,7 +394,7 @@ class GuidanceProcessor:
       bearing = self.nPosAngle = gps.bearingDeg
 
     self.bearing_offset = 0.0
-    # TODO:  여기서 bearing 보정로직 추가 필요함. CC.orientationNED[2]를 이용하여.
+
 
     #print(f"bearing = {bearing:.1f}, posA=={self.nPosAngle:.1f}, posP=={self.nPosAnglePhone:.1f}, offset={self.bearing_offset:.1f}, {gps_updated_phone}, {gps_updated_navi}")
     gpsDelayTimeAdjust = 0.0
@@ -785,18 +403,18 @@ class GuidanceProcessor:
 
     external_gps_update_timedout = not (gps_updated_phone or gps_updated_navi)
     #print(f"gps_valid = {self.gps_valid}, bearing = {bearing:.1f}, pos = {location.positionGeodetic.value[0]:.6f}, {location.positionGeodetic.value[1]:.6f}")
-    if self.gps_valid and external_gps_update_timedout:    # 내부GPS가 작동하고 내비 서비스에서 gps신호가 없는경우
+    if self.gps_valid and external_gps_update_timedout:
       self.vpPosPointLatNavi = gps.latitude
       self.vpPosPointLonNavi = gps.longitude
       self.last_calculate_gps_time = now #sm.recv_time[llk]
-    elif gps_updated_navi:  # 내비 앱에서 gps신호가 수신되는 경우..
+    elif gps_updated_navi:
       if abs(self.bearing_measured - bearing) < 0.1:
           self.diff_angle_count += 1
       else:
           self.diff_angle_count = 0
       self.bearing_measured = bearing
 
-      if self.diff_angle_count > 5: # 조향각도변화가 거의 없을때만 업데이트
+      if self.diff_angle_count > 5:
         diff_angle = (self.nPosAngle - bearing) % 360
         if diff_angle > 180:
           diff_angle -= 360
@@ -858,121 +476,99 @@ class GuidanceProcessor:
     return target+extra*3.6 if target < 200. else target
 
   def update_auto_turn(self, v_ego_kph, sm, x_turn_info, x_dist_to_turn, check_steer=False):
-    turn_speed = self.autoTurnControlSpeedTurn
-    fork_speed = self.nRoadLimitSpeed
-    stop_speed = 1
-    turn_dist_for_speed = self.autoTurnControlTurnEnd * turn_speed / 3.6 # 5
-    fork_dist_for_speed = self.autoTurnControlTurnEnd * fork_speed / 3.6 # 5
-    stop_dist_for_speed = 5
-    start_fork_dist = np.interp(self.nRoadLimitSpeed, [30, 50, 100], [160, 200, 350])
-    start_turn_dist = np.interp(self.nTBTNextRoadWidth, [5, 10], [43, 60])
-    turn_info_mapping = {
-        1: {"type": "turn left", "speed": turn_speed, "dist": turn_dist_for_speed, "start": start_fork_dist},
-        2: {"type": "turn right", "speed": turn_speed, "dist": turn_dist_for_speed, "start": start_fork_dist},
-        5: {"type": "straight", "speed": turn_speed, "dist": turn_dist_for_speed, "start": start_turn_dist},
-        3: {"type": "fork left", "speed": fork_speed, "dist": fork_dist_for_speed, "start": start_fork_dist},
-        4: {"type": "fork right", "speed": fork_speed, "dist": fork_dist_for_speed, "start": start_fork_dist},
-        6: {"type": "straight", "speed": fork_speed, "dist": fork_dist_for_speed, "start": start_fork_dist},
-        7: {"type": "straight", "speed": stop_speed, "dist": stop_dist_for_speed, "start": 1000},
-        8: {"type": "straight", "speed": stop_speed, "dist": stop_dist_for_speed, "start": 1000},
-    }
+    instruction = x_turn_info
+    distance = x_dist_to_turn
+    fork_window = np.interp(self.nRoadLimitSpeed, (30, 50, 100), (160, 200, 350))
+    turn_window = np.interp(self.nTBTNextRoadWidth, (5, 10), (43, 60))
+    approaching_turn = instruction in (1, 2, 5)
+    approaching_fork = instruction in (3, 4, 6)
+    side = "left" if instruction in (1, 3) else "right"
 
-    default_mapping = {"type": "none", "speed": 0, "dist": 0, "start": 1000}
-
-    mapping = turn_info_mapping.get(x_turn_info, default_mapping)
-
-    atc_type = mapping["type"]
-    atc_speed = mapping["speed"]
-    atc_dist = mapping["dist"]
-    atc_start_dist = mapping["start"]
-
-    if x_dist_to_turn > atc_start_dist:
-      atc_type += " prepare"
-      if check_steer:
-        self.atc_activate_count = min(0, self.atc_activate_count - 1)
+    if approaching_turn:
+      target = self.autoTurnControlSpeedTurn
+      trigger_distance = turn_window if instruction == 5 else fork_window
+      label = "straight" if instruction == 5 else f"turn {side}"
+    elif approaching_fork:
+      target = self.nRoadLimitSpeed
+      trigger_distance = fork_window
+      label = "straight" if instruction == 6 else f"fork {side}"
+    elif instruction in (7, 8):
+      target, trigger_distance, label = 1, 1000, "straight"
     else:
-      if check_steer:
-        self.atc_activate_count = max(0, self.atc_activate_count + 1)
-      if atc_type in ["turn left", "turn right"] and x_dist_to_turn > start_turn_dist:
-        atc_type = "atc left" if atc_type == "turn left" else "atc right"
+      target, trigger_distance, label = 0, 1000, "none"
 
-    if self.autoTurnMapChange > 0 and check_steer:
-      #print(f"x_dist_to_turn: {x_dist_to_turn}, atc_start_dist: {atc_start_dist}")
-      #print(f"atc_activate_count: {self.atc_activate_count}")
-      if self.atc_activate_count == 2:
-        self.command_index += 100
-        self.command_name = "DISPLAY";
-        self.command_argument = "MAP";
-      elif self.atc_activate_count == -50:
-        self.command_index += 100
-        self.command_name = "DISPLAY";
-        self.command_argument = "ROAD";
+    if approaching_turn or approaching_fork:
+      settle_distance = self.autoTurnControlTurnEnd * target / 3.6
+    else:
+      settle_distance = 5 if instruction in (7, 8) else 0
+
+    ready = not distance > trigger_distance
+    if not ready:
+      label += " prepare"
+    elif instruction in (1, 2) and distance > turn_window:
+      label = f"atc {side}"
 
     if check_steer:
-      if 0 <= x_dist_to_turn < atc_start_dist and atc_type in ["fork left", "fork right"]:
+      self._track_turn_window(ready)
+      # KYD: Keep the driver torque cancellation tied to the actual fork interval.
+      if instruction in (3, 4) and 0 <= distance < trigger_distance:
         if not self.atc_paused:
-          steering_pressed = sm["carState"].steeringPressed
-          steering_torque = sm["carState"].steeringTorque
-          if steering_pressed and steering_torque < 0 and atc_type in ["fork left", "atc left"]:
-            self.atc_paused = True
-          elif steering_pressed and steering_torque > 0 and atc_type in ["fork right", "atc right"]:
+          vehicle = sm["carState"]
+          torque = vehicle.steeringTorque
+          if vehicle.steeringPressed and (torque < 0 if instruction == 3 else torque > 0):
             self.atc_paused = True
       else:
         self.atc_paused = False
-
       if self.atc_paused:
-        atc_type += " canceled"
+        label += " canceled"
 
-    atc_desired = 250
-    if atc_speed > 0 and x_dist_to_turn > 0:
-      decel = self.autoNaviSpeedDecelRate
-      safe_sec = 2.0
-      atc_desired = min(atc_desired, self.calculate_current_speed(x_dist_to_turn - atc_dist, atc_speed, safe_sec, decel))
+    cap = 250
+    if target > 0 and distance > 0:
+      cap = min(cap, self.calculate_current_speed(distance - settle_distance, target, 2., self.autoNaviSpeedDecelRate))
+    return cap, label, target, settle_distance
 
+  def _track_turn_window(self, within_window):
+    if within_window:
+      self.atc_activate_count = max(0, self.atc_activate_count + 1)
+    else:
+      self.atc_activate_count = min(0, self.atc_activate_count - 1)
+    if self.autoTurnMapChange > 0:
+      display_mode = {2: "MAP", -50: "ROAD"}.get(self.atc_activate_count)
+      if display_mode is not None:
+        self.command_index += 100
+        self.command_name, self.command_argument = "DISPLAY", display_mode
 
-    return atc_desired, atc_type, atc_speed, atc_dist
-
-  def update_kisa(self, data):
+  def update_kisa(self, payload):
     self.active_kisa_count = 100
-    if "kisawazecurrentspd" in data:
-      pass
-    if "kisawazeroadspdlimit" in data:
-      road_limit_speed = data["kisawazeroadspdlimit"]
-      if road_limit_speed > 0:
-        print(f"kisawazeroadspdlimit: {road_limit_speed} km/h")
-        if not self.is_metric:
-          road_limit_speed *= CV.MPH_TO_KPH
-        self.nRoadLimitSpeed = road_limit_speed
-        self.road_limit_raw = road_limit_speed
-        self.road_limit_stamp = time.monotonic()
-    if "kisawazealert" in data:
-      pass
-    if "kisawazeendalert" in data:
-      pass
-    if "kisawazeroadname" in data:
-      print(f"kisawazeroadname: {data['kisawazeroadname']}")
-      self.szPosRoadName = data["kisawazeroadname"]
-    if "kisawazereportid" in data and "kisawazealertdist" in data:
-      id_str = data["kisawazereportid"]
-      dist_str = data["kisawazealertdist"].lower()
-      import re
-      match = re.search(r'(\d+)', dist_str)
-      distance = int(match.group(1)) if match else 0
-      if not self.is_metric:
-        distance = int(distance * 0.3048)
-      print(f"{id_str}: {distance} m")
-      xSpdType = -1
-      if 'camera' in id_str:
-        xSpdType = 101    # 101: waze speed cam, 100: police
-      elif 'police' in id_str:
-        xSpdType = 100
+    speed_key = "kisawazeroadspdlimit"
+    if speed_key in payload and payload[speed_key] > 0:
+      limit = payload[speed_key]
+      print(f"{speed_key}: {limit} km/h")
+      limit = limit if self.is_metric else limit * CV.MPH_TO_KPH
+      self.nRoadLimitSpeed = self.road_limit_raw = limit
+      self.road_limit_stamp = time.monotonic()
 
-      if xSpdType >= 0:
-        offset = 5 if self.is_metric else 5 * CV.MPH_TO_KPH
-        self.xSpdLimit = self.nRoadLimitSpeed + offset
+    road_key = "kisawazeroadname"
+    if road_key in payload:
+      road = payload[road_key]
+      print(f"{road_key}: {road}")
+      self.szPosRoadName = road
 
-        self.xSpdDist = distance
-        self.xSpdType =xSpdType
+    report_key, distance_key = "kisawazereportid", "kisawazealertdist"
+    if report_key not in payload or distance_key not in payload:
+      return
+    report = payload[report_key]
+    match = re.search(r"(\d+)", payload[distance_key].lower())
+    metres = int(match[1]) if match else 0
+    if not self.is_metric:
+      metres = int(metres * .3048)
+    print(f"{report}: {metres} m")
+    for keyword, category in (("camera", 101), ("police", 100)):
+      if keyword in report:
+        unit_scale = 1 if self.is_metric else CV.MPH_TO_KPH
+        self.xSpdLimit = self.nRoadLimitSpeed + 5 * unit_scale
+        self.xSpdDist, self.xSpdType = metres, category
+        break
 
   def _update_signal_display(self, sm, gps_service, CS, now):
     # Latch sparse bookmark events even on ticks skipped by the 5 Hz learner.
@@ -1051,6 +647,49 @@ class GuidanceProcessor:
       self.sharp_turn_speed_active = abs(CS.steeringAngleDeg) >= 60. and 8. <= abs(vturn_speed) <= 35.
     return min(self.autoCurveSpeedLowerLimit, 15.) if self.sharp_turn_speed_active else self.autoCurveSpeedLowerLimit
 
+  def _advance_guidance(self, travelled_m):
+    # KYD: Age the three feed timers once per publish and advance the existing distance counters.
+    self.xSpdDist = max(self.xSpdDist - travelled_m, -1000)
+    self.xDistToTurn -= travelled_m
+    self.xDistToTurnNext -= travelled_m
+    self.active_count = max(self.active_count - 1, 0)
+    self.active_sdi_count = max(self.active_sdi_count - 1, 0)
+    self.active_kisa_count = max(self.active_kisa_count - 1, 0)
+    if self.active_kisa_count > 0 or (self.active_count > 0 and self.active_sdi_count > 0):
+      self.guidance_level = 2
+    else:
+      self.guidance_level = int(self.active_count > 0)
+
+  def _update_countdown(self, speed_mps, speed_kph, source, bump_passed):
+    # KYD: Keep turn and enforcement countdowns independent before choosing the audio cue.
+    def seconds_left(distance, previous):
+      return min(previous, int(max(distance - speed_mps, 1) / max(1, speed_mps) + .5))
+
+    camera_seconds = turn_seconds = 100
+    if self.autoNaviCountDownMode > 0:
+      skip_bump = self.xSpdType == 22 and self.autoNaviCountDownMode == 1
+      if not skip_bump and self.xSpdDist > 0 and not bump_passed:
+        camera_seconds = seconds_left(self.xSpdDist, self.left_spd_sec)
+      if self.xDistToTurn > 0:
+        turn_seconds = seconds_left(self.xDistToTurn, self.left_tbt_sec)
+    self.left_spd_sec, self.left_tbt_sec = camera_seconds, turn_seconds
+
+    next_second = min(camera_seconds, turn_seconds)
+    if next_second > 11:
+      self.left_sec = self.max_left_sec = 100
+    else:
+      self.sdi_inform = source in ("cam", "hda")
+      self.max_left_sec = min(11, max(6, int(speed_kph / 10) + 1))
+    if next_second != self.left_sec:
+      starts_notice = next_second == self.max_left_sec and self.sdi_inform
+      continues_notice = 1 <= next_second < self.max_left_sec or (next_second, self.left_sec) == (0, 1)
+      if starts_notice:
+        self.distance_countdown_seconds = 11
+      elif continues_notice:
+        self.distance_countdown_seconds = next_second
+      self.left_sec = next_second
+    return camera_seconds, turn_seconds
+
   def update_navi(self, remote_ip, sm, pm, vturn_speed, coords, distances, route_speed, gps_service):
 
     limit_speed = 200
@@ -1083,19 +722,7 @@ class GuidanceProcessor:
     #self.bearing = self.nPosAngle #self._update_gps(v_ego, sm)
     self.bearing = self._update_gps(v_ego, sm, gps_service)
 
-    self.xSpdDist = max(self.xSpdDist - delta_dist, -1000)
-    self.xDistToTurn = self.xDistToTurn - delta_dist
-    self.xDistToTurnNext = self.xDistToTurnNext - delta_dist
-    self.active_count = max(self.active_count - 1, 0)
-    self.active_sdi_count = max(self.active_sdi_count - 1, 0)
-    self.active_kisa_count = max(self.active_kisa_count - 1, 0)
-    if self.active_kisa_count > 0:
-      self.guidance_level = 2
-
-    elif self.active_count > 0:
-      self.guidance_level = 2 if self.active_sdi_count > 0 else 1
-    else:
-      self.guidance_level = 0
+    self._advance_guidance(delta_dist)
 
     if self.autoRoadSpeedLimitOffset >= 0 and self.guidance_level>=2:
       if self.nRoadLimitSpeed >= 30:
@@ -1224,7 +851,7 @@ class GuidanceProcessor:
 
     sdi_speed = 250
     hda_active = False
-    ### 과속카메라, 사고방지턱
+
     if (self.xSpdDist > 0 or self.xSpdType in [100, 101]) and self.guidance_level > 0 and not nav_bump_passed:
       if self.xSpdType == 22 and self.bump_display is not None and abs(self.xSpdDist-self.bump_display['distance']) < 15:
         self.xSpdLimit = self.bump_display['target']
@@ -1253,7 +880,7 @@ class GuidanceProcessor:
     if self.guidance_level > 1 and getattr(self, "section_speed_limit", 0) > 0:
       sdi_speed = min(sdi_speed, self.section_speed_limit * self.autoNaviSpeedSafetyFactor)
 
-    ### TBT 속도제어
+
     atc_desired, self.atcType, self.atcSpeed, self.atcDist = self.update_auto_turn(v_ego*3.6, sm, self.xTurnInfo, self.xDistToTurn, True)
     atc_desired_next, _, _, _ = self.update_auto_turn(v_ego*3.6, sm, self.xTurnInfoNext, self.xDistToTurnNext, False)
     # Relax only this maneuver's TBT cap. The next turn, camera, bump, route,
@@ -1271,7 +898,7 @@ class GuidanceProcessor:
       # )
       #self.debugText = "" #f" {self.nSdiType}/{self.nSdiSpeedLimit}/{self.nSdiDist},BLOCK:{self.nSdiBlockType}/{self.nSdiBlockSpeed}/{self.nSdiBlockDist}, PLUS:{self.nSdiPlusType}/{self.nSdiPlusSpeedLimit}/{self.nSdiPlusDist}"
     #elif self.nGoPosDist > 0 and self.guidance_level > 1:
-    #  self.debugText = " 목적지:{:.1f}km/{:.1f}분 남음".format(self.nGoPosDist/1000., self.nGoPosTime / 60)
+
     else:
       #self.debugText = ""
       pass
@@ -1386,40 +1013,7 @@ class GuidanceProcessor:
 
       self.debugText += f"route={route_speed:.1f}"#f"desired={desired_speed:.1f},{source},g={self.gas_override_speed:.0f}"
 
-    left_spd_sec = 100
-    left_tbt_sec = 100
-    if self.autoNaviCountDownMode > 0:
-      if self.xSpdType == 22 and self.autoNaviCountDownMode == 1: # speed bump
-        pass
-      else:
-        if self.xSpdDist > 0 and not nav_bump_passed:
-          left_spd_sec = min(self.left_spd_sec, int(max(self.xSpdDist - v_ego, 1) / max(1, v_ego) + 0.5))
-
-      if self.xDistToTurn > 0:
-        left_tbt_sec = min(self.left_tbt_sec, int(max(self.xDistToTurn - v_ego, 1) / max(1, v_ego) + 0.5))
-
-    self.left_spd_sec = left_spd_sec
-    self.left_tbt_sec = left_tbt_sec
-
-    left_sec = min(left_spd_sec, left_tbt_sec)
-
-    if left_sec > 11:
-      self.left_sec = 100
-      self.max_left_sec = 100
-    else:
-      self.sdi_inform = True if source in ["cam", "hda"] else False
-      self.max_left_sec = min(11, max(6, int(v_ego_kph/10) + 1))
-
-    if left_sec != self.left_sec:
-      if left_sec == self.max_left_sec and self.sdi_inform:
-        self.distance_countdown_seconds = 11
-      elif 1 <= left_sec < self.max_left_sec:
-        self.distance_countdown_seconds = left_sec
-      elif left_sec == 0 and self.left_sec == 1:
-        self.distance_countdown_seconds = left_sec
-
-      self.left_sec = left_sec
-
+    left_spd_sec, left_tbt_sec = self._update_countdown(v_ego, v_ego_kph, source, nav_bump_passed)
 
     tbt_now = time.monotonic()
     # This subscriber polls at 10 Hz; check sample validity and age directly.
@@ -1458,6 +1052,7 @@ class GuidanceProcessor:
     msg.kisaNavigation.remote = remote_ip
     msg.kisaNavigation.xSpdType = -1 if nav_bump_passed else int(self.xSpdType)
     msg.kisaNavigation.xSpdLimit = 0 if nav_bump_passed else int(self.xSpdLimit)
+    # KYD: The HUD selects road notices from the numeric type, speed and distance.
     msg.kisaNavigation.xSpdLimitOrg = 0 if nav_bump_passed else int(self.xSpdLimit_org)
     msg.kisaNavigation.xSpdDist = 0 if nav_bump_passed else int(self.xSpdDist)
     msg.kisaNavigation.xSpdCountDown = int(left_spd_sec)
@@ -1482,7 +1077,6 @@ class GuidanceProcessor:
 
     msg.kisaNavigation.nGoPosDist = self.nGoPosDist
     msg.kisaNavigation.nGoPosTime = self.nGoPosTime
-    msg.kisaNavigation.szSdiDescr = self._get_sdi_descr(-1 if self.nSdiType == 0 and self.nSdiDist == 0 else self.nSdiType)
 
     #coords_str = ";".join([f"{x},{y}" for x, y in coords])
     coords_str = ";".join([f"{x:.2f},{y:.2f},{d:.2f}" for (x, y), d in zip(coords, distances, strict=False)])
@@ -1551,151 +1145,104 @@ class GuidanceProcessor:
     except subprocess.CalledProcessError:
       print("timed.failed_setting_time")
 
-  def update(self, json):
-    def _i(v, default=0):
-      return default if v is None else int(v)
-    def _f(v, default=0.0):
-      return default if v is None else float(v)  
-    def _s(v, default=""):
-      return default if v is None else str(v)  
-    if json is None:
+  def ingest_packet(self, payload):
+    if payload is None:
       return
-    if "guidanceIndex" in json:
-      self.guidance_update_index = int(json.get("guidanceIndex") or self.guidance_update_index + 1)
+    if "guidanceIndex" in payload:
+      self.guidance_update_index = int(payload.get("guidanceIndex") or self.guidance_update_index + 1)
+    if self.guidance_update_index % 60 == 0 and "epochTime" in payload:
+      epoch = payload.get("epochTime")
+      if epoch is not None and not PC:
+        self.set_time(int(epoch), payload.get("timezone", "Asia/Seoul"))
 
-    #print(json)
-    if self.guidance_update_index % 60 == 0 and "epochTime" in json:
-      epoch = json.get("epochTime")
-      if epoch is not None:
-        # op는 ntp를 사용하기때문에... 필요없는 루틴으로 보임.
-        timezone_remote = json.get("timezone", "Asia/Seoul")
-
-        if not PC:
-          self.set_time(int(epoch), timezone_remote)
-
-      #self._update_system_time(int(json.get("epochTime")), timezone_remote)
-
-    if "commandName" in json:
-      #print(json.get("commandName"), json.get("commandArgument"))
+    if "commandName" in payload:
       self.command_index = self.guidance_update_index
-      self.command_name = json.get("commandName")
-      self.command_argument = json.get("commandArgument")
+      self.command_name = payload.get("commandName")
+      self.command_argument = payload.get("commandArgument")
       print(f"commandName = {self.command_name}, {self.command_argument}")
 
     self.active_count = 80
-    now = time.monotonic()
+    received_at = time.monotonic()
+    if "goalPosX" in payload and payload.get("goalPosX") is not None and payload.get("goalPosY") is not None:
+      self.goalPosX = float(payload.get("goalPosX", self.goalPosX))
+      self.goalPosY = float(payload.get("goalPosY", self.goalPosY))
+      self.szGoalName = payload.get("szGoalName", self.szGoalName)
+    if "nRoadLimitSpeed" in payload:
+      self._read_route_guidance(payload, received_at)
+    if "latitude" in payload:
+      self._read_phone_position(payload, received_at)
 
-    if "goalPosX" in json:
-      gx = json.get("goalPosX")
-      gy = json.get("goalPosY")
-      if gx is not None and gy is not None:
-        self.goalPosX = float(json.get("goalPosX", self.goalPosX))
-        self.goalPosY = float(json.get("goalPosY", self.goalPosY))
-        self.szGoalName = json.get("szGoalName", self.szGoalName)
+  def _read_route_guidance(self, payload, now):
+    def int_or_default(value, default):
+      return default if value is None else int(value)
 
-    if "nRoadLimitSpeed" in json:
-      #print(json)
-      self.navigation_packet_stamp = now
-      self.active_sdi_count = self.active_sdi_count_max
-      ### roadLimitSpeed
-      nRoadLimitSpeed = int(json.get("nRoadLimitSpeed", 20))
-      raw_limit = (nRoadLimitSpeed-20)/10 if nRoadLimitSpeed > 200 else nRoadLimitSpeed
-      self.road_limit_raw = raw_limit if 0 < raw_limit <= 140 else 0
-      self.road_limit_stamp = now if self.road_limit_raw else None
-      if nRoadLimitSpeed > 0:
-        if nRoadLimitSpeed > 200:
-          nRoadLimitSpeed = (nRoadLimitSpeed - 20) / 10
-        elif nRoadLimitSpeed == 120:
-          nRoadLimitSpeed = 115 # 120 -> 115 fix bug
-      else:
-        nRoadLimitSpeed = 30
-      #self.nRoadLimitSpeed = nRoadLimitSpeed
-      if self.nRoadLimitSpeed != nRoadLimitSpeed:
-        self.nRoadLimitSpeed_counter += 1
-        if self.nRoadLimitSpeed_counter > 5:
-          self.nRoadLimitSpeed = nRoadLimitSpeed
-      else:
-        self.nRoadLimitSpeed_counter = 0
+    def text_or_default(value):
+      return "" if value is None else str(value)
 
-      ### SDI
-      self.nSdiType = _i(json.get("nSdiType"), -1)
-      self.nSdiSpeedLimit = _i(json.get("nSdiSpeedLimit"), 0)
-      self.nSdiSection = _i(json.get("nSdiSection"), -1)
-      self.nSdiDist = _i(json.get("nSdiDist"), -1)
-      self.nSdiBlockType = _i(json.get("nSdiBlockType"), -1)
-      self.nSdiBlockSpeed = _i(json.get("nSdiBlockSpeed"), 0)
-      self.nSdiBlockDist = _i(json.get("nSdiBlockDist"), 0)
-
-      self.nSdiPlusType = _i(json.get("nSdiPlusType"), -1)
-      self.nSdiPlusSpeedLimit = _i(json.get("nSdiPlusSpeedLimit"), 0)
-      self.nSdiPlusDist = _i(json.get("nSdiPlusDist"), 0)
-      self.nSdiPlusBlockType = _i(json.get("nSdiPlusBlockType"), -1)
-      self.nSdiPlusBlockSpeed = _i(json.get("nSdiPlusBlockSpeed"), 0)
-      self.nSdiPlusBlockDist = _i(json.get("nSdiPlusBlockDist"), 0)
-      # The legacy speed path defaults missing road categories to 0. Display requires explicit data.
-      road_category = json.get("roadcate", json.get("roadCate"))
-      highway = type(road_category) in (int, str) and road_category in (0, 1, "0", "1")
-      self.navi_highway_stamp = now if highway else None
-      self.roadcate = _i(json.get("roadcate"), 0)
-
-      ## GuidePoint
-      self.nTBTDist = int(json.get("nTBTDist", 0))
-      self.nTBTTurnType = int(json.get("nTBTTurnType", -1))
-      self.szTBTMainText = _s(json.get("szTBTMainText"))
-      self.szNearDirName = _s(json.get("szNearDirName"))
-      self.szFarDirName = _s(json.get("szFarDirName"))
-
-      self.nTBTNextRoadWidth = int(json.get("nTBTNextRoadWidth", 0))
-      self.nTBTDistNext = int(json.get("nTBTDistNext", 0))
-      self.nTBTTurnTypeNext = int(json.get("nTBTTurnTypeNext", -1))
-      self.szTBTMainTextNext = json.get("szTBTMainText", "")
-
-      self.nGoPosDist = int(json.get("nGoPosDist", 0))
-      self.nGoPosTime = int(json.get("nGoPosTime", 0))
-      self.szPosRoadName = _s(json.get("szPosRoadName"))
-      if self.szPosRoadName == "null":
-        self.szPosRoadName = ""
-
-      from openpilot.selfdrive.kisapilot.signal_follow import lane_guidance
-      # Replace on every navigation packet so omitted points cannot stay stale.
-      self.signal_lane_points = lane_guidance(json)
-      self.vpPosPointLatNavi = float(json.get("vpPosPointLat", 0.0))
-      self.vpPosPointLonNavi = float(json.get("vpPosPointLon", 0.0))
-      if self.vpPosPointLatNavi != 0.0:
-        self.last_update_gps_time_navi = self.last_calculate_gps_time = now
-        self.nPosAngle = float(json.get("nPosAngle", self.nPosAngle))
-
-      self.nPosSpeed = float(json.get("nPosSpeed", self.nPosSpeed))
-      self._update_tbt()
-      self.tbt_blinker_stamp = now if "nTBTTurnType" in json and "nTBTDist" in json else 0.
-      self._update_sdi()
-      # print(
-      #   f"sdi = {self.nSdiType}, {self.nSdiSpeedLimit}, {self.nSdiPlusType}, " +
-      #   f"tbt = {self.nTBTTurnType}, {self.nTBTDist}, " +
-      #   f"next = {self.nTBTTurnTypeNext}, {self.nTBTDistNext}"
-      # )
-      #print(json)
+    self.navigation_packet_stamp = now
+    self.active_sdi_count = self.active_sdi_count_max
+    encoded_limit = int(payload.get("nRoadLimitSpeed", 20))
+    raw_kph = (encoded_limit - 20) / 10 if encoded_limit > 200 else encoded_limit
+    self.road_limit_raw = raw_kph if 0 < raw_kph <= 140 else 0
+    self.road_limit_stamp = now if self.road_limit_raw else None
+    # KYD: Preserve the display correction and the existing limit-change counter.
+    display_kph = 30 if encoded_limit <= 0 else 115 if encoded_limit == 120 else raw_kph
+    if display_kph == self.nRoadLimitSpeed:
+      self.nRoadLimitSpeed_counter = 0
     else:
-      #print(json)
-      pass
+      self.nRoadLimitSpeed_counter += 1
+      if self.nRoadLimitSpeed_counter > 5:
+        self.nRoadLimitSpeed = display_kph
 
-    # 3초간 navi 데이터가 없으면, phone gps로 업데이트
-    if "latitude" in json:
-      self.nPosAnglePhone = _f(json.get("heading"), self.nPosAngle)
-      self.phone_latitude = _f(json.get("latitude"), self.vpPosPointLatNavi)
-      self.phone_longitude = _f(json.get("longitude"), self.vpPosPointLonNavi)
-      self.phone_gps_accuracy = _f(json.get("accuracy"), 0)
-      if self.phone_gps_accuracy < 15.0:
-        self.phone_gps_frame += 1
-      if (now - self.last_update_gps_time_navi) > 3.0:
-        self.vpPosPointLatNavi = self.phone_latitude
-        self.vpPosPointLonNavi = self.phone_longitude
+    for field, default in _SAFETY_FIELD_DEFAULTS:
+      setattr(self, field, int_or_default(payload.get(field), default))
+    road_category = payload.get("roadcate", payload.get("roadCate"))
+    highway = type(road_category) in (int, str) and road_category in (0, 1, "0", "1")
+    self.navi_highway_stamp = now if highway else None
+    self.roadcate = int_or_default(payload.get("roadcate"), 0)
 
-        self.nPosAngle = self.nPosAnglePhone
-        # self.nPosSpeed = self.ve # TODO speed from v_ego
-        self.last_update_gps_time_phone = self.last_calculate_gps_time = now        
-        self.nPosSpeed = float(json.get("gps_speed", 0))
-        print(f"phone gps: {self.vpPosPointLatNavi}, {self.vpPosPointLonNavi}, {self.phone_gps_accuracy}, {self.nPosSpeed}")
+    for field, key, convert, default in _TURN_FIELDS:
+      value = payload.get(key, default)
+      if convert is str:
+        value = text_or_default(value)
+      elif convert is int:
+        value = int(value)
+      setattr(self, field, value)
+    if self.szPosRoadName == "null":
+      self.szPosRoadName = ""
+
+    from openpilot.selfdrive.kisapilot.signal_follow import lane_guidance
+    self.signal_lane_points = lane_guidance(payload)
+    self.vpPosPointLatNavi = float(payload.get("vpPosPointLat", 0.0))
+    self.vpPosPointLonNavi = float(payload.get("vpPosPointLon", 0.0))
+    if self.vpPosPointLatNavi != 0.0:
+      self.last_update_gps_time_navi = self.last_calculate_gps_time = now
+      self.nPosAngle = float(payload.get("nPosAngle", self.nPosAngle))
+
+    self.nPosSpeed = float(payload.get("nPosSpeed", self.nPosSpeed))
+    self._update_tbt()
+    self.tbt_blinker_stamp = now if "nTBTTurnType" in payload and "nTBTDist" in payload else 0.
+    self._update_sdi()
+
+  def _read_phone_position(self, payload, now):
+    # KYD: Use the phone fix once app route positions have been absent for three seconds.
+    def float_or_default(value, default):
+      return default if value is None else float(value)
+
+    self.nPosAnglePhone = float_or_default(payload.get("heading"), self.nPosAngle)
+    self.phone_latitude = float_or_default(payload.get("latitude"), self.vpPosPointLatNavi)
+    self.phone_longitude = float_or_default(payload.get("longitude"), self.vpPosPointLonNavi)
+    self.phone_gps_accuracy = float_or_default(payload.get("accuracy"), 0)
+    if self.phone_gps_accuracy < 15.0:
+      self.phone_gps_frame += 1
+    if (now - self.last_update_gps_time_navi) > 3.0:
+      self.vpPosPointLatNavi = self.phone_latitude
+      self.vpPosPointLonNavi = self.phone_longitude
+
+      self.nPosAngle = self.nPosAnglePhone
+      self.last_update_gps_time_phone = self.last_calculate_gps_time = now
+      self.nPosSpeed = float(payload.get("gps_speed", 0))
+      print(f"phone gps: {self.vpPosPointLatNavi}, {self.vpPosPointLonNavi}, {self.phone_gps_accuracy}, {self.nPosSpeed}")
 
   def select_source(self, source):
     """Clear guidance tied to the previous app when the selected source changes."""
@@ -1718,4 +1265,4 @@ class GuidanceProcessor:
     self.nRoadLimitSpeed = self.nPosSpeed = 0
     self.vpPosPointLatNavi = self.vpPosPointLonNavi = 0
     self.last_update_gps_time_navi = 0
-    self.szSdiDescr = self.szTBTMainText = self.szTBTMainTextNext = ""
+    self.szTBTMainText = self.szTBTMainTextNext = ""

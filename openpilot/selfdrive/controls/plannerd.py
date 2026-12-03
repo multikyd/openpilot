@@ -20,33 +20,38 @@ from openpilot.selfdrive.kisapilot.driving_policy import KisaLongitudinalPolicy
 
 
 def log_highway_overtake_candidate(sm, last_logged):
-  """Observe opportunities without issuing a lane-change or signal request."""
-  now = sm.logMonoTime['modelV2'] * 1e-9
-  services = ('carState', 'carControl', 'kisaNavigation', 'radarState')
-  if (now - last_logged < 1. or not sm['kisaNavigation'].naviHighway or
-      not sm.all_checks(services) or
-      any(abs(now - sm.logMonoTime[s] * 1e-9) > .3 for s in services)):
+  # KYD: record candidates independently of the signal and actuation paths.
+  stamp = sm.logMonoTime["modelV2"] * 1e-9
+  required = ("carState", "carControl", "kisaNavigation", "radarState")
+  if stamp - last_logged < 1. or not sm["kisaNavigation"].naviHighway or not sm.all_checks(required):
+    return last_logged
+  if any(abs(stamp - sm.logMonoTime[name] * 1e-9) > .3 for name in required):
     return last_logged
 
-  cs, cc = sm['carState'], sm['carControl']
-  lead = sm['radarState'].leadOne
-  speed_kph = cs.vEgo * CV.MS_TO_KPH
-  lead_kph = lead.vLead * CV.MS_TO_KPH
-  if (not (cs.canValid and cc.latActive and cc.longActive and lead.present and lead.radar) or
-      not (speed_kph >= 70. and speed_kph <= cs.vCruise + 5. and cs.vCruise <= V_CRUISE_MAX) or
-      not (0. <= lead_kph <= cs.vCruise - 10. and 10. <= lead.dRel <= 100. and lead.modelProb >= .9) or
-      not math.isfinite(lead.vRel)):
+  state = sm["carState"]
+  control = sm["carControl"]
+  front = sm["radarState"].leadOne
+  ego_speed = state.vEgo * CV.MS_TO_KPH
+  front_speed = front.vLead * CV.MS_TO_KPH
+  cruise_speed = state.vCruise
+  if not (state.canValid and control.latActive and control.longActive and front.present and front.radar):
+    return last_logged
+  if not (70. <= ego_speed <= cruise_speed + 5. and cruise_speed <= V_CRUISE_MAX):
+    return last_logged
+  if not (0. <= front_speed <= cruise_speed - 10. and 10. <= front.dRel <= 100. and front.modelProb >= .9):
+    return last_logged
+  if not math.isfinite(front.vRel):
     return last_logged
 
-  cloudlog.event('highway_overtake_observation', speed_kph=speed_kph, cruise_kph=float(cs.vCruise),
-                 lead_track=int(lead.radarTrackId), lead_distance_m=float(lead.dRel), lead_speed_kph=lead_kph,
-                 closing_kph=-lead.vRel * CV.MS_TO_KPH,
-                 left_lane_marking=int(cs.leftLaneLine), right_lane_marking=int(cs.rightLaneLine),
-                 left_oem_ready=bool(cs.leftOemLaneChangeReady), right_oem_ready=bool(cs.rightOemLaneChangeReady),
-                 left_bsm=bool(cs.leftBlindspot), right_bsm=bool(cs.rightBlindspot),
-                 left_blinker=bool(cs.leftBlinker), right_blinker=bool(cs.rightBlinker),
+  cloudlog.event("highway_overtake_observation", speed_kph=ego_speed, cruise_kph=float(cruise_speed),
+                 lead_track=int(front.radarTrackId), lead_distance_m=float(front.dRel), lead_speed_kph=front_speed,
+                 closing_kph=-front.vRel * CV.MS_TO_KPH,
+                 left_lane_marking=int(state.leftLaneLine), right_lane_marking=int(state.rightLaneLine),
+                 left_oem_ready=bool(state.leftOemLaneChangeReady), right_oem_ready=bool(state.rightOemLaneChangeReady),
+                 left_bsm=bool(state.leftBlindspot), right_bsm=bool(state.rightBlindspot),
+                 left_blinker=bool(state.leftBlinker), right_blinker=bool(state.rightBlinker),
                  rear_approach_verified=False)
-  return now
+  return stamp
 
 
 def observe_overtake_plan(sm, plan, last_logged):

@@ -170,6 +170,7 @@ class WifiManager:
     except Exception:
       # missing, or too slow to answer: AGNOS runs D-Bus in the background, which can be starved or out of memory
       cloudlog.exception("Failed to connect to system D-Bus")
+      # KYD: Leave explicit empty handles when Wi-Fi initialization fails.
       self._router_main = None
       self._conn_monitor = None
       self._exit = True

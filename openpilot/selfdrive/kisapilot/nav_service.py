@@ -6,7 +6,6 @@ import json
 import math
 import os
 import socket
-import struct
 import subprocess
 import threading
 import time
@@ -31,9 +30,13 @@ from openpilot.selfdrive.kisapilot.driving_policy import MyMovingAverage
 from openpilot.common.hardware import PC, COMMA_HARDWARE
 from openpilot.common.constants import CV
 
-from openpilot.selfdrive.kisapilot.nav_guidance import GuidanceProcessor
+from openpilot.selfdrive.kisapilot.nav_diagnostics import debug_record, finite_number
+from openpilot.selfdrive.kisapilot.nav_guidance import NavigationGuidance
+from openpilot.selfdrive.kisapilot.nav_route import route_window, vehicle_coordinates, sample_path, first_curve_speed
+from openpilot.selfdrive.kisapilot.nav_signal_input import (SIGNAL_MOVEMENTS, LEGACY_LAMP_PRIORITY, directional_signal,
+                                                           movement_phase, normalized_position, signal_from_sinf, usable_signal)
 from openpilot.selfdrive.kisapilot.nav_source import NaviSourceMux
-from openpilot.selfdrive.kisapilot.nav_transport import DISCOVERY_PORTS, NaviTcpServer
+from openpilot.selfdrive.kisapilot.nav_transport import DISCOVERY_PORTS, NaviTcpServer, receive_datagrams
 
 from openpilot.common.gps import get_gps_location_service
 
@@ -45,7 +48,15 @@ except ImportError:
 
 NetworkType = log.DeviceState.NetworkType
 
-NAVI_EVENT_TYPES = ("complexCrossroad", "rgdata", "vrtx", "ssinf", "sinf", "route")
+# KYD: A combined packet is applied in protocol order.
+_PACKET_HANDLERS = {
+  "complexCrossroad": "handle_complex_crossroad",
+  "rgdata": "apply_guidance_update",
+  "vrtx": "handle_route",
+  "ssinf": "handle_traffic_light_detail",
+  "sinf": "handle_traffic_light",
+  "route": "handle_route",
+}
 NAVI_DEBUG_PARAM = "KisaNavigationDebug"
 NAVI_IMAGE_PARAM = "KisaNavigationImage"
 NAVI_IMAGE_BASE64_MAX_CHARS = 6 * 1024 * 1024
@@ -58,189 +69,26 @@ BROADCAST_NETWORK_ERROR_LOG_INTERVAL = 30.0
 AUTO_ONROAD_TMUX_DELAY_SECONDS = float(os.environ.get("KISA_AUTO_ONROAD_TMUX_DELAY_SECONDS", "60"))
 
 
-################ KisaNavigation
-## 국가법령정보센터: 도로설계기준
-#V_CURVE_LOOKUP_BP = [0., 1./800., 1./670., 1./560., 1./440., 1./360., 1./265., 1./190., 1./135., 1./85., 1./55., 1./30., 1./15.]
-#V_CRUVE_LOOKUP_VALS = [300, 150, 120, 110, 100, 90, 80, 70, 60, 50, 45, 35, 30]
-V_CURVE_LOOKUP_BP = [0., 1./800., 1./670., 1./560., 1./440., 1./360., 1./265., 1./190., 1./135., 1./85., 1./55., 1./30., 1./25.]
-V_CRUVE_LOOKUP_VALS = [300, 150, 120, 110, 100, 90, 80, 70, 60, 50, 40, 15, 5]
+_NOTICE_LOG_LABELS = {
+  0: 'Signal speed enforcement',
+  1: 'Fixed speed camera',
+  2: 'Section control start',
+  3: 'Section control end',
+  4: 'Section control',
+  7: 'Mobile speed camera',
+  8: 'Speed camera zone',
+  13: 'Traffic data',
+  17: 'Parking enforcement',
+  20: 'School zone start',
+  21: 'School zone end',
+  22: 'Speed bump',
+  29: 'Accident-prone section',
+  30: 'Sharp curve',
+  38: 'Frequent speeding',
+  63: 'Drowsy rest area',
+  84: 'Road caution',
+}
 
-# Haversine formula to calculate distance between two GPS coordinates
-#haversine_cache = {}
-def haversine(lon1, lat1, lon2, lat2):
-    #key = (lon1, lat1, lon2, lat2)
-    #if key in haversine_cache:
-    #    return haversine_cache[key]
-
-    R = 6371000  # Radius of Earth in meters
-    phi1, phi2 = math.radians(lat1), math.radians(lat2)
-    dphi = math.radians(lat2 - lat1)
-    dlambda = math.radians(lon2 - lon1)
-
-    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
-    distance = 2 * R * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-
-    #haversine_cache[key] = distance
-    return distance
-
-
-# Get the closest point on a segment between two coordinates
-def closest_point_on_segment(p1, p2, current_position):
-    x1, y1 = p1
-    x2, y2 = p2
-    px, py = current_position
-
-    dx = x2 - x1
-    dy = y2 - y1
-    if dx == 0 and dy == 0:
-        return p1  # p1 and p2 are the same point
-
-    # Parameter t is the projection factor onto the line segment
-    t = ((px - x1) * dx + (py - y1) * dy) / (dx * dx + dy * dy)
-    t = max(0, min(1, t))  # Clamp t to the segment
-
-    closest_x = x1 + t * dx
-    closest_y = y1 + t * dy
-
-    return (closest_x, closest_y)
-
-
-# Get path after a certain distance from the current position
-def get_path_after_distance(start_index, coordinates, current_position, distance_m):
-    total_distance = 0
-    path_after_distance = []
-    closest_index = -1
-    closest_point = None
-    min_distance = float('inf')
-
-    start_index = max(0, start_index - 2)
-
-    # 가까운 점만 탐색하도록 수정
-    for i in range(start_index, len(coordinates) - 1):
-        p1 = coordinates[i]
-        p2 = coordinates[i + 1]
-        candidate_point = closest_point_on_segment(p1, p2, current_position)
-        distance = haversine(current_position[0], current_position[1], candidate_point[0], candidate_point[1])
-
-        if distance < min_distance:
-            min_distance = distance
-            closest_point = candidate_point
-            closest_index = i
-        elif distance > min_distance and min_distance < 10:
-            break
-
-    start_index = closest_index
-    # Start from the closest point and calculate the path after the specified distance
-    if closest_index != -1:
-        path_after_distance.append(closest_point)
-
-        path_after_distance.append(coordinates[closest_index + 1])
-        total_distance = haversine(closest_point[0], closest_point[1], coordinates[closest_index + 1][0],
-                                   coordinates[closest_index + 1][1])
-
-        # Traverse the path forward from the next point
-        for i in range(closest_index + 1, len(coordinates) - 1):
-            coord1 = coordinates[i]
-            coord2 = coordinates[i + 1]
-            segment_distance = haversine(coord1[0], coord1[1], coord2[0], coord2[1])
-
-            if total_distance + segment_distance >= distance_m and segment_distance > 0:
-                remaining_distance = distance_m - total_distance
-                ratio = remaining_distance / segment_distance
-                interpolated_lon = coord1[0] + ratio * (coord2[0] - coord1[0])
-                interpolated_lat = coord1[1] + ratio * (coord2[1] - coord1[1])
-                path_after_distance.append((interpolated_lon, interpolated_lat))
-                break
-
-            total_distance += segment_distance
-            path_after_distance.append(coord2)
-
-    return path_after_distance, start_index, closest_point
-
-
-def calculate_angle(point1, point2):
-    delta_lon = point2[0] - point1[0]
-    delta_lat = point2[1] - point1[1]
-    return math.degrees(math.atan2(delta_lat, delta_lon))
-
-# Convert GPS coordinates to relative x, y coordinates based on a reference point and heading
-def gps_to_relative_xy(gps_path, reference_point, heading_deg):
-    ref_lon, ref_lat = reference_point
-    relative_coordinates = []
-
-    # Convert heading from degrees to radians
-    heading_rad = math.radians(heading_deg)
-
-    for lon, lat in gps_path:
-        # Convert lat/lon differences to meters (assuming small distances for simple approximation)
-        x = (lon - ref_lon) * 40008000 * math.cos(math.radians(ref_lat)) / 360
-        y = (lat - ref_lat) * 40008000 / 360
-
-        # Rotate coordinates based on the heading angle to align with the car's direction
-        x_rot = x * math.cos(heading_rad) - y * math.sin(heading_rad)
-        y_rot = x * math.sin(heading_rad) + y * math.cos(heading_rad)
-
-        relative_coordinates.append((y_rot, x_rot))
-
-    return relative_coordinates
-
-
-def resample_relative_coords(relative_coords, distance_interval):
-    cleaned = []
-    for point in relative_coords:
-        if not isinstance(point, (tuple, list)) or len(point) != 2:
-            continue
-        try:
-            x = float(point[0])
-            y = float(point[1])
-        except (TypeError, ValueError):
-            continue
-        if not math.isfinite(x) or not math.isfinite(y):
-            continue
-        cleaned.append((x, y))
-
-    if len(cleaned) < 2:
-        return [], []
-
-    if SHAPELY_AVAILABLE and len(cleaned) <= 5000:
-        try:
-            line = LineString(cleaned)
-            resampled_points = []
-            resampled_distances = []
-            current_distance = 0.0
-            while current_distance <= line.length:
-                point = line.interpolate(current_distance)
-                resampled_points.append((point.x, point.y))
-                resampled_distances.append(current_distance)
-                current_distance += distance_interval
-            return resampled_points, resampled_distances
-        except Exception as e:
-            print(f"[nav_service] shapely resample failed: {e}")
-
-    return cleaned, [i * distance_interval for i in range(len(cleaned))]
-
-
-# Calculate curvature given three points using a faster vector-based method
-#curvature_cache = {}
-def calculate_curvature(p1, p2, p3):
-    #key = (p1, p2, p3)
-    #if key in curvature_cache:
-    #    return curvature_cache[key]
-
-    v1 = (p2[0] - p1[0], p2[1] - p1[1])
-    v2 = (p3[0] - p2[0], p3[1] - p2[1])
-
-    cross_product = v1[0] * v2[1] - v1[1] * v2[0]
-    len_v1 = math.sqrt(v1[0] ** 2 + v1[1] ** 2)
-    len_v2 = math.sqrt(v2[0] ** 2 + v2[1] ** 2)
-
-    if len_v1 * len_v2 == 0:
-        curvature = 0
-    else:
-        curvature = cross_product / (len_v1 * len_v2 * len_v1)
-
-    #curvature_cache[key] = curvature
-    return curvature
 
 class NavigationService:
   def __init__(self):
@@ -251,7 +99,7 @@ class NavigationService:
     self.sm = messaging.SubMaster(['deviceState', 'carState', 'controlsState', 'radarState', 'longitudinalPlan', 'modelV2', 'selfdriveState', 'carControl', 'lateralPlan', self.gps_location_service, 'userBookmark'])
     self.pm = messaging.PubMaster(['kisaNavigation'])
 
-    self.guidance = GuidanceProcessor()
+    self.guidance = NavigationGuidance()
     # Drain every IMU sample at 10 Hz; SubMaster would retain only the newest.
     self.bump_accel_sock = messaging.sub_sock("accelerometer")
 
@@ -292,427 +140,191 @@ class NavigationService:
 
   def get_broadcast_address(self):
     try:
-      route = subprocess.check_output(
-        ["ip", "route", "show", "default"],
-        text=True
-      )
-
-      m = re.search(r"dev\s+(\S+)", route)
-      if not m:
-        return "255.255.255.255"
-
-      iface = m.group(1)
-
-      out = subprocess.check_output(
-        ["ip", "-4", "addr", "show", iface],
-        text=True
-      )
-
-      m = re.search(r"brd\s+(\d+\.\d+\.\d+\.\d+)", out)
-      if m:
-        return m.group(1)
-
-    except Exception as e:
-      print(f"[nav_service] failed to resolve broadcast address: {e}")
+      default_routes = subprocess.check_output(("ip", "route", "show", "default"), text=True)
+      device_match = re.search(r"dev\s+(\S+)", default_routes)
+      if device_match:
+        addresses = subprocess.check_output(("ip", "-4", "addr", "show", device_match[1]), text=True)
+        destination = re.search(r"brd\s+(\d+\.\d+\.\d+\.\d+)", addresses)
+        if destination:
+          return destination[1]
+    except Exception as error:
+      print(f"[nav_service] failed to resolve broadcast address: {error}")
     return "255.255.255.255"
 
   def get_local_ip(self):
-      try:
-          # 외부 서버와의 연결을 통해 로컬 IP 확인
-          with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-              s.connect(("8.8.8.8", 80))  # Google DNS로 연결 시도
-              return s.getsockname()[0]
-      except Exception:
-          return None
+    try:
+      with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect(("8.8.8.8", 80))
+        return probe.getsockname()[0]
+    except Exception:
+      return None
 
 
-  # 브로드캐스트 메시지 전송
+  def _publish_navigation(self):
+    self.sm.update(0)
+    for event in messaging.drain_sock(self.bump_accel_sock):
+      accel = event.accelerometer
+      if event.valid and accel.which() == "acceleration":
+        self.guidance.bump_memory.sensor(accel.timestamp * 1e-9, accel.acceleration.v)
+
+    remote_addr = self.remote_addr
+    remote_ip = remote_addr[0] if remote_addr is not None else ""
+    model_curve_speed = self.calculate_curve_speed(self.sm)
+    # KYD: Publish the existing vision-based speed preview without enabling route geometry control.
+    self.guidance.update_navi(remote_ip, self.sm, self.pm, model_curve_speed, [], [], 300, self.gps_location_service)
+    self._refresh_signal_context()
+    return remote_addr
+
   def broadcast_version_info(self):
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    frame = 0
-    next_broadcast_time = 0.0
-    last_network_error_log_time = 0.0
-
-    rk = Ratekeeper(10, print_delay_threshold=None)
-
-    while self.is_running:
-      try:
-        self.sm.update(0)
-        for event in messaging.drain_sock(self.bump_accel_sock):
-          accel = event.accelerometer
-          if event.valid and accel.which() == "acceleration":
-            self.guidance.bump_memory.sensor(accel.timestamp * 1e-9, accel.acceleration.v)
-        remote_addr = self.remote_addr
-        remote_ip = remote_addr[0] if remote_addr is not None else ""
-        vturn_speed = self.calculate_curve_speed(self.sm)
-        #coords, distances, route_speed = self.estimate_route_speed()
-        coords, distances, route_speed = [], [], 300
-
-        #print("coords=", coords)
-        #print("curvatures=", curvatures)
-        self.guidance.update_navi(remote_ip, self.sm, self.pm, vturn_speed, coords, distances, route_speed, self.gps_location_service)
-        self._refresh_signal_context()
-
-        now = time.monotonic()
-        if now >= next_broadcast_time:
-          next_broadcast_time = now + (BROADCAST_REMOTE_INTERVAL if remote_addr is not None else BROADCAST_INTERVAL)
-          try:
-            self.broadcast_ip = self.get_broadcast_address() if remote_addr is None else remote_addr[0]
-            if not PC:
-              ip_address = socket.gethostbyname(socket.gethostname())
-            else:
-              ip_address = self.get_local_ip()
-            if ip_address is None:
-              raise OSError(errno.ENETUNREACH, "Network is unreachable")
-            if ip_address != self.ip_address:
-              self.ip_address = ip_address
-              self.remote_addr = None
-              self.params_memory.put("NetworkAddress", self.ip_address)
-
-            msg = self.build_discovery_message()
-            if self.broadcast_ip is not None:
-              dat = msg.encode('utf-8')
-              for navi_port in DISCOVERY_PORTS:
-                sock.sendto(dat, (self.broadcast_ip, navi_port))
-            #for i in range(1, 255):
-            #  ip_tuple = socket.inet_aton(self.broadcast_ip)
-            #  new_ip = ip_tuple[:-1] + bytes([i])
-            #  address = (socket.inet_ntoa(new_ip), self.broadcast_port)
-            #  sock.sendto(dat, address)
-
-            if remote_addr is None:
-              #print(f"Broadcasting: {self.broadcast_ip}:{msg}")
-              if not self.navd_active:
-                #print("clear path_points: navd_active: ", self.navd_active)
-                self.navi_points = []
-                self.navi_points_active = False
-
-          except OSError as e:
-            if e.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN):
+    gate = Ratekeeper(10, print_delay_threshold=None)
+    announcement_due, last_failure_note = 0., 0.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as broadcast_socket:
+      broadcast_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+      while self.is_running:
+        try:
+          peer = self._publish_navigation()
+          now = time.monotonic()
+          if now >= announcement_due:
+            interval = BROADCAST_INTERVAL if peer is None else BROADCAST_REMOTE_INTERVAL
+            announcement_due = now + interval
+            try:
+              self._announce_to_phone(broadcast_socket, peer)
+            except Exception as error:
               if self.connection:
                 self.connection.close()
               self.connection = None
-              self.remote_addr = None
-              self.ip_address = "0.0.0.0"
-              self.params_memory.put("NetworkAddress", self.ip_address)
-              next_broadcast_time = now + BROADCAST_NETWORK_ERROR_RETRY_INTERVAL
-              if now - last_network_error_log_time >= BROADCAST_NETWORK_ERROR_LOG_INTERVAL:
-                print(f"[nav_service] broadcast skipped: {e}")
-                last_network_error_log_time = now
-            else:
-              if self.connection:
-                self.connection.close()
-              self.connection = None
-              print(f"##### broadcast_error...: {e}")
-              traceback.print_exc()
-          except Exception as e:
-            if self.connection:
-              self.connection.close()
-            self.connection = None
-            print(f"##### broadcast_error...: {e}")
-            traceback.print_exc()
+              if isinstance(error, OSError) and error.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN):
+                self.remote_addr = None
+                self.ip_address = "0.0.0.0"
+                self.params_memory.put("NetworkAddress", self.ip_address)
+                announcement_due = now + BROADCAST_NETWORK_ERROR_RETRY_INTERVAL
+                if now - last_failure_note >= BROADCAST_NETWORK_ERROR_LOG_INTERVAL:
+                  print(f"[nav_service] broadcast skipped: {error}")
+                  last_failure_note = now
+              else:
+                print(f"##### broadcast_error...: {error}")
+                traceback.print_exc()
+          gate.keep_time()
+        except Exception as error:
+          print(f"broadcast_version_info error...: {error}")
+          traceback.print_exc()
+          time.sleep(1)
 
-        rk.keep_time()
-        frame += 1
-      except Exception as e:
-        print(f"broadcast_version_info error...: {e}")
-        traceback.print_exc()
-        time.sleep(1)
+  def _announce_to_phone(self, channel, peer):
+    destination = self.get_broadcast_address() if peer is None else peer[0]
+    self.broadcast_ip = destination
+    device_ip = self.get_local_ip() if PC else socket.gethostbyname(socket.gethostname())
+    if device_ip is None:
+      raise OSError(errno.ENETUNREACH, "Network is unreachable")
+    if self.ip_address != device_ip:
+      self.ip_address = device_ip
+      self.remote_addr = None
+      self.params_memory.put("NetworkAddress", device_ip)
+
+    announcement = self.build_discovery_message()
+    if destination is not None:
+      data = announcement.encode("utf-8")
+      for port in DISCOVERY_PORTS:
+        channel.sendto(data, (destination, port))
+    if peer is None and not self.navd_active:
+      self.navi_points = []
+      self.navi_points_active = False
 
 
   def estimate_route_speed(self):
-
-    if self.guidance.guidance_level > 1:
-      if False and self.navd_active:  # mabox always active
-        self.navd_active = False
-        self.params.remove("NavDestination")
-    is_onroad = not self.params.get_bool("IsOffroad")
-    if not is_onroad or not self.navi_points_active or not SHAPELY_AVAILABLE or (self.guidance.guidance_level <= 1 and not self.navd_active):
-      #print(f"navi_points_active: {self.navi_points_active}, guidance_level: {self.guidance.guidance_level}")
+    guidance_level = self.guidance.guidance_level
+    route_ready = (not self.params.get_bool("IsOffroad") and self.navi_points_active and SHAPELY_AVAILABLE and
+                   (guidance_level > 1 or self.navd_active))
+    if not route_ready:
       if self.navi_points_active:
-        print("navi_points_active: ", self.navi_points_active, "guidance_level: ", self.guidance.guidance_level, "navd_active: ", self.navd_active)
-        #haversine_cache.clear()
-        #curvature_cache.clear()
+        print("navi_points_active: ", self.navi_points_active, "guidance_level: ", guidance_level, "navd_active: ", self.navd_active)
         self.navi_points = []
         self.navi_points_active = False
-        if self.previous_guidance_level > 1:
-          #self.params.remove("NavDestination")
-          pass
-      self.previous_guidance_level = self.guidance.guidance_level
-      return [],[],300
+      self.previous_guidance_level = guidance_level
+      return [], [], 300
 
-    current_position = (self.guidance.vpPosPointLon, self.guidance.vpPosPointLat)
-    heading_deg = self.guidance.bearing
+    location = self.guidance.vpPosPointLon, self.guidance.vpPosPointLat
+    route, self.navi_points_start_index, origin = route_window(self.navi_points, self.navi_points_start_index, location, 300)
+    if not route:
+      return [], [], 300
 
-    distance_interval = 10.0
-    out_speed = 300
-    path, self.navi_points_start_index, start_point = get_path_after_distance(self.navi_points_start_index, self.navi_points, current_position, 300)
-    relative_coords = []
-    if path:
-        try:
-            relative_coords = gps_to_relative_xy(path, start_point, heading_deg)
-        except Exception as e:
-            print(f"[nav_service] invalid GPS path for navigation: {e}")
-            relative_coords = []
-
-        resampled_points, resampled_distances = resample_relative_coords(relative_coords, distance_interval)
-
-        curvatures = []
-        distances = []
-        distance = 10.0
-        sample = 4
-        if len(resampled_points) >= sample * 2 + 1:
-            # Calculate curvatures and speeds based on curvature
-            speeds = []
-            for i in range(len(resampled_points) - sample * 2):
-                distance += distance_interval
-                p1, p2, p3 = resampled_points[i], resampled_points[i + sample], resampled_points[i + sample * 2]
-                curvature = calculate_curvature(p1, p2, p3)
-                curvatures.append(curvature)
-                speed = np.interp(abs(curvature), V_CURVE_LOOKUP_BP, V_CRUVE_LOOKUP_VALS)
-                if abs(curvature) < 0.02:
-                  speed = max(speed, self.guidance.nRoadLimitSpeed)
-                speeds.append(speed)
-                distances.append(distance)
-            #print(f"curvatures= {[round(s, 4) for s in curvatures]}")
-            #print(f"speeds= {[round(s, 1) for s in speeds]}")
-            # Apply acceleration limits in reverse to adjust speeds
-            accel_limit = self.guidance.autoNaviSpeedDecelRate # m/s^2
-            accel_limit_kmh = accel_limit * 3.6  # Convert to km/h per second
-            out_speeds = [0] * len(speeds)
-            out_speeds[-1] = speeds[-1]  # Set the last speed as the initial value
-            v_ego_kph = self.sm['carState'].vEgo * 3.6
-
-            time_delay = self.guidance.autoNaviSpeedCtrlEnd
-            time_wait = 0
-            for i in range(len(speeds) - 2, -1, -1):
-                target_speed = speeds[i]
-                next_out_speed = out_speeds[i + 1]
-
-                if target_speed < next_out_speed:
-                  time_delay = max(0, ((v_ego_kph - target_speed) / accel_limit_kmh))
-                  time_wait = - time_delay
-
-                # Calculate time interval for the current segment based on speed
-                time_interval = distance_interval / (next_out_speed / 3.6) if next_out_speed > 0 else 0
-
-                time_apply = min(time_interval, max(0, time_interval + time_wait))
-
-                # Calculate maximum allowed speed with acceleration limit
-                max_allowed_speed = next_out_speed + (accel_limit_kmh * time_apply)
-                adjusted_speed = min(target_speed, max_allowed_speed)
-
-                #time_wait += time_interval
-                time_wait += min(2.0, time_interval)
-
-                out_speeds[i] = adjusted_speed
-
-            #distance_advance = self.sm['carState'].vEgo * 3.0  # Advance distance by 3.0 seconds
-            #out_speed = interp(distance_advance, distances, out_speeds)
-            out_speed = out_speeds[0]
-            #print(f"out_speeds= {[round(s, 1) for s in out_speeds]}")
-    else:
-        resampled_points = []
-        resampled_distances = []
-        curvatures = []
-        speeds = []
-        distances = []
-        #self.params.remove("NavDestination")
-
-    return resampled_points, resampled_distances, out_speed #speeds, distances
+    try:
+      xy = vehicle_coordinates(route, origin, self.guidance.bearing)
+    except Exception as error:
+      print(f"[nav_service] invalid GPS path for navigation: {error}")
+      xy = []
+    points, distances = sample_path(xy, 10.0, LineString)
+    if len(points) < 9:
+      return points, distances, 300
+    target = first_curve_speed(points, 10.0, self.guidance.nRoadLimitSpeed,
+                               self.guidance.autoNaviSpeedDecelRate, self.sm["carState"].vEgo * 3.6, np.interp)
+    return points, distances, target
 
 
   def build_discovery_message(self):
-    msg = {}
-    msg['Kisa2'] = self.params.get("Version")
-    isOnroad = not self.params.get_bool("IsOffroad")
-    msg['IsOnroad'] = isOnroad
-    msg['KisaRouteActive'] = self.navi_points_active
-    msg['ip'] = self.ip_address
-    msg['port'] = self.legacy_udp_port
-    self.controls_active = False
-    self.xState = 0
-    self.trafficState = 0
-    v_ego_kph = 0
-    v_cruise_kph = 0
-    carcruiseSpeed = 0
-    if not isOnroad:
-      self.xState = 0
-      self.trafficState = 0
-    else:
-      if self.sm.alive['carState']:
-        carState = self.sm['carState']
-        v_ego_kph = int(carState.vEgoCluster * 3.6 + 0.5)
-        v_cruise_kph = carState.vCruise
-        carcruiseSpeed = carState.cruiseState.speed * 3.6
-      if self.sm.alive['selfdriveState']:
-        selfdrive = self.sm['selfdriveState']
-        self.controls_active = selfdrive.active
-      if self.sm.alive['longitudinalPlan']:
-        lp = self.sm['longitudinalPlan']
-        self.xState = lp.xState
-        self.trafficState = lp.trafficState
+    # KYD: Preserve the discovery payload used by existing companion apps.
+    header = dict(Kisa2=self.params.get("Version"), IsOnroad=not self.params.get_bool("IsOffroad"),
+                  KisaRouteActive=self.navi_points_active, ip=self.ip_address, port=self.legacy_udp_port)
+    self.controls_active, self.xState, self.trafficState = False, 0, 0
+    speeds = (0, 0, 0)
+    if header["IsOnroad"]:
+      live = self.sm.alive
+      if live["carState"]:
+        car_state = self.sm["carState"]
+        speeds = (car_state.vCruise, car_state.cruiseState.speed * 3.6, int(car_state.vEgoCluster * 3.6 + .5))
+      if live["selfdriveState"]:
+        self.controls_active = self.sm["selfdriveState"].active
+      if live["longitudinalPlan"]:
+        planner = self.sm["longitudinalPlan"]
+        self.xState, self.trafficState = planner.xState, planner.trafficState
 
-    msg['v_cruise_kph'] = v_cruise_kph
-    msg['carcruiseSpeed'] = carcruiseSpeed
-    msg['v_ego_kph'] = v_ego_kph
-    msg['tbt_dist'] = self.guidance.xDistToTurn
-    msg['sdi_dist'] = self.guidance.xSpdDist
-    msg['active'] = self.controls_active
-    msg['xState'] = self.xState
-    msg['trafficState'] = self.trafficState
-    return json.dumps(msg)
-
-  def receive_fixed_length_data(self, sock, length):
-    buffer = b""
-    while len(buffer) < length:
-      data = sock.recv(length - len(buffer))
-      if not data:
-        raise ConnectionError("Connection closed before receiving all data")
-      buffer += data
-    return buffer
+    speed_fields = dict(zip(("v_cruise_kph", "carcruiseSpeed", "v_ego_kph"), speeds, strict=True))
+    return json.dumps(dict(header, **speed_fields, tbt_dist=self.guidance.xDistToTurn,
+                           sdi_dist=self.guidance.xSpdDist, active=self.controls_active,
+                           xState=self.xState, trafficState=self.trafficState))
 
 
   def receive_legacy_udp(self):
-    while True:
+    for payload, sender in receive_datagrams(self.legacy_udp_port, "receive_legacy_udp", self._forget_legacy_sender):
+      if self.remote_addr is None:
+        print("Connected to: ", sender)
+      self.remote_addr = sender
       try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-          sock.settimeout(10)  # 소켓 타임아웃 설정 (10초)
-          sock.bind(('0.0.0.0', self.legacy_udp_port))  # UDP 포트 바인딩
-          print("#########receive_legacy_udp: UDP thread started...")
+        self.guidance.ingest_packet(json.loads(payload.decode()))
+      except Exception as error:
+        print(f"receive_legacy_udp: json error...: {error}")
+        print(payload)
 
-          while True:
-            try:
-              #self.remote_addr = None
-              # 데이터 수신 (UDP는 recvfrom 사용)
-              try:
-                data, remote_addr = sock.recvfrom(4096)  # 최대 4096 바이트 수신
-                #print(f"Received data from {self.remote_addr}")
+  def _forget_legacy_sender(self):
+    self.remote_addr = None
 
-                if not data:
-                  raise ConnectionError("No data received")
-
-                if self.remote_addr is None:
-                  print("Connected to: ", remote_addr)
-                self.remote_addr = remote_addr
-                try:
-                  json_obj = json.loads(data.decode())
-                  self.guidance.update(json_obj)
-                except Exception as e:
-                  print(f"receive_legacy_udp: json error...: {e}")
-                  print(data)
-
-                # 응답 메시지 생성 및 송신 (UDP는 sendto 사용)
-                #try:
-                #  msg = self.build_discovery_message()
-                #  sock.sendto(msg.encode('utf-8'), self.remote_addr)
-                #except Exception as e:
-                #  print(f"receive_legacy_udp: send error...: {e}")
-
-              except TimeoutError:
-                #print("Waiting for data (timeout)...")
-                self.remote_addr = None
-                time.sleep(1)
-
-              except Exception as e:
-                print(f"receive_legacy_udp: error...: {e}")
-                self.remote_addr = None
-                break
-
-            except Exception as e:
-              print(f"receive_legacy_udp: recv error...: {e}")
-              self.remote_addr = None
-              break
-
-          time.sleep(1)
-      except Exception as e:
-        self.remote_addr = None
-        print(f"Network error, retrying...: {e}")
-        time.sleep(2)
-
-  def parse_kisa_data(self, data: bytes):
-    result = {}
-
+  @staticmethod
+  def parse_kisa_data(data: bytes):
     try:
-      decoded = data.decode('utf-8')
+      text = data.decode("utf-8")
     except UnicodeDecodeError:
       print("Decoding error:", data)
-      return result
-
-    parts = decoded.split('/')
-    for part in parts:
-      if ':' in part:
-        key, value = part.split(':', 1)
+      return {}
+    values = {}
+    for field in text.split("/"):
+      key, sep, value = field.partition(":")
+      if sep:
         try:
-          result[key] = int(value)
+          value = int(value)
         except ValueError:
-          result[key] = value
-    return result
+          pass
+        values[key] = value
+    return values
 
   def kisa_app_thread(self):
-    while True:
+    for payload, _ in receive_datagrams(12345, "kisa_app_thread", broadcast=True):
       try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-          sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-          sock.settimeout(10)  # 소켓 타임아웃 설정 (10초)
-          sock.bind(('', 12345))  # UDP 포트 바인딩
-          print("#########kisa_app_thread: UDP thread started...")
-
-          while True:
-            try:
-              #self.remote_addr = None
-              # 데이터 수신 (UDP는 recvfrom 사용)
-              try:
-                data, remote_addr = sock.recvfrom(4096)  # 최대 4096 바이트 수신
-                #print(f"Received data from {self.remote_addr}")
-
-                if not data:
-                  raise ConnectionError("No data received")
-
-                #if self.remote_addr is None:
-                #  print("Connected to: ", remote_addr)
-                #self.remote_addr = remote_addr
-                try:
-                  print(data)
-                  kisa_data = self.parse_kisa_data(data)
-                  self.guidance.update_kisa(kisa_data)
-                  #json_obj = json.loads(data.decode())
-                  #print(json_obj)
-                except Exception as e:
-                  traceback.print_exc()
-                  print(f"kisa_app_thread: json error...: {e}")
-                  print(data)
-
-              except TimeoutError:
-                #print("Waiting for data (timeout)...")
-                #self.remote_addr = None
-                time.sleep(1)
-
-              except Exception as e:
-                print(f"kisa_app_thread: error...: {e}")
-                #self.remote_addr = None
-                break
-
-            except Exception as e:
-              print(f"kisa_app_thread: recv error...: {e}")
-              #self.remote_addr = None
-              break
-
-          time.sleep(1)
-      except Exception as e:
-        #self.remote_addr = None
-        print(f"Network error, retrying...: {e}")
-        time.sleep(2)
-
-  def make_tmux_data(self):
-    try:
-      subprocess.run("rm -f /data/media/tmux.log; tmux capture-pane -pq -S-1000 > /data/media/tmux.log", shell=True, capture_output=True, text=False, check=True)
-      subprocess.run("/data/openpilot/openpilot/selfdrive/apilot.py", shell=True, capture_output=True, text=False)
-      return True
-    except Exception as e:
-      print(f"TMUX creation error: {e}")
-      return False
+        print(payload)
+        self.guidance.update_kisa(self.parse_kisa_data(payload))
+      except Exception as error:
+        traceback.print_exc()
+        print(f"kisa_app_thread: json error...: {error}")
+        print(payload)
 
   def receive_command_requests(self):
 
@@ -777,58 +389,6 @@ class NavigationService:
         time.sleep(1)
         socket, poller = setup_socket()
 
-  def recvall(self, sock, n):
-    """n바이트를 수신할 때까지 반복적으로 데이터를 받는 함수"""
-    data = bytearray()
-    while len(data) < n:
-      packet = sock.recv(n - len(data))
-      if not packet:
-        return None
-      data.extend(packet)
-    return data
-
-  def receive_double(self, sock):
-    double_data = self.recvall(sock, 8)  # Double은 8바이트
-    return struct.unpack('!d', double_data)[0]
-
-  def receive_float(self, sock):
-    float_data = self.recvall(sock, 4)  # Float은 4바이트
-    return struct.unpack('!f', float_data)[0]
-
-  def receive_route_connections(self):
-    host = '0.0.0.0'  # 혹은 다른 호스트 주소
-    port = 7709  # 포트 번호
-
-    try:
-      with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind((host, port))
-        s.listen()
-
-        while True:
-          print("################# waiting connection from NavigationService route #####################")
-          conn, addr = s.accept()
-          with conn:
-            print(f"Connected by {addr}")
-            #self.clear_route()
-
-            # 전체 데이터 크기 수신
-            total_size_bytes = self.recvall(conn, 4)
-            if not total_size_bytes:
-              print("Connection closed or error occurred")
-              continue
-            try:
-              total_size = struct.unpack('!I', total_size_bytes)[0]
-              # 전체 데이터를 한 번에 수신
-              all_data = self.recvall(conn, total_size)
-              if all_data is None:
-                  print("Connection closed or incomplete data received")
-                  continue
-
-            except Exception as e:
-              print(e)
-    except Exception as e:
-      print("################# NavigationService route server error #####################")
-      print(e)
 
   def refresh_curve_speed_settings(self):
     self.autoCurveSpeedFactor = self.params.get("VisionCurveSensitivityPct")*0.01
@@ -869,54 +429,32 @@ class NavigationService:
     turnSpeed = min(turnSpeed, 250)
     return turnSpeed * curv_direction
 
-  def handle_route(self, arr: list):
-    if not arr:
-      print("Received route: 0")
-      # navd route가 비어오면 비활성 처리
+  def handle_route(self, payload: list):
+    valid_entries = [point for point in payload if isinstance(point, dict) and point.get("valid", True)] if payload else []
+    self.navi_points_start_index = 0
+    # KYD: A packet with no valid entries clears the previous route.
+    if not valid_entries:
+      print("Received route: 0 valid" if payload else "Received route: 0")
       self.navi_points = []
-      self.navi_points_start_index = 0
-      self.navi_points_active = False
-      self.navd_active = False
+      self.navi_points_active = self.navd_active = False
       return
 
-    # valid만 필터 (필요 없으면 제거)
-    valid_pts = [p for p in arr if isinstance(p, dict) and p.get("valid", True)]
-    if not valid_pts:
-      print("Received route: 0 valid")
-      self.navi_points = []
-      self.navi_points_start_index = 0
-      self.navi_points_active = False
-      self.navd_active = False
-      return
-
-    # x=lon, y=lat
-    coords = []
-    navi_points = []
-
-    for p in valid_pts:
+    route = []
+    for entry in valid_entries:
       try:
-        lon = float(p.get("x"))
-        lat = float(p.get("y"))
+        point = float(entry.get("x")), float(entry.get("y"))
       except Exception:
         continue
-
-      navi_points.append((lon, lat))
-      coords.append({"latitude": lat, "longitude": lon})
-
-    self.navi_points = navi_points
-    self.navi_points_start_index = 0
-    self.navi_points_active = True
-    self.navd_active = True
-
-    print("Received points:", len(self.navi_points))
-
-    if coords:
-      dest = dict(coords[-1])
-      dest["place_name"] = "External Navi"
+      route.append(point)
+    self.navi_points = route
+    self.navi_points_active = self.navd_active = True
+    print("Received points:", len(route))
+    if route:
+      lon, lat = route[-1]
       try:
-        self.params.put("NavDestination", dest)
-      except Exception as e:
-        print("NavDestination put error:", e)
+        self.params.put("NavDestination", {"latitude": lat, "longitude": lon, "place_name": "External Navi"})
+      except Exception as error:
+        print("NavDestination put error:", error)
 
   def _signal_context(self, now):
     serv = self.guidance
@@ -945,7 +483,6 @@ class NavigationService:
       {"ts": now, "navigation": navigation, "gps": gps}))
 
   def _put_directional_signal(self, data):
-    from openpilot.selfdrive.kisapilot.nav_signal_input import directional_signal, usable_signal
     now = time.monotonic()
     navigation, physical_gps = self._signal_context(now)
     candidate = directional_signal(data, now, navigation, physical_gps)
@@ -961,97 +498,52 @@ class NavigationService:
     self.params_memory.put("TrafficLight", json.dumps({"directional": self._directional_signal}))
     return True
 
-  def _put_traffic_light(self, lamp: str, remain: Any, distance: Any = 0, lat: Any = None, lon: Any = None):
-    try:
-      remain_int = int(float(remain or 0))
-    except Exception:
-      remain_int = 0
+  def _put_traffic_light(self, lamp, remaining, distance=0, lat=None, lon=None):
+    def legacy_integer(value):
+      try:
+        return int(float(value or 0))
+      except Exception:
+        return 0
 
-    if remain_int <= 0:
+    seconds = legacy_integer(remaining)
+    if seconds <= 0:
       return
-
+    snapshot = dict(distance=legacy_integer(distance), lamp=lamp, remain=seconds, ts=time.monotonic())
     try:
-      distance_int = int(float(distance or 0))
-    except Exception:
-      distance_int = 0
-
-    traffic_light = {
-      "distance": distance_int,
-      "lamp": lamp,
-      "remain": remain_int,
-      "ts": time.monotonic(),
-    }
-
-    try:
-      if lat is not None:
-        traffic_light["lat"] = float(lat)
-      if lon is not None:
-        traffic_light["lon"] = float(lon)
+      for name, coordinate in (("lat", lat), ("lon", lon)):
+        if coordinate is not None:
+          snapshot[name] = float(coordinate)
     except Exception:
       pass
+    if (detail := getattr(self, "_directional_signal", None)) is not None:
+      snapshot["directional"] = detail
+    self.params_memory.put("TrafficLight", json.dumps(snapshot))
 
-    directional = getattr(self, "_directional_signal", None)
-    if directional is not None:
-      traffic_light["directional"] = directional
-    self.params_memory.put("TrafficLight", json.dumps(traffic_light))
-
-  def handle_traffic_light(self, d: dict):
-    if not isinstance(d, dict):
+  def handle_traffic_light(self, payload: dict):
+    if not isinstance(payload, dict):
       return
-    cloudlog.event("tmap_sinf_rx", raw=d)
-
-    # {'distance': 120, 'greenLightRemainTime': 0, 'leftLightRemainTime': 0, 'location': {'coordString': 'x:127.045286, y:37.477032', 'latitude': 37.47703188722564, 'longitude': 127.04528634430659},
-    #       'redLightRemainTime': 15, 'rightLightRemainTime': 0, 'uturnLightRemainTime': 0, 'greenLightOn': False, 'leftLightOn': False, 'redLightOn': True, 'rightLightOn': False, 'uturnLightOn': False}
-    lamp = None
-    remain = 0
-
-    if d.get("redLightOn"):
-      lamp = "red"
-      remain = d.get("redLightRemainTime", 0)
-    elif d.get("leftLightOn"):
-      lamp = "left"
-      remain = d.get("leftLightRemainTime", 0)
-    elif d.get("greenLightOn"):
-      lamp = "green"
-      remain = d.get("greenLightRemainTime", 0)
-    elif d.get("rightLightOn"):
-      lamp = "right"
-      remain = d.get("rightLightRemainTime", 0)
-    elif d.get("uturnLightOn"):
-      lamp = "uturn"
-      remain = d.get("uturnLightRemainTime", 0)
-
-    if lamp is None:
+    cloudlog.event("tmap_sinf_rx", raw=payload)
+    displayed = next((lamp for lamp in LEGACY_LAMP_PRIORITY if payload.get(f"{lamp}LightOn")), None)
+    if displayed is None:
       return
 
-    from openpilot.selfdrive.kisapilot.nav_signal_input import normalized_position, signal_from_sinf, directional_signal, usable_signal
-    if not usable_signal(directional_signal(signal_from_sinf(d), time.monotonic(), {}, {})):
+    separate_movements = signal_from_sinf(payload)
+    if not usable_signal(directional_signal(separate_movements, time.monotonic(), {}, {})):
       return
-    # Prefer a recent direction-specific ssinf, but support legacy sinf-only feeds.
-    provider = d.get('_signal_provider', 'legacy')
-    if time.monotonic() - getattr(self, "_ssinf_times", {}).get(provider, -100.0) > 1.5:
-      detail = signal_from_sinf(d)
-      detail['_signal_provider'] = provider
-      self._put_directional_signal(detail)
-    location = d.get("location", {})
-    lat = None
-    lon = None
-    try:
-      if isinstance(location, dict):
-        if location.get("latitude") is not None:
-          lat = float(location.get("latitude"))
-        if location.get("longitude") is not None:
-          lon = float(location.get("longitude"))
-    except Exception:
-      pass
-    lat, lon = normalized_position(lat, lon)
-    self._put_traffic_light(lamp, remain, d.get("distance", 0), lat, lon)
+    provider = payload.get("_signal_provider", "legacy")
+    last_detail_at = getattr(self, "_ssinf_times", {}).get(provider, -100.0)
+    # KYD: Keep a fresh direction-specific feed ahead of the legacy summary from the same app.
+    if time.monotonic() - last_detail_at > 1.5:
+      self._put_directional_signal(dict(separate_movements, _signal_provider=provider))
+
+    point = payload.get("location")
+    lat, lon = normalized_position(point.get("latitude"), point.get("longitude")) if isinstance(point, dict) else (None, None)
+    self._put_traffic_light(displayed, payload.get(f"{displayed}LightRemainTime", 0), payload.get("distance", 0), lat, lon)
 
   def handle_traffic_light_detail(self, d: dict):
     if not isinstance(d, dict):
       return
 
-    from openpilot.selfdrive.kisapilot.nav_signal_input import normalized_position
     d = dict(d)
     # A malformed ssinf must not suppress a valid sinf fallback.
     if not self._put_directional_signal(d):
@@ -1062,168 +554,86 @@ class NavigationService:
     self._ssinf_times[d.get('_signal_provider', 'legacy')] = self._ssinf_time
     d['lat'], d['lon'] = normalized_position(d.get('lat'), d.get('lon'))
 
-    green_checks = (
-      ("left", "left", "left_remain_time"),
-      ("straight", "green", "straight_remain_time"),
-      ("right", "right", "right_remain_time"),
-      ("uturn", "uturn", "uturn_remain_time"),
-    )
-    for field, lamp, remain_field in green_checks:
-      if str(d.get(field, "")).upper() == "GREEN_LIGHT_ON":
-        self._put_traffic_light(lamp, d.get(remain_field, 0), d.get("distance", 0), d.get("lat"), d.get("lon"))
+    location = d.get("distance", 0), d.get("lat"), d.get("lon")
+    # KYD: Keep left-turn precedence in the compatibility field and retain the independent movement data.
+    for direction in ("left", "straight", "right", "uturn"):
+      if movement_phase(d, direction) == "GREEN_LIGHT_ON":
+        lamp = "green" if direction == "straight" else direction
+        self._put_traffic_light(lamp, d.get(f"{direction}_remain_time", 0), *location)
         return
 
-    red_remain = 0
-    for field in ("straight", "left", "right", "uturn"):
-      if str(d.get(field, "")).upper() == "RED_LIGHT_ON":
-        try:
-          red_remain = max(red_remain, int(d.get(f"{field}_remain_time", 0) or 0))
-        except Exception:
-          pass
+    longest_red = 0
+    for direction in SIGNAL_MOVEMENTS:
+      if movement_phase(d, direction) != "RED_LIGHT_ON":
+        continue
+      try:
+        longest_red = max(longest_red, int(d.get(f"{direction}_remain_time", 0) or 0))
+      except Exception:
+        pass
+    if longest_red > 0:
+      self._put_traffic_light("red", longest_red, *location)
 
-    if red_remain > 0:
-      self._put_traffic_light("red", red_remain, d.get("distance", 0), d.get("lat"), d.get("lon"))
-
-  def handle_complex_crossroad(self, d: dict):
-    if not isinstance(d, dict):
+  def handle_complex_crossroad(self, packet: dict):
+    if not isinstance(packet, dict):
       return
+    picture = packet.get("imageBase64")
+    picture_hash = ""
+    if isinstance(picture, str) and picture:
+      sha = hashlib.sha256()
+      for offset in range(0, len(picture), 65536):
+        sha.update(picture[offset:offset + 65536].encode("ascii", "ignore"))
+      picture_hash = sha.hexdigest()[:16]
 
-    image_base64 = d.get("imageBase64")
-    image_hash = ""
-    if isinstance(image_base64, str) and image_base64:
-      digest = hashlib.sha256()
-      for index in range(0, len(image_base64), 65536):
-        digest.update(image_base64[index:index + 65536].encode("ascii", "ignore"))
-      image_hash = digest.hexdigest()[:16]
+    descriptor = self._describe_crossroad_picture(packet)
+    self._last_complex_crossroad = dict(show=bool(packet.get("show", False)),
+                                        imageUrl=str(packet.get("imageUrl", "")), **descriptor,
+                                        totalMeters=self._safe_int_or_none(packet.get("totalMeters"), minimum=0) or 0,
+                                        remainRatio=self._safe_float_or_none(packet.get("remainRatio"), 0., 1.) or 0.,
+                                        imageHash=picture_hash, ts=time.monotonic())
+    self._write_navi_image_param(packet, picture_hash)
 
-    summary = {
-      "show": bool(d.get("show", False)),
-      "imageUrl": str(d.get("imageUrl", "")),
-      "imageMime": str(d.get("imageMime", "")),
-      "imageEncoding": str(d.get("imageEncoding", "")),
-      "imageWidth": self._safe_int_or_none(d.get("imageWidth"), minimum=0) or 0,
-      "imageHeight": self._safe_int_or_none(d.get("imageHeight"), minimum=0) or 0,
-      "totalMeters": self._safe_int_or_none(d.get("totalMeters"), minimum=0) or 0,
-      "remainRatio": self._safe_float_or_none(d.get("remainRatio"), minimum=0.0, maximum=1.0) or 0.0,
-      "imageHash": image_hash,
-      "ts": time.monotonic(),
-    }
-    self._last_complex_crossroad = summary
-    self._write_navi_image_param(d, image_hash)
+  def _describe_crossroad_picture(self, packet):
+    fields = {key: str(packet.get(key, "")) for key in ("imageMime", "imageEncoding")}
+    fields.update((key, self._safe_int_or_none(packet.get(key), minimum=0) or 0) for key in ("imageWidth", "imageHeight"))
+    return fields
 
 
-  def _safe_int_or_none(self, value: Any, minimum: Optional[int] = None, maximum: Optional[int] = None) -> Optional[int]:
+  @staticmethod
+  def _safe_int_or_none(value, minimum=None, maximum=None):
+    return finite_number(value, minimum, maximum, integer=True)
+
+  @staticmethod
+  def _safe_float_or_none(value, minimum=None, maximum=None):
+    return finite_number(value, minimum, maximum)
+
+
+  def _write_navi_image_param(self, packet, picture_hash):
+    raw = packet.get("imageBase64")
+    picture = raw if isinstance(raw, str) else ""
+    metadata_only = len(picture) > NAVI_IMAGE_BASE64_MAX_CHARS
+    if metadata_only:
+      print(f"navi image too large; metadata only size={len(picture)} hash={picture_hash}")
+    record = dict(receivedMono=time.monotonic(), show=bool(packet.get("show", False)),
+                  imageBase64="" if metadata_only else picture, **self._describe_crossroad_picture(packet),
+                  imageHash=picture_hash, imageUrl=str(packet.get("imageUrl", "")), imageTooLarge=metadata_only)
     try:
-      int_value = int(float(value))
-    except Exception:
-      return None
-    if not math.isfinite(int_value):
-      return None
-    if minimum is not None and int_value < minimum:
-      return None
-    if maximum is not None and int_value > maximum:
-      return None
-    return int_value
-
-  def _safe_float_or_none(self, value: Any, minimum: Optional[float] = None, maximum: Optional[float] = None) -> Optional[float]:
-    try:
-      float_value = float(value)
-    except Exception:
-      return None
-    if not math.isfinite(float_value):
-      return None
-    if minimum is not None and float_value < minimum:
-      return None
-    if maximum is not None and float_value > maximum:
-      return None
-    return float_value
-
-  def _remaining_time(self, value: Any) -> Optional[int]:
-    return self._safe_int_or_none(value, minimum=1, maximum=999)
-
-  def _traffic_light_debug_from_sinf(self, sinf: dict) -> Dict[str, Any]:
-    return {
-      "distanceM": self._safe_int_or_none(sinf.get("distance"), minimum=0),
-      "redS": self._remaining_time(sinf.get("redLightRemainTime")),
-      "straightS": self._remaining_time(sinf.get("greenLightRemainTime")),
-      "leftS": self._remaining_time(sinf.get("leftLightRemainTime")),
-      "rightS": self._remaining_time(sinf.get("rightLightRemainTime")),
-      "uturnS": self._remaining_time(sinf.get("uturnLightRemainTime")),
-      "redOn": bool(sinf.get("redLightOn")),
-      "straightOn": bool(sinf.get("greenLightOn")),
-      "leftOn": bool(sinf.get("leftLightOn")),
-      "rightOn": bool(sinf.get("rightLightOn")),
-      "uturnOn": bool(sinf.get("uturnLightOn")),
-    }
-
-  def _traffic_light_debug_from_ssinf(self, ssinf: dict) -> Dict[str, Any]:
-    red_remaining = []
-    for signal_key, remain_key in (
-      ("straight", "straight_remain_time"),
-      ("left", "left_remain_time"),
-      ("right", "right_remain_time"),
-      ("uturn", "uturn_remain_time"),
-    ):
-      if str(ssinf.get(signal_key, "")).upper() == "RED_LIGHT_ON":
-        remaining = self._remaining_time(ssinf.get(remain_key))
-        if remaining is not None:
-          red_remaining.append(remaining)
-    return {
-      "distanceM": self._safe_int_or_none(ssinf.get("distance"), minimum=0),
-      "redS": max(red_remaining) if red_remaining else None,
-      "straightS": self._remaining_time(ssinf.get("straight_remain_time")),
-      "leftS": self._remaining_time(ssinf.get("left_remain_time")),
-      "rightS": self._remaining_time(ssinf.get("right_remain_time")),
-      "uturnS": self._remaining_time(ssinf.get("uturn_remain_time")),
-      "redOn": bool(red_remaining),
-      "straightOn": str(ssinf.get("straight", "")).upper() == "GREEN_LIGHT_ON",
-      "leftOn": str(ssinf.get("left", "")).upper() == "GREEN_LIGHT_ON",
-      "rightOn": str(ssinf.get("right", "")).upper() == "GREEN_LIGHT_ON",
-      "uturnOn": str(ssinf.get("uturn", "")).upper() == "GREEN_LIGHT_ON",
-    }
-
-  def _write_navi_image_param(self, crossroad: dict, image_hash: str):
-    image_base64 = crossroad.get("imageBase64")
-    if not isinstance(image_base64, str):
-      image_base64 = ""
-    image_too_large = len(image_base64) > NAVI_IMAGE_BASE64_MAX_CHARS
-    if image_too_large:
-      print(f"navi image too large; metadata only size={len(image_base64)} hash={image_hash}")
-      image_base64 = ""
-    image = {
-      "receivedMono": time.monotonic(),
-      "show": bool(crossroad.get("show", False)),
-      "imageBase64": image_base64,
-      "imageMime": str(crossroad.get("imageMime", "")),
-      "imageEncoding": str(crossroad.get("imageEncoding", "")),
-      "imageWidth": self._safe_int_or_none(crossroad.get("imageWidth"), minimum=0) or 0,
-      "imageHeight": self._safe_int_or_none(crossroad.get("imageHeight"), minimum=0) or 0,
-      "imageHash": image_hash,
-      "imageUrl": str(crossroad.get("imageUrl", "")),
-      "imageTooLarge": image_too_large,
-    }
-    try:
-      self.params_memory.put(NAVI_IMAGE_PARAM, json.dumps(image, ensure_ascii=False))
-    except Exception as e:
-      print(f"navi image param error: {e}")
+      self.params_memory.put(NAVI_IMAGE_PARAM, json.dumps(record, ensure_ascii=False))
+    except Exception as error:
+      print(f"navi image param error: {error}")
 
 
   def apply_guidance_update(self, d: dict):
     try:
-      self.guidance.update(d)
+      self.guidance.ingest_packet(d)
     except Exception as e:
       print("navigation_state update error:", e)
 
   def handle_unknown(self, obj: Any):
     print("[UNKNOWN]", str(obj)[:200])
 
-  def _detect_navi_event_type(self, obj: Any) -> str:
-    if not isinstance(obj, dict):
-      return "unknown"
-
-    for key in NAVI_EVENT_TYPES:
-      if obj.get(key) is not None:
-        return key
+  def _detect_navi_event_type(self, packet):
+    if isinstance(packet, dict):
+      return next((kind for kind in _PACKET_HANDLERS if packet.get(kind) is not None), "unknown")
     return "unknown"
 
   def _get_timestamp_ms(self, obj: Any) -> int:
@@ -1253,187 +663,52 @@ class NavigationService:
     return {"pointCount": len(points), "firstPoint": points[0] if points else None,
             "lastPoint": points[-1] if points else None}
 
-  def _summarize_navi_event(self, event_type: str, obj: Any) -> Dict[str, Any]:
-    summary: Dict[str, Any] = {"type": event_type}
-    if not isinstance(obj, dict):
+  def _summarize_navi_event(self, event_type: str, packet: Any) -> Dict[str, Any]:
+    summary = {"type": event_type}
+    if not isinstance(packet, dict):
+      return summary
+    payload = packet.get(event_type)
+    if event_type in ("vrtx", "route"):
+      return {**summary, **self._route_summary(payload)}
+    if not isinstance(payload, dict):
+      return {**summary, "keys": list(packet)[:10]}
+    if event_type == "complexCrossroad":
+      image = payload.get("imageBase64")
+      summary.update(show=bool(payload.get("show", False)),
+                     imageUrl=str(payload.get("imageUrl", ""))[:200],
+                     imageMime=str(payload.get("imageMime", ""))[:64])
+      for name in ("imageWidth", "imageHeight", "totalMeters"):
+        summary[name] = self._safe_int_or_none(payload.get(name), minimum=0) or 0
+      summary["remainRatio"] = self._safe_float_or_none(payload.get("remainRatio"), minimum=0., maximum=1.) or 0.
+      summary["hasImageBase64"] = isinstance(image, str) and bool(image)
+      summary["imageBase64Size"] = len(image) if isinstance(image, str) else 0
       return summary
 
-    if event_type == "rgdata" and isinstance(obj.get("rgdata"), dict):
-      rgdata = obj["rgdata"]
-      summary.update({
-        "lat": rgdata.get("vpPosPointLat"),
-        "lon": rgdata.get("vpPosPointLon"),
-        "speed": rgdata.get("nPosSpeed"),
-        "roadLimitSpeed": rgdata.get("nRoadLimitSpeed"),
-        "tbtDist": rgdata.get("nTBTDist"),
-        "tbtTurnType": rgdata.get("nTBTTurnType"),
-        "sdiType": rgdata.get("nSdiType"),
-        "sdiDist": rgdata.get("nSdiDist"),
-      })
-    elif event_type in ("vrtx", "route"):
-      summary.update(self._route_summary(obj.get(event_type)))
-    elif event_type == "sinf" and isinstance(obj.get("sinf"), dict):
-      sinf = obj["sinf"]
-      summary.update({
-        "distance": sinf.get("distance"),
-        "redLightOn": sinf.get("redLightOn"),
-        "greenLightOn": sinf.get("greenLightOn"),
-        "leftLightOn": sinf.get("leftLightOn"),
-      })
-    elif event_type == "ssinf" and isinstance(obj.get("ssinf"), dict):
-      ssinf = obj["ssinf"]
-      summary.update({
-        "distance": ssinf.get("distance"),
-        "straight": ssinf.get("straight"),
-        "left": ssinf.get("left"),
-        "straightRemain": ssinf.get("straight_remain_time"),
-        "leftRemain": ssinf.get("left_remain_time"),
-      })
-    elif event_type == "complexCrossroad" and isinstance(obj.get("complexCrossroad"), dict):
-      crossroad = obj["complexCrossroad"]
-      image_base64 = crossroad.get("imageBase64")
-      summary.update({
-        "show": bool(crossroad.get("show", False)),
-        "imageUrl": str(crossroad.get("imageUrl", ""))[:200],
-        "imageMime": str(crossroad.get("imageMime", ""))[:64],
-        "imageWidth": self._safe_int_or_none(crossroad.get("imageWidth"), minimum=0) or 0,
-        "imageHeight": self._safe_int_or_none(crossroad.get("imageHeight"), minimum=0) or 0,
-        "totalMeters": self._safe_int_or_none(crossroad.get("totalMeters"), minimum=0) or 0,
-        "remainRatio": self._safe_float_or_none(crossroad.get("remainRatio"), minimum=0.0, maximum=1.0) or 0.0,
-        "hasImageBase64": isinstance(image_base64, str) and bool(image_base64),
-        "imageBase64Size": len(image_base64) if isinstance(image_base64, str) else 0,
-      })
+    fields = {
+      "rgdata": (("lat", "vpPosPointLat"), ("lon", "vpPosPointLon"), ("speed", "nPosSpeed"),
+                 ("roadLimitSpeed", "nRoadLimitSpeed"), ("tbtDist", "nTBTDist"),
+                 ("tbtTurnType", "nTBTTurnType"), ("sdiType", "nSdiType"), ("sdiDist", "nSdiDist")),
+      "sinf": tuple((name, name) for name in ("distance", "redLightOn", "greenLightOn", "leftLightOn")),
+      "ssinf": (("distance", "distance"), ("straight", "straight"), ("left", "left"),
+                ("straightRemain", "straight_remain_time"), ("leftRemain", "left_remain_time")),
+    }.get(event_type)
+    if fields is None:
+      summary["keys"] = list(packet)[:10]
     else:
-      summary["keys"] = list(obj.keys())[:10]
+      summary.update((key, payload.get(field)) for key, field in fields)
     return summary
 
-  def _sdi_label(self, sdi_type: Any) -> str:
+  def _sdi_label(self, code: Any) -> str:
     try:
-      sdi_type_int = int(sdi_type)
+      number = int(code)
     except Exception:
       return ""
-    labels = {
-      0: "Signal speed enforcement",
-      1: "Fixed speed camera",
-      2: "Section control start",
-      3: "Section control end",
-      4: "Section control",
-      7: "Mobile speed camera",
-      8: "Speed camera zone",
-      13: "Traffic data",
-      17: "Parking enforcement",
-      20: "School zone start",
-      21: "School zone end",
-      22: "Speed bump",
-      29: "Accident-prone section",
-      30: "Sharp curve",
-      38: "Frequent speeding",
-      63: "Drowsy rest area",
-      84: "Road caution",
-    }
-    return labels.get(sdi_type_int, f"SDI type {sdi_type_int}")
+    return _NOTICE_LOG_LABELS.get(number, f"SDI type {number}")
 
-  def _navi_debug_line(self, label: str, value: Any) -> str:
-    text = "" if value is None else str(value)
-    return f"{label}: {text}"[:120]
 
-  def _navi_debug_from_event(self, obj: Any, event_type: str, event_time_ms: int) -> Dict[str, Any]:
-    title = f"NAVI {event_type}"
-    severity = "normal"
-    lines: List[str] = []
-    speed_limit_kph: Optional[int] = None
-    traffic_light: Optional[Dict[str, Any]] = None
-
-    if isinstance(obj, dict) and event_type == "rgdata" and isinstance(obj.get("rgdata"), dict):
-      rgdata = self._normalize_rgdata(obj["rgdata"], obj.get("raw_rgdata"))
-      sdi_type = rgdata.get("nSdiType")
-      sdi_plus_type = rgdata.get("nSdiPlusType")
-      if sdi_type in (0, 1, 2, 3, 4, 7, 8, 75, 76):
-        severity = "warning"
-      if sdi_type == 22 or sdi_plus_type == 22:
-        severity = "caution"
-
-      road_name = rgdata.get("szPosRoadName") or rgdata.get("szNearDirName") or ""
-      tbt_text = rgdata.get("szTBTMainText") or rgdata.get("szNearDirName") or ""
-      speed_limit_kph = self._safe_int_or_none(rgdata.get("nRoadLimitSpeed"), minimum=1, maximum=300)
-      title = "NAVI rgdata"
-      lines.extend((
-        self._navi_debug_line("Road", road_name),
-        self._navi_debug_line("Speed", f"{rgdata.get('nPosSpeed', '--')} / limit {rgdata.get('nRoadLimitSpeed', '--')} km/h"),
-        self._navi_debug_line("TBT", f"{tbt_text}  {rgdata.get('nTBTDist', '--')}m type {rgdata.get('nTBTTurnType', '--')}"),
-        self._navi_debug_line("SDI", f"{self._sdi_label(sdi_type)}  {rgdata.get('nSdiDist', '--')}m limit {rgdata.get('nSdiSpeedLimit', '--')}"),
-      ))
-      if sdi_plus_type not in (None, 0, -1):
-        lines.append(self._navi_debug_line("SDI+", f"{self._sdi_label(sdi_plus_type)}  {rgdata.get('nSdiPlusDist', '--')}m"))
-      if rgdata.get("nLaneCount") is not None or rgdata.get("currentLane") is not None:
-        lines.append(self._navi_debug_line("Lane", f"{rgdata.get('currentLane', '--')}/{rgdata.get('nLaneCount', '--')} rec {rgdata.get('recommendedLaneNumbers', '--')}"))
-
-    elif isinstance(obj, dict) and event_type in ("vrtx", "route"):
-      points = self._extract_route_points(obj.get(event_type))
-      title = "NAVI route"
-      if points:
-        lines.extend((
-          self._navi_debug_line("Route points", len(points)),
-          self._navi_debug_line("First", f"{points[0][1]:.6f}, {points[0][0]:.6f}"),
-          self._navi_debug_line("Last", f"{points[-1][1]:.6f}, {points[-1][0]:.6f}"),
-        ))
-      else:
-        lines.append("Route points: 0")
-
-    elif isinstance(obj, dict) and event_type == "sinf" and isinstance(obj.get("sinf"), dict):
-      sinf = obj["sinf"]
-      title = "Traffic light"
-      traffic_light = self._traffic_light_debug_from_sinf(sinf)
-      if sinf.get("redLightOn"):
-        severity = "stop"
-      elif sinf.get("leftLightOn") or sinf.get("greenLightOn"):
-        severity = "go"
-      lines.extend((
-        self._navi_debug_line("Distance", f"{sinf.get('distance', '--')}m"),
-        self._navi_debug_line("Red", f"{sinf.get('redLightOn')} {sinf.get('redLightRemainTime', '--')}s"),
-        self._navi_debug_line("Green", f"{sinf.get('greenLightOn')} {sinf.get('greenLightRemainTime', '--')}s"),
-        self._navi_debug_line("Left", f"{sinf.get('leftLightOn')} {sinf.get('leftLightRemainTime', '--')}s"),
-      ))
-
-    elif isinstance(obj, dict) and event_type == "ssinf" and isinstance(obj.get("ssinf"), dict):
-      ssinf = obj["ssinf"]
-      title = "Traffic light detail"
-      traffic_light = self._traffic_light_debug_from_ssinf(ssinf)
-      red_active = any(str(ssinf.get(key, "")).upper() == "RED_LIGHT_ON" for key in ("straight", "left", "right", "uturn"))
-      green_active = any(str(ssinf.get(key, "")).upper() == "GREEN_LIGHT_ON" for key in ("straight", "left", "right", "uturn"))
-      severity = "stop" if red_active else "go" if green_active else "normal"
-      lines.extend((
-        self._navi_debug_line("Distance", f"{ssinf.get('distance', '--')}m"),
-        self._navi_debug_line("Straight", f"{ssinf.get('straight', '--')} {ssinf.get('straight_remain_time', '--')}s"),
-        self._navi_debug_line("Left", f"{ssinf.get('left', '--')} {ssinf.get('left_remain_time', '--')}s"),
-        self._navi_debug_line("Right", f"{ssinf.get('right', '--')} {ssinf.get('right_remain_time', '--')}s"),
-      ))
-
-    elif isinstance(obj, dict) and event_type == "complexCrossroad" and isinstance(obj.get("complexCrossroad"), dict):
-      crossroad = obj["complexCrossroad"]
-      title = "Complex crossroad"
-      severity = "caution" if crossroad.get("show") else "normal"
-      lines.extend((
-        self._navi_debug_line("Show", crossroad.get("show")),
-        self._navi_debug_line("Image", f"{crossroad.get('imageWidth', '--')}x{crossroad.get('imageHeight', '--')} {crossroad.get('imageMime', '')}"),
-        self._navi_debug_line("Progress", f"{crossroad.get('totalMeters', '--')}m ratio {crossroad.get('remainRatio', '--')}"),
-        self._navi_debug_line("URL", crossroad.get("imageUrl", "")),
-      ))
-
-    else:
-      keys = list(obj.keys())[:10] if isinstance(obj, dict) else []
-      lines.append(self._navi_debug_line("Keys", ", ".join(keys)))
-
-    return {
-      "receivedMono": time.monotonic(),
-      "eventTimeMs": event_time_ms,
-      "type": event_type,
-      "title": title,
-      "severity": severity,
-      "lines": [line for line in lines if line],
-      "speedLimitKph": speed_limit_kph,
-      "trafficLight": traffic_light,
-    }
+  def _navi_debug_from_event(self, packet, kind, stamp):
+    return debug_record(kind, packet, stamp, time.monotonic, self._normalize_rgdata,
+                        self._extract_route_points, self._sdi_label)
 
   def _write_navi_debug_param(self, obj: Any, event_type: str, event_time_ms: int):
     try:
@@ -1483,74 +758,49 @@ class NavigationService:
       self._last_rgdata_timestamp_ms = timestamp_ms
       return False, last_ts
 
-  def _dispatch_obj(self, obj: Any, ordered=False):
-    if obj is None:
-      return
-
-    # obj가 str이면 여기서 JSON 파싱
-    if isinstance(obj, str):
-      s = obj.strip()
-      if not s:
+  def _dispatch_obj(self, packet, ordered=False):
+    if isinstance(packet, str):
+      encoded = packet.strip()
+      if not encoded:
         return
       try:
-        obj = json.loads(s)
+        packet = json.loads(encoded)
       except Exception:
-        # JSON 아니면 unknown 처리
-        return self.handle_unknown(s[:200])
+        return self.handle_unknown(encoded[:200])
+    elif packet is None:
+      return
+    if not isinstance(packet, dict):
+      return self.handle_unknown(packet)
 
-    if not isinstance(obj, dict):
-      return self.handle_unknown(obj)
-
-    event_type = self._detect_navi_event_type(obj)
-    event_time_ms = self._get_timestamp_ms(obj)
+    kind = self._detect_navi_event_type(packet)
+    timestamp = self._get_timestamp_ms(packet)
     try:
-      self._store_navi_event(obj, event_type, event_time_ms)
-    except Exception as e:
-      print(f"navi event store error: {e}")
+      self._store_navi_event(packet, kind, timestamp)
+    except Exception as error:
+      print(f"navi event store error: {error}")
 
-    handled = False
+    matched = tuple(key for key in _PACKET_HANDLERS if key in packet)
+    if not matched:
+      self.handle_unknown(dict(type=kind, keys=list(packet)[:10]))
+      return
+    for key in matched:
+      self._apply_packet_event(key, packet, timestamp, ordered)
+    self._write_navi_debug_param(packet, kind, timestamp)
 
-    if "complexCrossroad" in obj:
-      self._safe_dispatch_handler("complexCrossroad", self.handle_complex_crossroad, obj["complexCrossroad"])
-      handled = True
-
-    if "rgdata" in obj:
-      stale, last_ts = (False, 0) if ordered else self._is_stale_rgdata(event_time_ms)
-      if stale:
-        print(f"[STALE DROP] rgdata ts={event_time_ms} <= last={last_ts}")
-      else:
-        self._safe_dispatch_handler("rgdata", self.apply_guidance_update, self._normalize_rgdata(obj["rgdata"], obj.get("raw_rgdata")))
-      handled = True
-
-    if "vrtx" in obj:
-      self._safe_dispatch_handler("vrtx", self.handle_route, obj["vrtx"])
-      handled = True
-
-    if "ssinf" in obj:
-      print(f"[NAVI ssinf RX] {json.dumps(obj['ssinf'], ensure_ascii=False)}", flush=True)
-      payload = obj["ssinf"]
-      if isinstance(payload, dict):
-        payload = dict(payload, _source_timestamp_ms=event_time_ms, _signal_provider=obj.get('source', 'legacy'))
-      self._safe_dispatch_handler("ssinf", self.handle_traffic_light_detail, payload)
-      handled = True
-
-    if "sinf" in obj:
-      print(f"[NAVI sinf RX] {json.dumps(obj['sinf'], ensure_ascii=False)}", flush=True)
-      payload = obj["sinf"]
-      if isinstance(payload, dict):
-        payload = dict(payload, _source_timestamp_ms=event_time_ms, _signal_provider=obj.get('source', 'legacy'))
-      self._safe_dispatch_handler("sinf", self.handle_traffic_light, payload)
-      handled = True
-
-    if "route" in obj:
-      self._safe_dispatch_handler("route", self.handle_route, obj["route"])
-      handled = True
-
-    if handled:
-      self._write_navi_debug_param(obj, event_type, event_time_ms)
-
-    if not handled:
-      self.handle_unknown({"type": event_type, "keys": list(obj.keys())[:10]})
+  def _apply_packet_event(self, kind, packet, timestamp, ordered):
+    raw = packet[kind]
+    if kind == "rgdata":
+      if not ordered:
+        stale, prior = self._is_stale_rgdata(timestamp)
+        if stale:
+          print(f"[STALE DROP] rgdata ts={timestamp} <= last={prior}")
+          return
+      raw = self._normalize_rgdata(raw, packet.get("raw_rgdata"))
+    elif kind in ("ssinf", "sinf"):
+      print(f"[NAVI {kind} RX] {json.dumps(raw, ensure_ascii=False)}", flush=True)
+      if isinstance(raw, dict):
+        raw = dict(raw, _source_timestamp_ms=timestamp, _signal_provider=packet.get("source", "legacy"))
+    self._safe_dispatch_handler(kind, getattr(self, _PACKET_HANDLERS[kind]), raw)
 
   def _safe_dispatch_handler(self, label: str, handler: Any, *args: Any):
     try:

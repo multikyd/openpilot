@@ -54,6 +54,7 @@ def deleter_step() -> tuple[bool, str | None]:
 
   dirs = listdir_by_creation(Paths.log_root())
   preserved_dirs = get_preserved_segments(dirs)
+  # KYD: Protect segments awaiting bookmark upload from log deletion.
   from openpilot.selfdrive.kisapilot.bookmark_upload import pending_segments
   upload_pending = pending_segments(Paths.log_root())
 

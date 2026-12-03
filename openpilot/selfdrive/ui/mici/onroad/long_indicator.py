@@ -6,15 +6,16 @@ from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.widgets import Widget
 
 HIGHLIGHT_TIME = 2.5  # seconds
+HIGHLIGHT_RGB = (0, 255, 64)
 
 
 class LongIndicator(Widget):
   def __init__(self):
     super().__init__()
-    self._txt_lead_car = (self._texture('car', 35, 27), self._texture('car_green', 50, 42))
-    self._txt_distance = [(self._texture('distance_1', 32, 7), self._texture('distance_1_green', 60, 35)),
-                          (self._texture('distance_2', 40, 9), self._texture('distance_2_green', 68, 37)),
-                          (self._texture('distance_3', 48, 11), self._texture('distance_3_green', 76, 39))]
+    self._txt_lead_car = self._texture('car', 35, 27)
+    self._txt_distance = [self._texture('distance_1', 32, 7),
+                          self._texture('distance_2', 40, 9),
+                          self._texture('distance_3', 48, 11)]
     self._alpha_filter = FirstOrderFilter(0.0, 0.05, 1 / gui_app.target_fps)
     # crossfade between states, a white and a green filter per icon
     self._lead_car_filters = (FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps), FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps))
@@ -57,9 +58,9 @@ class LongIndicator(Widget):
     white_alpha = white_f.update(0.0 if e2e else 0.9 if has_lead else 0.35)
     green_alpha = green_f.update(float(e2e))
 
-    white, green = self._txt_lead_car
-    self._draw_centered(white, rect, 100, white_alpha * alpha)
-    self._draw_centered(green, rect, 100, green_alpha * alpha)
+    # KYD UI: tint the shared asset for e2e rather than requiring a second texture.
+    self._draw_centered(self._txt_lead_car, rect, 100, white_alpha * alpha)
+    self._draw_centered(self._txt_lead_car, rect, 100, green_alpha * alpha, HIGHLIGHT_RGB)
 
   # KYD UI: Keep the personality highlight and gas-override blink.
   def _draw_distance_bars(self, rect: rl.Rectangle, alpha: float, visible: bool) -> None:
@@ -80,15 +81,17 @@ class LongIndicator(Widget):
     blink = 0.35 / 0.9 if overriding and now % 0.375 > 0.1875 else 1.0
 
     count = personality + 1
-    for i, ((white, green), y, (active_f, green_f)) in enumerate(zip(self._txt_distance, (122, 136, 152), self._distance_filters, strict=True)):
+    for i, (texture, y, (active_f, green_f)) in enumerate(zip(self._txt_distance, (122, 136, 152), self._distance_filters, strict=True)):
       active = active_f.update(float(i < count))
       green_alpha = green_f.update(float(highlight and i == count - 1))
       # only lit bars blink on override
-      self._draw_centered(white, rect, y, (0.35 * (1 - active) + 0.9 * (active - green_alpha) * blink) * alpha)
-      self._draw_centered(green, rect, y, green_alpha * blink * alpha)
+      self._draw_centered(texture, rect, y, (0.35 * (1 - active) + 0.9 * (active - green_alpha) * blink) * alpha)
+      self._draw_centered(texture, rect, y, green_alpha * blink * alpha, HIGHLIGHT_RGB)
 
   # KYD UI: Anchor on the video rather than centering in the whole viewport.
   @staticmethod
-  def _draw_centered(texture: rl.Texture, rect: rl.Rectangle, y: float, alpha: float) -> None:
+  def _draw_centered(texture: rl.Texture, rect: rl.Rectangle, y: float, alpha: float, rgb: tuple[int, int, int] = (255, 255, 255)) -> None:
+    if alpha <= 0.0:
+      return
     pos = rl.Vector2(rect.x + 46 - texture.width / 2, rect.y + y - texture.height / 2)
-    rl.draw_texture_ex(texture, pos, 0.0, 1.0, rl.Color(255, 255, 255, round(255 * alpha)))
+    rl.draw_texture_ex(texture, pos, 0.0, 1.0, rl.Color(*rgb, round(255 * alpha)))

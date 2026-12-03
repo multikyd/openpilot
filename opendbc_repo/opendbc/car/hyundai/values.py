@@ -38,25 +38,23 @@ class CarControllerParams:
   ANGLE_TORQUE_DOWN_RATE = 12  #4 Indicates how fast the torque ramps down during user intervention (handing off).
 
   def __init__(self, CP):
-    self.STEER_DELTA_UP = 3
-    self.STEER_DELTA_DOWN = 7
-    self.STEER_DRIVER_ALLOWANCE = 50
     self.STEER_DRIVER_MULTIPLIER = 2
     self.STEER_DRIVER_FACTOR = 1
-    self.STEER_THRESHOLD = 150
     self.STEER_STEP = 1  # 100 Hz
 
+    # KYD: CAN FD uses one torque and driver-override profile across platforms.
     if CP.flags & HyundaiFlags.CANFD:
+      self.STEER_DELTA_UP, self.STEER_DELTA_DOWN = 2, 3
+      self.STEER_DRIVER_ALLOWANCE, self.STEER_THRESHOLD = 250, 250
       self.STEER_MAX = 270
-      self.STEER_DRIVER_ALLOWANCE = 250
-      self.STEER_DRIVER_MULTIPLIER = 2
-      self.STEER_THRESHOLD = 250
-      self.STEER_DELTA_UP = 2
-      self.STEER_DELTA_DOWN = 3
+      return
+
+    self.STEER_DELTA_UP, self.STEER_DELTA_DOWN = 3, 7
+    self.STEER_DRIVER_ALLOWANCE, self.STEER_THRESHOLD = 50, 150
 
     # To determine the limit for your car, find the maximum value that the stock LKAS will request.
     # If the max stock LKAS request is <384, add your car to this list.
-    elif CP.carFingerprint in (CAR.GENESIS_G80, CAR.HYUNDAI_ELANTRA, CAR.HYUNDAI_ELANTRA_GT_I30, CAR.HYUNDAI_IONIQ,
+    if CP.carFingerprint in (CAR.GENESIS_G80, CAR.HYUNDAI_ELANTRA, CAR.HYUNDAI_ELANTRA_GT_I30, CAR.HYUNDAI_IONIQ,
                                CAR.HYUNDAI_IONIQ_EV_LTD, CAR.HYUNDAI_SANTA_FE_PHEV_2022, CAR.HYUNDAI_SONATA_LF, CAR.KIA_FORTE, CAR.KIA_NIRO_PHEV,
                                CAR.KIA_OPTIMA_H, CAR.KIA_OPTIMA_H_G4_FL, CAR.KIA_SORENTO):
       self.STEER_MAX = 255
@@ -152,6 +150,7 @@ class HyundaiFlags(IntFlag):
 
   CC_ONLY_CAR = 2 ** 31
 
+# KYD: additional capabilities detected from the Hyundai CAN fingerprint.
 class HyundaiExtFlags(IntFlag):
   NAVI_CLUSTER = 2 ** 2
   HAS_LFAHDA = 2 ** 4
@@ -840,54 +839,36 @@ def get_platform_codes(fw_versions: list[bytes]) -> set[tuple[bytes, bytes | Non
   return codes
 
 
+def _matches_platform_firmware(expected_codes, live_codes, require_date):
+  if {code for code, _ in expected_codes}.isdisjoint(code for code, _ in live_codes):
+    return False
+  if not require_date:
+    return True
+
+  expected_dates = [date for _, date in expected_codes if date is not None]
+  if not expected_dates:
+    return False
+  first_date, last_date = min(expected_dates), max(expected_dates)
+  return any(first_date <= date <= last_date for _, date in live_codes if date is not None)
+
+
 def match_fw_to_car_fuzzy(live_fw_versions, vin, offline_fw_versions) -> set[str]:
-  # Non-electric CAN FD platforms often do not have platform code specifiers needed
-  # to distinguish between hybrid and ICE. All EVs so far are either exclusively
-  # electric or specify electric in the platform code.
-  fuzzy_platform_blacklist = {str(c) for c in (CANFD_CAR - EV_CAR - CANFD_FUZZY_WHITELIST)}
-  candidates: set[str] = set()
-
-  for candidate, fws in offline_fw_versions.items():
-    # Keep track of ECUs which pass all checks (platform codes, within date range)
-    valid_found_ecus = set()
-    valid_expected_ecus = {ecu[1:] for ecu in fws if ecu[0] in PLATFORM_CODE_ECUS}
-    for ecu, expected_versions in fws.items():
-      addr = ecu[1:]
-      # Only check ECUs expected to have platform codes
-      if ecu[0] not in PLATFORM_CODE_ECUS:
-        continue
-
-      # Expected platform codes & dates
-      codes = get_platform_codes(expected_versions)
-      expected_platform_codes = {code for code, _ in codes}
-      expected_dates = {date for _, date in codes if date is not None}
-
-      # Found platform codes & dates
-      codes = get_platform_codes(live_fw_versions.get(addr, set()))
-      found_platform_codes = {code for code, _ in codes}
-      found_dates = {date for _, date in codes if date is not None}
-
-      # Check platform code + part number matches for any found versions
-      if not any(found_platform_code in expected_platform_codes for found_platform_code in found_platform_codes):
+  # KYD: compare supported ECUs by platform code, then apply the date window.
+  excluded = {str(car) for car in CANFD_CAR - EV_CAR - CANFD_FUZZY_WHITELIST}
+  live_codes = {}
+  matches = set()
+  for candidate, firmware in offline_fw_versions.items():
+    expected_ecus = [(ecu[0], ecu[1:], versions) for ecu, versions in firmware.items() if ecu[0] in PLATFORM_CODE_ECUS]
+    remaining = {address for _, address, _ in expected_ecus}
+    for ecu, address, versions in expected_ecus:
+      if address not in live_codes:
+        live_codes[address] = get_platform_codes(live_fw_versions.get(address, ()))
+      if not _matches_platform_firmware(get_platform_codes(versions), live_codes[address], ecu in DATE_FW_ECUS):
         break
-
-      if ecu[0] in DATE_FW_ECUS:
-        # If ECU can have a FW date, require it to exist
-        # (this excludes candidates in the database without dates)
-        if not len(expected_dates) or not len(found_dates):
-          break
-
-        # Check any date within range in the database, format is %y%m%d
-        if not any(min(expected_dates) <= found_date <= max(expected_dates) for found_date in found_dates):
-          break
-
-      valid_found_ecus.add(addr)
-
-    # If all live ECUs pass all checks for candidate, add it as a match
-    if valid_expected_ecus.issubset(valid_found_ecus):
-      candidates.add(candidate)
-
-  return candidates - fuzzy_platform_blacklist
+      remaining.discard(address)
+    if not remaining:
+      matches.add(candidate)
+  return matches - excluded
 
 
 HYUNDAI_VERSION_REQUEST_LONG = bytes([uds.SERVICE_TYPE.READ_DATA_BY_IDENTIFIER]) + \

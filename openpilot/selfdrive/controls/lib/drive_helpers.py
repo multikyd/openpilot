@@ -4,7 +4,6 @@ from openpilot.common.realtime import DT_CTRL, DT_MDL
 
 from openpilot.cereal import log
 from openpilot.selfdrive.modeld.constants import ModelConstants
-import numpy as np
 
 MIN_SPEED = 1.0
 CONTROL_N = 17
@@ -20,53 +19,32 @@ MAX_LATERAL_ACCEL_NO_ROLL_LOW_SPEED = 4.5  # m/s^2
 
 def apply_deadzone(error, deadzone):
   if error > deadzone:
-    error -= deadzone
-  elif error < - deadzone:
-    error += deadzone
-  else:
-    error = 0.
-  return error
+    return error - deadzone
+  if error < -deadzone:
+    return error + deadzone
+  return 0.
+
 
 def get_lag_adjusted_curvature(CP, v_ego, psis, curvatures, steer_actuator_delay, distances):
+  # KYD: project heading along the predicted path distance at actuator response time.
   if len(psis) != CONTROL_N:
-    psis = [0.0]*CONTROL_N
-    curvatures = [0.0]*CONTROL_N
-    distances = [0.0] * CONTROL_N
-  v_ego = max(MIN_SPEED, v_ego)
+    psis = curvatures = distances = [0.0] * CONTROL_N
 
-  # TODO this needs more thought, use .2s extra for now to estimate other delays
+  speed = max(MIN_SPEED, v_ego)
   delay = max(0.01, steer_actuator_delay)
-
-  # MPC can plan to turn the wheel and turn back before t_delay. This means
-  # in high delay cases some corrections never even get commanded. So just use
-  # psi to calculate a simple linearization of desired curvature
-  current_curvature_desired = curvatures[0]
-  delayed_curvature_desired = np.interp(delay, ModelConstants.T_IDXS[:CONTROL_N], curvatures)
-  future_curvature_desired = np.interp(1.2, ModelConstants.T_IDXS[:CONTROL_N], curvatures)
-
-  psi = np.interp(delay, ModelConstants.T_IDXS[:CONTROL_N], psis)
-
-  distance = max(np.interp(delay, ModelConstants.T_IDXS[:CONTROL_N], distances), 0.001)
-  #average_curvature_desired = psi / (v_ego * delay)
-
-  # curve -> straight or reverse curve
-  if v_ego > 5 and abs(current_curvature_desired) > 0.002 and \
-     (abs(future_curvature_desired) < 0.001 or np.sign(current_curvature_desired) != np.sign(future_curvature_desired)):
-    psis_damping = 0.2
-  else:
-    psis_damping = 1.0
-  #psi *= psis_damping
+  steps = ModelConstants.T_IDXS[:CONTROL_N]
+  initial_curvature = curvatures[0]
+  heading = np.interp(delay, steps, psis)
+  distance_at_delay = max(np.interp(delay, steps, distances), 0.001)
+  requested_curvature = 2 * (heading / distance_at_delay) - initial_curvature
+  return _limit_curvature_step(requested_curvature, initial_curvature, speed, DT_MDL)
 
 
-  average_curvature_desired = psi / distance
-  desired_curvature = 2 * average_curvature_desired - current_curvature_desired
+def _limit_curvature_step(target, previous, speed, dt):
+  # KYD: apply the same jerk-derived step limit to model and controller horizons.
+  step_limit = (MAX_LATERAL_JERK / (speed ** 2)) * dt
+  return np.clip(target, previous - step_limit, previous + step_limit)
 
-  # This is the "desired rate of the setpoint" not an actual desired rate
-  max_curvature_rate = MAX_LATERAL_JERK / (v_ego**2) # inexact calculation, check https://github.com/commaai/openpilot/pull/24755
-  safe_desired_curvature = np.clip(desired_curvature,
-                                current_curvature_desired - max_curvature_rate * DT_MDL,
-                                current_curvature_desired + max_curvature_rate * DT_MDL)
-  return safe_desired_curvature
 
 def clamp(val, min_val, max_val):
   clamped_val = float(np.clip(val, min_val, max_val))
@@ -77,27 +55,23 @@ def smooth_value(val, prev_val, tau, dt=DT_MDL):
   return alpha * val + (1 - alpha) * prev_val
 
 def clip_curvature(v_ego, prev_curvature, new_curvature, roll) -> tuple[float, bool]:
-  # This function respects ISO lateral jerk and acceleration limits + a max curvature
-  v_ego = max(v_ego, MIN_SPEED)
-  max_curvature_rate = MAX_LATERAL_JERK / (v_ego ** 2)  # inexact calculation, check https://github.com/commaai/openpilot/pull/24755
-  new_curvature = np.clip(new_curvature,
-                          prev_curvature - max_curvature_rate * DT_CTRL,
-                          prev_curvature + max_curvature_rate * DT_CTRL)
+  # The curvature step approximates lateral jerk, see https://github.com/commaai/openpilot/pull/24755
+  speed = max(v_ego, MIN_SPEED)
+  requested = _limit_curvature_step(new_curvature, prev_curvature, speed, DT_CTRL)
+  min_curvature, max_curvature = _lateral_curvature_bounds(speed, roll)
+  limited, at_lateral_limit = clamp(requested, min_curvature, max_curvature)
+  bounded, at_absolute_limit = clamp(limited, -MAX_CURVATURE, MAX_CURVATURE)
+  return float(bounded), at_lateral_limit or at_absolute_limit
 
-  roll_compensation = roll * ACCELERATION_DUE_TO_GRAVITY
-  # Avoid an abrupt authority drop at 100 km/h. Gradually transition from
-  # the low-speed allowance to the high-speed EU-guideline limit.
-  max_lateral_accel_no_roll = float(np.interp(
-    v_ego,
-    [80 / 3.6, 120 / 3.6],
-    [MAX_LATERAL_ACCEL_NO_ROLL_LOW_SPEED, MAX_LATERAL_ACCEL_NO_ROLL],
-  ))
-  max_lat_accel = max_lateral_accel_no_roll + roll_compensation
-  min_lat_accel = -max_lateral_accel_no_roll + roll_compensation
-  new_curvature, limited_accel = clamp(new_curvature, min_lat_accel / v_ego ** 2, max_lat_accel / v_ego ** 2)
 
-  new_curvature, limited_max_curv = clamp(new_curvature, -MAX_CURVATURE, MAX_CURVATURE)
-  return float(new_curvature), limited_accel or limited_max_curv
+def _lateral_curvature_bounds(speed, roll):
+  # KYD: blend the low-speed allowance into the highway lateral acceleration limit.
+  speed_breakpoints = (80 / 3.6, 120 / 3.6)
+  acceleration_limits = (MAX_LATERAL_ACCEL_NO_ROLL_LOW_SPEED, MAX_LATERAL_ACCEL_NO_ROLL)
+  permitted = float(np.interp(speed, speed_breakpoints, acceleration_limits))
+  gravity = roll * ACCELERATION_DUE_TO_GRAVITY
+  speed_squared = speed ** 2
+  return (-permitted + gravity) / speed_squared, (permitted + gravity) / speed_squared
 
 
 def should_stop(v_ego: float, a_target: float) -> bool:
@@ -106,23 +80,17 @@ def should_stop(v_ego: float, a_target: float) -> bool:
 
 
 def get_accel_from_plan(speeds, accels, t_idxs, action_t=DT_MDL, vEgoStopping=0.05):
-  if len(speeds) == len(t_idxs):
-    v_now = speeds[0]
-    a_now = accels[0]
-    v_target = np.interp(action_t, t_idxs, speeds)
-    a_target = 2 * (v_target - v_now) / (action_t) - a_now
-    v_target_1sec = np.interp(action_t + 1.0, t_idxs, speeds)
-    v_max = np.max(speeds)
-  else:
-    v_now = 0.0
-    a_now = 0.0
-    v_target = 0.0
-    v_target_1sec = 0.0
-    a_target = 0.0
-    v_max = 0.0
-  should_stop = (v_target < vEgoStopping and
-                 v_target_1sec < vEgoStopping)
-  return a_target, should_stop, v_now, v_max #v_target #v_now
+  # KYD: return the current and peak speeds with the acceleration and stop prediction.
+  if len(speeds) != len(t_idxs):
+    return 0.0, 0.0 < vEgoStopping, 0.0, 0.0
+
+  initial_speed, initial_accel = speeds[0], accels[0]
+  response_speed, following_speed = np.interp((action_t, action_t + 1.0), t_idxs, speeds)
+  speed_change = response_speed - initial_speed
+  target_accel = 2 * speed_change / action_t - initial_accel
+  stops_at_both_samples = response_speed < vEgoStopping and following_speed < vEgoStopping
+  return target_accel, stops_at_both_samples, initial_speed, np.max(speeds)
+
 
 def curv_from_psis(psi_target, psi_rate, vego, action_t):
   vego = np.clip(vego, MIN_SPEED, np.inf)

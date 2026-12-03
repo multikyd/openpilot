@@ -78,7 +78,8 @@ def get_torque_params():
 
   return torque_params
 
-class MyTrack:
+# KYD: keep acceleration and lateral estimates keyed to the radar track ID.
+class RadarTrackFilter:
   """Filter the history belonging to one radar track ID."""
 
   def __init__(self, track_id: int, radar_point, dt: float):
@@ -144,21 +145,24 @@ class MyTrack:
 
 
 class RadarInterfaceBase(ABC):
+  trigger_msg: int  # last message of a radar frame, required when rcp is set
+
   def __init__(self, CP: structs.CarParams):
     self.CP = CP
-    self.rcp = None
-    self.tracks: dict[int, MyTrack] = {}
+    self.rcp: CANParser | None = None
+    self.updated_messages: set[int] = set()
+    self.tracks: dict[int, RadarTrackFilter] = {}
     self.pts: dict[int, structs.RadarData.RadarPoint] = {}
     self.track_id: int = 0
     self.frame = 0
 
+    # KYD: Align ego motion with radar frames using the configured sensor delay.
     history_length = int(round(CP.radarDelay / DT_CTRL)) + 1
     self.v_ego_hist = deque([0.0], maxlen=history_length)
     self.a_ego_hist = deque([0.0], maxlen=history_length)
     self.v_ego = 0.0
     self.a_ego = 0.0
 
-    self.last_timestamp = None
     self.dt = None
     self.init_samples = []
     self.init_done = False
@@ -172,6 +176,13 @@ class RadarInterfaceBase(ABC):
     if radar_data is None:
       return None
 
+    if self.rcp is not None:
+      # KYD: Stock decoders provide relative speed; radard also reads the absolute speed.
+      for point in radar_data.points:
+        point.vLead = point.vRel + self.v_ego
+      return radar_data
+
+    # KYD: Keep the existing timing calibration for the Hyundai multi-stream radar.
     if not self.init_done:
       self.estimate_dt(rcv_time)
       return None
@@ -179,11 +190,23 @@ class RadarInterfaceBase(ABC):
     self._refresh_tracks()
     return radar_data
 
-  def update(self, can_packets: list[tuple[int, list[CanData]]]) -> structs.RadarDataT | None:
-    self.frame += 1
-    if self.frame % 5 == 0:  # default radar rate is 20 Hz
-      return structs.RadarData()
-    return None
+  def update(self, can_strings: list[tuple[int, list[CanData]]]) -> structs.RadarDataT | None:
+    # no radar parser: publish empty radar data at 20Hz to keep radard running
+    if self.rcp is None:
+      self.frame += 1
+      return structs.RadarData() if self.frame % 5 == 0 else None
+
+    # accumulate updated messages until the radar frame is complete
+    self.updated_messages.update(self.rcp.update(can_strings))
+    if self.trigger_msg not in self.updated_messages:
+      return None
+
+    ret = self._update(self.rcp, self.updated_messages)
+    self.updated_messages.clear()
+    return ret
+
+  def _update(self, rcp: CANParser, updated_messages: set[int]) -> structs.RadarDataT | None:
+    raise NotImplementedError
 
   def estimate_dt(self, rcv_time):
     if self.CP.radarTimeStep > 0.0:
@@ -203,7 +226,7 @@ class RadarInterfaceBase(ABC):
       track_id = point.trackId
       track = self.tracks.get(track_id)
       if track is None:
-        track = MyTrack(track_id, point, self.dt)
+        track = RadarTrackFilter(track_id, point, self.dt)
       track.update(point, self.a_ego)
       track.write_estimates(point)
       active_tracks[track_id] = track

@@ -70,6 +70,7 @@ def or_(*fns):
 def and_(*fns):
   return lambda *args: operator.and_(*(fn(*args) for fn in fns))
 
+# KYD: Enable the logger, encoders and deleter together through the local setting.
 EnableLogger = Params().get_bool('KisaEnableLogger')
 procs = [
   DaemonProcess("manage_athenad", "openpilot.system.athena.manage_athenad", "AthenadPid"),
@@ -116,6 +117,7 @@ procs = [
   PythonProcess("radard", "openpilot.selfdrive.controls.radard", only_onroad),
   PythonProcess("hardwared", "openpilot.system.hardware.hardwared", always_run),
   PythonProcess("tombstoned", "openpilot.system.tombstoned", always_run, enabled=not PC),
+  # KYD: Keep the updater process available onroad under the local update policy.
   PythonProcess("updated", "openpilot.system.updated.updated", always_run, enabled=not PC),
   #PythonProcess("uploader", "openpilot.system.loggerd.uploader", always_run),
 
@@ -123,6 +125,7 @@ procs = [
   PythonProcess("webrtcd", "openpilot.system.webrtc.webrtcd", or_(livestream, notcar)),
   PythonProcess("joystick", "openpilot.tools.joystick.joystick_control", and_(joystick, iscar)),
 
+  # KYD: Keep navigation and the phone companion under manager supervision.
   PythonProcess("kisa_navigation", "openpilot.selfdrive.kisapilot.nav_service", always_run),
   PythonProcess("kisa_agent", "openpilot.selfdrive.kisapilot.kisa_agent", always_run, enabled=not PC),
 ]

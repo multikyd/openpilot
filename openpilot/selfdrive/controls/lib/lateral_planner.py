@@ -46,33 +46,24 @@ class LateralPlanner:
     self.last_cloudlog_t = 0
     self.solution_invalid_cnt = 0
 
-    self.path_xyz = np.zeros((TRAJECTORY_SIZE, 3))
-    self.velocity_xyz = np.zeros((TRAJECTORY_SIZE, 3))
-    self.v_plan = np.zeros((TRAJECTORY_SIZE,))
-    self.x_sol = np.zeros((TRAJECTORY_SIZE, 4), dtype=np.float32)
+    horizon = TRAJECTORY_SIZE
+    self.path_xyz, self.velocity_xyz = np.zeros((horizon, 3)), np.zeros((horizon, 3))
+    self.v_plan, self.plan_a, self.plan_yaw, self.plan_yaw_rate, self.y_pts = (
+      np.zeros(horizon) for _ in range(5)
+    )
+    self.t_idxs = np.arange(horizon)
+    self.x_sol = np.zeros((horizon, 4), dtype=np.float32)
     self.v_ego = MIN_SPEED
-    self.l_lane_change_prob = 0.0
-    self.r_lane_change_prob = 0.0
+    self.l_lane_change_prob = self.r_lane_change_prob = 0.0
 
     self.debug_mode = debug
-
     self.params = Params()
-
-    self.latDebugText = ""
-    # lane_mode
     self.LP = LanePlanner()
+    self.latDebugText = ""
     self.readParams = 0
-    self.lanelines_active = False
-    self.lanelines_active_tmp = False
-
+    self.lanelines_active = self.lanelines_active_tmp = self.useLaneLineMode = False
     self.useLaneLineSpeedApply = self.params.get("LaneModeMinSpeedKph")
-    self.useLaneLineMode = False
-    self.plan_a = np.zeros((TRAJECTORY_SIZE, ))
-    self.plan_yaw = np.zeros((TRAJECTORY_SIZE,))
-    self.plan_yaw_rate = np.zeros((TRAJECTORY_SIZE,))
-    self.t_idxs = np.arange(TRAJECTORY_SIZE)
-    self.y_pts = np.zeros((TRAJECTORY_SIZE,))
-    self.d_path_w_lines_xyz = np.zeros((TRAJECTORY_SIZE, 3))
+    self.d_path_w_lines_xyz = np.zeros((horizon, 3))
 
     self.lat_mpc = LateralMpc()
     self.reset_mpc(np.zeros(4))
@@ -89,111 +80,94 @@ class LateralPlanner:
     self.x0 = x0
     self.lat_mpc.reset(x0=self.x0)
 
-  def update(self, sm, driving_policy):
+  def _refresh_tuning(self, car_state):
+    # KYD: refresh the live MPC weights and the lane-mode speed setting together.
     global LATERAL_ACCEL_COST, LATERAL_JERK_COST, STEERING_RATE_COST
     self.readParams -= 1
-    if self.readParams <= 0:
-      self.readParams = 100
-      self.useLaneLineSpeedApply = sm['carState'].useLaneLineSpeed
-      self.lateralPathCost = self.params.get("LatMpcPathCost") * 0.01
-      self.lateralMotionCost = self.params.get("LatMpcMotionCost") * 0.01
-      LATERAL_ACCEL_COST = self.params.get("LatMpcAccelCost") * 0.01
-      LATERAL_JERK_COST = self.params.get("LatMpcJerkCost") * 0.01
-      STEERING_RATE_COST = self.params.get("LatMpcSteeringRateCost")
+    if self.readParams > 0:
+      return
+    self.readParams = 100
+    self.useLaneLineSpeedApply = car_state.useLaneLineSpeed
+    self.lateralPathCost = self.params.get("LatMpcPathCost") * 0.01
+    self.lateralMotionCost = self.params.get("LatMpcMotionCost") * 0.01
+    LATERAL_ACCEL_COST = self.params.get("LatMpcAccelCost") * 0.01
+    LATERAL_JERK_COST = self.params.get("LatMpcJerkCost") * 0.01
+    STEERING_RATE_COST = self.params.get("LatMpcSteeringRateCost")
 
-    # clip speed , lateral planning is not possible at 0 speed
-    measured_curvature = sm['controlsState'].curvature
-    v_ego_car = max(sm['carState'].vEgo, MIN_SPEED)
-    speed_kph = v_ego_car * 3.6
-    self.v_ego = v_ego_car
-    self.curve_speed = sm['kisaNavigation'].vTurnSpeed
-
-    # Parse model predictions
-    md = sm['modelV2']
-    if len(md.position.x) == TRAJECTORY_SIZE and len(md.orientation.x) == TRAJECTORY_SIZE:
-      self.path_xyz = np.column_stack([md.position.x, md.position.y, md.position.z])
-      self.t_idxs = np.array(md.position.t)
-      self.plan_yaw = np.array(md.orientation.z)
-      self.plan_yaw_rate = np.array(md.orientationRate.z)
-      self.velocity_xyz = np.column_stack([md.velocity.x, md.velocity.y, md.velocity.z])
-      car_speed = np.linalg.norm(self.velocity_xyz, axis=1)# - get_speed_error(md, v_ego_car)
-      self.v_plan = np.clip(car_speed, MIN_SPEED, np.inf)
-      self.v_ego = self.v_plan[0]
-      self.plan_a = np.array(md.acceleration.x)
-      if md.velocity.x[-1] < md.velocity.x[0] * 0.1:  # TODO: 모델이 감속을 요청하는 경우 속도테이블이 레인모드를 할수 없음. 속도테이블을 새로 만들어야함..
-        self.lanemode_possible_count = 0
-        self.laneless_only = True
-      else:
-        self.lanemode_possible_count += 1
-        if self.lanemode_possible_count > int(1/DT_MDL):
-          self.laneless_only = False
-
-    # Parse model predictions
-    self.LP.parse_model(md)
-    #lane_change_prob = self.LP.l_lane_change_prob + self.LP.r_lane_change_prob
-    #self.DH.update(sm['carState'], md, sm['carControl'].latActive, lane_change_prob, sm)
-
-    if self.useLaneLineSpeedApply == 0 or self.laneless_only:
-      self.useLaneLineMode = False
-    elif speed_kph >= self.useLaneLineSpeedApply + 5:
-      self.useLaneLineMode = True
-    elif speed_kph < self.useLaneLineSpeedApply - 5:
-      self.useLaneLineMode = False
-
-    # Turn off lanes during lane change
-    #if self.DH.desire == log.Desire.laneChangeRight or self.DH.desire == log.Desire.laneChangeLeft:
-      
-    if md.meta.desire != log.Desire.none or driving_policy.atc_active:
-      self.LP.lane_change_multiplier = 0.0 #md.meta.laneChangeProb
+  def _load_model_reference(self, model):
+    # KYD: keep the prior trajectory when the model frame is incomplete.
+    if len(model.position.x) != TRAJECTORY_SIZE or len(model.orientation.x) != TRAJECTORY_SIZE:
+      return
+    position, velocity = model.position, model.velocity
+    self.path_xyz = np.column_stack((position.x, position.y, position.z))
+    self.t_idxs = np.array(position.t)
+    self.plan_yaw, self.plan_yaw_rate = np.array(model.orientation.z), np.array(model.orientationRate.z)
+    self.velocity_xyz = np.column_stack((velocity.x, velocity.y, velocity.z))
+    self.v_plan = np.clip(np.linalg.norm(self.velocity_xyz, axis=1), MIN_SPEED, np.inf)
+    self.v_ego = self.v_plan[0]
+    self.plan_a = np.array(model.acceleration.x)
+    if velocity.x[-1] < velocity.x[0] * 0.1:
+      self.lanemode_possible_count, self.laneless_only = 0, True
     else:
-      self.LP.lane_change_multiplier = 1.0
+      self.lanemode_possible_count += 1
+      if self.lanemode_possible_count > int(1 / DT_MDL):
+        self.laneless_only = False
 
-    # lanelines calculation?
-    self.LP.lanefull_mode = self.useLaneLineMode
-    self.LP.lane_width_left = md.meta.laneWidthLeft
-    self.LP.lane_width_right = md.meta.laneWidthRight
-    self.LP.curvature = measured_curvature
-    self.LP.lane_center_curvature = get_lane_center_curvature(
-      measured_curvature, self.t_idxs, self.plan_yaw_rate, self.v_plan)
-    self.LP.lane_position_ready = bool(sm.all_checks(service_list=['carState', 'modelV2']))
-    self.LP.narrow_road_curvature = get_lane_center_curvature(
-      measured_curvature, self.t_idxs, self.plan_yaw_rate, self.v_plan, preview_horizon=.75)
-    self.LP.narrow_right_ready = bool(sm['carControl'].latActive and
-                                      sm.all_checks(service_list=['carState', 'modelV2', 'carControl']))
-    self.LP.single_lane_highway = bool(sm['kisaNavigation'].naviHighway)
-    self.path_xyz, self.lanelines_active = self.LP.get_d_path(sm['carState'], v_ego_car, self.t_idxs, self.path_xyz, self.curve_speed)
+  def update(self, sm, driving_policy):
+    car_state = sm['carState']
+    self._refresh_tuning(car_state)
+    observed_curvature = sm['controlsState'].curvature
+    road_speed = max(car_state.vEgo, MIN_SPEED)
+    self.v_ego = road_speed
+    self.curve_speed = sm['kisaNavigation'].vTurnSpeed
+    model = sm['modelV2']
+    self._load_model_reference(model)
+    self._apply_lane_reference(sm, driving_policy, model, road_speed, observed_curvature)
+    self._run_lateral_mpc(observed_curvature)
 
-    # Keep heading references consistent with the blended path during release.
-    if self.lanelines_active or self.LP.lane_release_remaining > 0.:
-      self.plan_yaw, self.plan_yaw_rate = yaw_from_path_no_scipy(
-        self.path_xyz, self.v_plan,
-        smooth_window=5,
-        clip_rate=2.0,
-        align_first_yaw=None #md.orientation.z[0]  # 초기 정렬
-      )
-      
-    self.latDebugText = self.LP.debugText
-    #self.lanelines_active = True if self.LP.d_prob > 0.3 and self.LP.lanefull_mode else False
+  def _apply_lane_reference(self, sm, policy, model, road_speed, curvature):
+    # KYD: update lane geometry before switching modes and keep yaw aligned to the blended path.
+    lane = self.LP
+    lane.parse_model(model)
+    speed_kph = road_speed * 3.6
+    threshold = self.useLaneLineSpeedApply
+    if threshold == 0 or self.laneless_only:
+      self.useLaneLineMode = False
+    elif speed_kph >= threshold + 5:
+      self.useLaneLineMode = True
+    elif speed_kph < threshold - 5:
+      self.useLaneLineMode = False
 
+    maneuver_requested = model.meta.desire != log.Desire.none or policy.atc_active
+    lane.lane_change_multiplier = 0.0 if maneuver_requested else 1.0
+    lane.lanefull_mode = self.useLaneLineMode
+    lane.lane_width_left, lane.lane_width_right = model.meta.laneWidthLeft, model.meta.laneWidthRight
+    lane.curvature = curvature
+    preview = (curvature, self.t_idxs, self.plan_yaw_rate, self.v_plan)
+    lane.lane_center_curvature = get_lane_center_curvature(*preview)
+    lane.lane_position_ready = bool(sm.all_checks(service_list=['carState', 'modelV2']))
+    lane.narrow_road_curvature = get_lane_center_curvature(*preview, preview_horizon=.75)
+    lane.narrow_right_ready = bool(sm['carControl'].latActive and
+                                  sm.all_checks(service_list=['carState', 'modelV2', 'carControl']))
+    lane.single_lane_highway = bool(sm['kisaNavigation'].naviHighway)
+    self.path_xyz, self.lanelines_active = lane.get_d_path(
+      sm['carState'], road_speed, self.t_idxs, self.path_xyz, self.curve_speed)
+    if self.lanelines_active or lane.lane_release_remaining > 0.:
+      self.plan_yaw, self.plan_yaw_rate = yaw_from_path_no_scipy(self.path_xyz, self.v_plan)
+    self.latDebugText = lane.debugText
+
+  def _run_lateral_mpc(self, measured_curvature):
     self.lat_mpc.set_weights(self.lateralPathCost, self.lateralMotionCost,
                              LATERAL_ACCEL_COST, LATERAL_JERK_COST,
                              STEERING_RATE_COST)
 
-    y_pts = self.path_xyz[:LAT_MPC_N+1, 1]
-    heading_pts = self.plan_yaw[:LAT_MPC_N+1]
-    yaw_rate_pts = self.plan_yaw_rate[:LAT_MPC_N+1]
-    self.y_pts = y_pts
-
-    assert len(y_pts) == LAT_MPC_N + 1
-    assert len(heading_pts) == LAT_MPC_N + 1
-    assert len(yaw_rate_pts) == LAT_MPC_N + 1
-    lateral_factor = np.clip(self.factor1 - (self.factor2 * self.v_plan**2), 0.0, np.inf)
-    p = np.column_stack([self.v_plan, lateral_factor])
-    self.lat_mpc.run(self.x0,
-                     p,
-                     y_pts,
-                     heading_pts,
-                     yaw_rate_pts)
+    horizon = slice(0, LAT_MPC_N + 1)
+    references = (self.path_xyz[horizon, 1], self.plan_yaw[horizon], self.plan_yaw_rate[horizon])
+    self.y_pts = references[0]
+    assert all(len(reference) == horizon.stop for reference in references)
+    vehicle_slip = np.clip(self.factor1 - (self.factor2 * self.v_plan**2), 0.0, np.inf)
+    vehicle_parameters = np.column_stack((self.v_plan, vehicle_slip))
+    self.lat_mpc.run(self.x0, vehicle_parameters, *references)
     # init state for next iteration
     # mpc.u_sol is the desired second derivative of psi given x0 curv state.
     # with x0[3] = measured_yaw_rate, this would be the actual desired yaw rate.
@@ -218,61 +192,38 @@ class LateralPlanner:
     self.x_sol = self.lat_mpc.x_sol
 
   def publish(self, sm, pm):
-    plan_solution_valid = self.solution_invalid_cnt < 2
-    plan_send = messaging.new_message('lateralPlan')
-    plan_send.valid = sm.all_checks(service_list=['carState', 'controlsState', 'modelV2'])
-    if not plan_send.valid:
-      #print("lateralPlan_valid=", sm.valid)
-      #print("lateralPlan_alive=", sm.alive)
-      #print("lateralPlan_freq_ok=", sm.freq_ok)
-      #print(sm.avg_freq)
-      pass
-
-    lateralPlan = plan_send.lateralPlan
-    lateralPlan.modelMonoTime = sm.logMonoTime['modelV2']
-    lateralPlan.dPathPoints = self.y_pts.tolist()
-    lateralPlan.psis = self.lat_mpc.x_sol[0:CONTROL_N, 2].tolist()
-    lateralPlan.lProb = float(self.LP.lll_prob)
-    lateralPlan.rProb = float(self.LP.rll_prob)
-
-    lateralPlan.distances = self.lat_mpc.x_sol[0:CONTROL_N, 0].tolist()
-
-    v_div = np.maximum(self.v_plan[:CONTROL_N], 6.0)
-    if len(self.v_plan) == TRAJECTORY_SIZE:
-      lateralPlan.curvatures = (self.lat_mpc.x_sol[0:CONTROL_N, 3] / v_div).tolist()
-    else:
-      lateralPlan.curvatures = (self.lat_mpc.x_sol[0:CONTROL_N, 3] / self.v_ego).tolist()
-
-    v_div2 = max(self.v_ego, 6.0)
-    lateralPlan.curvatureRates = [float(x.item() / v_div2) for x in self.lat_mpc.u_sol[0:CONTROL_N - 1]] + [0.0]
-
-    lateralPlan.mpcSolutionValid = bool(plan_solution_valid)
-    lateralPlan.solverExecutionTime = self.lat_mpc.solve_time
-    if self.debug_mode:
-      lateralPlan.solverCost = self.lat_mpc.cost
-      lateralPlan.solverState = log.LateralPlan.SolverState.new_message()
-      lateralPlan.solverState.x = self.lat_mpc.x_sol.tolist()
-      lateralPlan.solverState.u = self.lat_mpc.u_sol.flatten().tolist()
-
-    #lateralPlan.desire = self.DH.desire
-    lateralPlan.useLaneLines = self.lanelines_active
-    #lateralPlan.laneChangeState = self.DH.lane_change_state
-    #lateralPlan.laneChangeDirection = self.DH.lane_change_direction
-    lateralPlan.laneWidth = float(self.LP.lane_width)
-
-    #plan_send.lateralPlan.dPathWLinesX = [float(x) for x in self.d_path_w_lines_xyz[:, 0]]
-    #plan_send.lateralPlan.dPathWLinesY = [float(y) for y in self.d_path_w_lines_xyz[:, 1]]
-    #lateralPlan.laneWidthLeft = float(self.DH.lane_width_left)
-    #lateralPlan.laneWidthRight = float(self.DH.lane_width_right)
-
-    lateralPlan.position.x = self.x_sol[:, 0].tolist()
-    lateralPlan.position.y = self.x_sol[:, 1].tolist()
-    lateralPlan.position.z = self.path_xyz[:, 2].tolist()
-    #lateralPlan.distances = self.lat_mpc.x_sol[0:CONTROL_N, 0].tolist()
-
+    message = messaging.new_message('lateralPlan')
+    message.valid = sm.all_checks(service_list=['carState', 'controlsState', 'modelV2'])
+    plan = message.lateralPlan
+    plan.modelMonoTime = sm.logMonoTime['modelV2']
+    plan.dPathPoints = self.y_pts.tolist()
+    self._write_solver_trajectory(plan)
+    plan.lProb, plan.rProb = float(self.LP.lll_prob), float(self.LP.rll_prob)
+    plan.useLaneLines, plan.laneWidth = self.lanelines_active, float(self.LP.lane_width)
+    plan.position.x, plan.position.y = (self.x_sol[:, axis].tolist() for axis in (0, 1))
+    plan.position.z = self.path_xyz[:, 2].tolist()
     self.x_sol = self.lat_mpc.x_sol
+    plan.latDebugText = self._lane_debug_text()
+    pm.send('lateralPlan', message)
 
-    debugText = (
+  def _write_solver_trajectory(self, plan):
+    # KYD: convert the MPC yaw references into the curvature fields consumed by controls.
+    solution = self.lat_mpc.x_sol[:CONTROL_N]
+    plan.psis, plan.distances = solution[:, 2].tolist(), solution[:, 0].tolist()
+    speed = np.maximum(self.v_plan[:CONTROL_N], 6.0) if len(self.v_plan) == TRAJECTORY_SIZE else self.v_ego
+    plan.curvatures = (solution[:, 3] / speed).tolist()
+    rate_speed = max(self.v_ego, 6.0)
+    plan.curvatureRates = [float(rate.item() / rate_speed) for rate in self.lat_mpc.u_sol[:CONTROL_N - 1]] + [0.0]
+    plan.mpcSolutionValid = bool(self.solution_invalid_cnt < 2)
+    plan.solverExecutionTime = self.lat_mpc.solve_time
+    if self.debug_mode:
+      plan.solverCost = self.lat_mpc.cost
+      plan.solverState = log.LateralPlan.SolverState.new_message()
+      plan.solverState.x = self.lat_mpc.x_sol.tolist()
+      plan.solverState.u = self.lat_mpc.u_sol.flatten().tolist()
+
+  def _lane_debug_text(self):
+    return (
       f"{'lanemode' if self.lanelines_active else 'laneless'} | " +
       f"{self.LP.lane_width_left:.1f}m | " +
       f"{self.LP.lane_width:.1f}m | " +
@@ -283,14 +234,6 @@ class LateralPlanner:
       f" bound={self.LP.boundary_shift * 100.:+.1f}cm"
     )
 
-    lateralPlan.latDebugText = debugText
-    #lateralPlan.latDebugText = self.latDebugText
-    #lateralPlan.laneWidthLeft = float(self.DH.lane_width_left)
-    #lateralPlan.laneWidthRight = float(self.DH.lane_width_right)
-    #lateralPlan.distanceToRoadEdgeLeft = float(self.DH.distance_to_road_edge_left)
-    #lateralPlan.distanceToRoadEdgeRight = float(self.DH.distance_to_road_edge_right)
-
-    pm.send('lateralPlan', plan_send)
 
 
 def smooth_moving_avg(arr, window=5):
@@ -306,61 +249,34 @@ def smooth_moving_avg(arr, window=5):
 def yaw_from_path_no_scipy(path_xyz, v_plan, smooth_window=5,
                            clip_rate=2.0, align_first_yaw=None):
 
-  v0 = float(np.asarray(v_plan)[0]) if len(v_plan) else 0.0
-  # 저속(≤6 m/s)에서는 창을 크게
-  if v0 <= 6.0:
-    smooth_window = max(smooth_window, 9)   # 9~11 권장
-    
-  N = path_xyz.shape[0]
-  x = path_xyz[:, 0].astype(float)
-  y = path_xyz[:, 1].astype(float)
+  # KYD: differentiate the smoothed path along arc length and use a longer filter at low speed.
+  low_speed = (float(np.asarray(v_plan)[0]) if len(v_plan) else 0.0) <= 6.0
+  window = max(smooth_window, 9) if low_speed else smooth_window
+  points = path_xyz[:, :2].astype(float)
+  count = points.shape[0]
+  if count < 5:
+    return np.zeros(count, np.float32), np.zeros(count, np.float32)
 
-  if N < 5:
-    return np.zeros(N, np.float32), np.zeros(N, np.float32)
+  dx, dy = np.diff(points, axis=0).T
+  station = np.empty(count, dtype=float)
+  station[0] = 0.0
+  station[1:] = np.cumsum(np.maximum(np.sqrt(dx * dx + dy * dy), .05))
+  if station[-1] < 0.5:
+    return np.zeros(count, np.float32), np.zeros(count, np.float32)
 
-  # 1) s(호길이) 계산
-  dx = np.diff(x)
-  dy = np.diff(y)
-  ds_seg = np.sqrt(dx*dx + dy*dy)
-  ds_seg[ds_seg < 0.05] = 0.05
-  s = np.zeros(N, float)
-  s[1:] = np.cumsum(ds_seg)
-  if s[-1] < 0.5:  # 총 호길이 < 0.5m면 미분 결과 의미가 약함
-    return np.zeros(N, np.float32), np.zeros(N, np.float32)
+  smoothed = np.column_stack(tuple(smooth_moving_avg(axis, window) for axis in points.T))
+  tangent = np.gradient(smoothed, station, axis=0)
+  x_prime, y_prime = tangent.T
+  x_second, y_second = np.gradient(tangent, station, axis=0).T
+  scale = np.maximum((x_prime * x_prime + y_prime * y_prime) ** 1.5, 1e-9)
+  curvature = (x_prime * y_second - y_prime * x_second) / scale
+  rates = curvature * np.asarray(v_plan, dtype=float)
+  if low_speed:
+    rates = smooth_moving_avg(rates, window=7)
 
-  # 2) smoothing (이동평균)
-  x_smooth = smooth_moving_avg(x, smooth_window)
-  y_smooth = smooth_moving_avg(y, smooth_window)
-
-  # 3) 1·2차 도함수(s축 미분)
-  dx_ds  = np.gradient(x_smooth, s)
-  dy_ds  = np.gradient(y_smooth, s)
-  d2x_ds2 = np.gradient(dx_ds, s)
-  d2y_ds2 = np.gradient(dy_ds, s)
-
-  # 4) yaw = atan2(dy/ds, dx/ds)
-  yaw = np.unwrap(np.arctan2(dy_ds, dx_ds))
-
-  # 5) 곡률 kappa = ...
-  denom = (dx_ds*dx_ds + dy_ds*dy_ds)**1.5
-  denom[denom < 1e-9] = 1e-9
-  kappa = (dx_ds * d2y_ds2 - dy_ds * d2x_ds2) / denom
-
-  # 6) yaw_rate = kappa * v
-  v = np.asarray(v_plan, float)
-  yaw_rate = kappa * v
-  if v0 <= 6.0:
-    # 이동평균으로 미세 요동 감쇄(창 5~7)
-    yaw_rate = smooth_moving_avg(yaw_rate, window=7)
-
-  # 7) 초기 yaw 정렬 (선택)
+  heading = np.unwrap(np.arctan2(y_prime, x_prime))
   if align_first_yaw is not None:
-    bias = yaw[0] - float(align_first_yaw)
-    yaw = yaw - bias
-
-  # 8) 안정화
-  yaw     = np.where(np.isfinite(yaw), yaw, 0.0)
-  yaw_rate = np.where(np.isfinite(yaw_rate), yaw_rate, 0.0)
-  yaw_rate = np.clip(yaw_rate, -abs(clip_rate), abs(clip_rate))
-
-  return yaw.astype(np.float32), yaw_rate.astype(np.float32)
+    heading -= heading[0] - float(align_first_yaw)
+  heading = np.where(np.isfinite(heading), heading, 0.0)
+  rates = np.clip(np.where(np.isfinite(rates), rates, 0.0), -abs(clip_rate), abs(clip_rate))
+  return heading.astype(np.float32), rates.astype(np.float32)

@@ -190,6 +190,7 @@ class UIState:
   def is_offroad(self) -> bool:
     return not self.started
 
+  # KYD: Expose the onroad start frame to the camera and HUD renderers.
   @property
   def started_frame(self) -> int:
     """Start frame for the KYD overlays that also accept the first frame."""
@@ -248,7 +249,7 @@ class UIState:
         callback()
 
 
-    # Kisa states update
+    # KYD: Update HUD telemetry from vehicle, controls, radar and navigation messages.
     if self.sm.updated["controlsState"]:
       controls_state = self.sm["controlsState"]
       self.accel = controls_state.accel
@@ -303,6 +304,7 @@ class UIState:
       if state in (log.SelfdriveState.OpenpilotState.preEnabled, log.SelfdriveState.OpenpilotState.overriding):
         self.status = UIStatus.OVERRIDE
       else:
+        # KYD: Show engagement for KYDA lateral-only mode.
         self.status = UIStatus.ENGAGED if ss.enabled or self.latEnabled else UIStatus.DISENGAGED
       self.enabled = ss.enabled
 
@@ -404,7 +406,7 @@ class Device:
     self._brightness_event = threading.Event()
     self._brightness_target: int = 0
 
-    # KYD uses a separate user-configured brightness percentage.
+    # KYD: Apply the user-selected brightness independently of the ambient-light filter.
     self._default_custom_brightness = Params().get("DisplayBrightnessPct", return_default=True)
     self.custom_brightness = self._default_custom_brightness
 

@@ -91,6 +91,7 @@ class SelfdriveD:
     if REPLAY:
       # no vipc in replay will make them ignored anyways
       ignore += ['narrowRoadCameraState', 'wideRoadCameraState']
+    # KYD: Subscribe to navigation updates for maneuver audio.
     self.sm = messaging.SubMaster(['deviceState', 'pandaStates', 'peripheralState', 'modelV2', 'extrinsicsCalibration',
                                    'carOutput', 'driverMonitoringState', 'longitudinalPlan', 'deviceMotion', 'lateralDelay',
                                    'managerState', 'vehicleParameters', 'radarState', 'lateralTorqueParameters',
@@ -104,6 +105,8 @@ class SelfdriveD:
     self.is_metric = self.params.get_bool("IsMetric")
     self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
     self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
+    self.chestnut_loading = self.params.get_bool("ChestnutLoading")
+    self.chestnut_active = self.params.get("ChestnutActive")
 
     car_recognized = self.CP.brand != 'mock'
 
@@ -147,12 +150,12 @@ class SelfdriveD:
 
     self.lane_change_delay = self.params.get("LaneChangeDelaySec", return_default=True)
 
-    # KYD: The phone companion can fail without preventing engagement.
+    # KYD: Keep the companion agent and the specified NVMe logger outside the engagement process check.
     self.ignored_processes = {'kisa_agent'}
     if HARDWARE.get_device_type() == 'tici' and os.path.exists('/dev/nvme0'):
       self.ignored_processes.add('loggerd')
 
-    # Determine startup event
+    # KYD: Select the startup alert independently of the release channel.
     self.startup_event = EventName.startup
     if HARDWARE.get_device_type() == 'mici':
       self.startup_event = None
@@ -163,12 +166,14 @@ class SelfdriveD:
     elif self.CP.secOcRequired and not self.CP.secOcKeyAvailable:
       self.startup_event = EventName.startupNoSecOcKey
 
+    # KYD: Keep the unrecognized-car event independent of the openpilot toggle.
     if not car_recognized:
       self.events.add(EventName.carUnrecognized, static=True)
       set_offroad_alert("Offroad_CarUnrecognized", True)
     elif self.CP.passive:
       self.events.add(EventName.dashcamMode, static=True)
 
+  # KYD: Rate-limit communication errors and include the latest hardware CPU sample.
   def log_comm_issue(self, logs):
     # Keep diagnostics off the critical path: hardwared already samples CPU usage,
     # and proclogd records per-process CPU times for offline analysis.
@@ -188,21 +193,21 @@ class SelfdriveD:
 
     self.events.clear()
     if reboot_requested(self.params):
-      # USER_DISABLE and NO_ENTRY prevent re-engagement while reboot is pending.
+      # KYD: Cancel engagement and block re-entry while a reboot is pending.
       self.events.add(EventName.buttonCancel)
 
     if self.sm['controlsState'].lateralControlState.which() == 'debugState':
       self.events.add(EventName.joystickDebug)
       self.startup_event = None
 
-    loading = self.params.get_bool("ChestnutLoading")
+    loading = self.chestnut_loading
     if self.big_model_loading and not loading:
       self.big_model_ready_t = time.monotonic()
     self.big_model_loading = loading
     if self.big_model_loading:
       self.events.add(EventName.bigModelLoading)
 
-    big_active = self.params.get("ChestnutActive")
+    big_active = self.chestnut_active
     chestnut_present = self.sm['deviceState'].chestnutPresent
     model_unavailable = big_active is True and self.sm.seen['modelV2'] and not self.sm.alive['modelV2']
     big_failed = big_active is False or model_unavailable or (self.big_model_active and not chestnut_present)
@@ -274,7 +279,8 @@ class SelfdriveD:
         set_offroad_alert("Offroad_DriverMonitoringUncertain", True)
         self.dm_uncertain_alerted = True
 
-    self.events.add_from_msg(self.sm['longitudinalPlan'].events)  ## carrot
+    # KYD: Include driving events supplied by the longitudinal planner.
+    self.events.add_from_msg(self.sm['longitudinalPlan'].events)
 
     # Add car events, ignore if CAN isn't valid
     if CS.canValid:
@@ -293,6 +299,7 @@ class SelfdriveD:
         (CS.regenBraking and (not self.CS_prev.regenBraking or not CS.standstill)):
         self.events.add(EventName.pedalPressed)
 
+      # KYD: Play the audio prompt when lateral enablement changes.
       if CS.latEnabled != self.CS_prev.latEnabled:
         self.events.add(EventName.audioPrompt)
 
@@ -351,7 +358,7 @@ class SelfdriveD:
       self.events.add(EventName.excessiveActuation)
     # ******************************************************************************************
 
-    # Handle lane change
+    # KYD: Use the configured lane-change delay and distinct merge and finish alerts.
     if self.sm['modelV2'].meta.laneChangeState == LaneChangeState.preLaneChange:
       direction = self.sm['modelV2'].meta.laneChangeDirection
       if (CS.leftBlindspot and direction == LaneChangeDirection.left) or \
@@ -385,7 +392,8 @@ class SelfdriveD:
         self.interface_safetyModel = str(self.CP.safetyConfigs[i].safetyModel)
       else:
         safety_mismatch = pandaState.safetyModel not in IGNORED_SAFETY_MODES
-        safety_mismatch  = False #carrot
+        # KYD: This branch suppresses the safety-model mismatch for pandas outside the configured list.
+        safety_mismatch  = False
 
       # safety mismatch allows some time for pandad to set the safety mode and publish it back from panda
       self.rx_checks_ok = not pandaState.safetyRxChecksInvalid
@@ -419,6 +427,7 @@ class SelfdriveD:
           self.events.add(EventName.cameraFrameRate)
     if not REPLAY and self.rk.lagging:
       self.events.add(EventName.selfdrivedLagging)
+    # KYD: Report radar errors from invalid radar messages regardless of longitudinal control mode.
     if not self.sm.valid['radarState']:
       if self.sm['radarState'].radarErrors.canError:
         self.events.add(EventName.canError)
@@ -468,7 +477,7 @@ class SelfdriveD:
       self.events.add(EventName.sensorDataInvalid)
 
     if not REPLAY:
-      # Check for mismatch between openpilot and car's PCM
+      # KYD: Count PCM cruise mismatch while self-drive is disabled.
       #cruise_mismatch = CS.cruiseState.enabled and (not self.enabled or not self.CP.pcmCruise)
       cruise_mismatch = CS.cruiseState.enabled and not self.enabled
       self.cruise_mismatch_counter = self.cruise_mismatch_counter + 1 if cruise_mismatch else 0
@@ -498,7 +507,7 @@ class SelfdriveD:
     if (planner_fcw or model_fcw) and not self.CP.notCar:
       self.events.add(EventName.fcw)
 
-    # GPS checks
+    # KYD: Use cumulative distance for the missing-GPS alert and publish it in selfdriveState.
     gps_ok = self.sm.recv_frame[self.gps_location_service] > 0 and (self.sm.frame - self.sm.recv_frame[self.gps_location_service]) * DT_CTRL < 2.0
     if not gps_ok and self.sm['deviceMotion'].inputsOK and (self.distance_traveled > 1500):
       self.events.add(EventName.noGps)
@@ -508,16 +517,18 @@ class SelfdriveD:
 
     # TODO: fix simulator
     if not SIMULATION or REPLAY:
+      # KYD: Report model lag above 20 percent frame loss after warmup.
       if self.sm['modelV2'].frameDropPerc > 20 and not big_model_settling:
         self.events.add(EventName.modeldLagging)
 
-    # Decrement personality on distance button press
+    # KYD: Keep distance-button personality changes in cruise.py.
     #if self.CP.openpilotLongitudinalControl:
     #  if any(not be.pressed and be.type == ButtonType.gapAdjustCruise for be in CS.buttonEvents):
     #    self.personality = (self.personality - 1) % 3
     #    self.params.put('LongitudinalPersonality', self.personality)
     #    self.events.add(EventName.personalityChanged)
 
+  # KYD: Play confirmed turn, bump approach and signal-coasting prompts.
   def update_audio_events(self):
     if not self.initialized:
       return
@@ -638,6 +649,7 @@ class SelfdriveD:
 
     ss.distanceTraveled = float(self.distance_traveled)
 
+    # KYD: Publish Panda and interface safety status for diagnostics.
     ss.pandaSafetyModel = self.pandaState_safetyModel
     ss.interfaceSafetyModel = self.interface_safetyModel
     ss.rxChecks = self.rx_checks_ok
@@ -665,9 +677,12 @@ class SelfdriveD:
 
     self.CS_prev = CS
 
+  # file reads can block for 100+ ms when the disk is busy, so keep them off the 100 Hz loop
   def params_thread(self, evt):
     while not evt.is_set():
-      self.personality = self.params.get("LongitudinalPersonality")
+      self.chestnut_loading = self.params.get_bool("ChestnutLoading")
+      self.chestnut_active = self.params.get("ChestnutActive")
+      self.personality = self.params.get("LongitudinalPersonality", return_default=True)
       time.sleep(0.1)
 
   def run(self):

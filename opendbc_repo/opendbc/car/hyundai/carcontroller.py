@@ -23,15 +23,10 @@ MAX_ANGLE = 85
 MAX_ANGLE_FRAMES = 89
 MAX_ANGLE_CONSECUTIVE_FRAMES = 2
 
-vibrate_intervals = [
-  (0.0, 0.5),
-  (1.0, 1.5),
-  #(2.5, 3.0),
-  #(3.5, 4.0),
-  (5.0, 5.5),
-  (6.0, 6.5),
-  (7.5, 8.0),
-]
+# KYD: pulse timing for the camera-deceleration lane-warning override.
+CAMERA_ALERT_PULSES_S = (0.0, 1.0, 5.0, 6.0, 7.5)
+CAMERA_ALERT_DURATION_S = 8.0
+
 
 def process_hud_alert(enabled, fingerprint, hud_control):
   sys_warning = (hud_control.visualAlert in (VisualAlert.steerRequired, VisualAlert.ldw))
@@ -59,7 +54,8 @@ def process_hud_alert(enabled, fingerprint, hud_control):
 def rate_limit(x, x_last, lo, hi):
   return float(np.clip(x, x_last + lo, x_last + hi))
 
-def apply_steer_angle_limits_physics(desired_sw_deg: float,
+# KYD: limit steering angle with speed and estimated lateral acceleration.
+def _limit_steering_by_vehicle_motion(desired_sw_deg: float,
                                      last_sw_deg: float,
                                      v_ego: float,
                                      steering_sw_deg: float,
@@ -67,46 +63,22 @@ def apply_steer_angle_limits_physics(desired_sw_deg: float,
                                      wheelbase_m: float,
                                      steer_ratio: float,
                                      steer_sw_max_deg: float) -> float:
-  max_lat_accel = 5.0   # m/s^2
-  max_lat_jerk  = 4.0   # m/s^3
-  max_sw_rate_deg_per_tick = 2.0   # ★ EPS 보호용 상한
+  # The lateral limits are applied at the road wheel before converting back.
+  speed = max(float(v_ego), 1.0)
+  speed_squared = speed * speed
+  target = float(np.clip(desired_sw_deg, -steer_sw_max_deg, steer_sw_max_deg))
+  max_road_angle = float(np.degrees(np.arctan((5.0 * wheelbase_m) / speed_squared)))
+  road_rate = (4.0 * wheelbase_m) / (speed_squared * 1.2)
+  per_tick = min(float(np.degrees(road_rate * DT_CTRL)), 2.0 / steer_ratio)
+  if abs(target - last_sw_deg) > 20.0:
+    per_tick *= 0.5
 
-  v = max(float(v_ego), 1.0)
-
-  target_sw = float(np.clip(desired_sw_deg, -steer_sw_max_deg, steer_sw_max_deg))
-
-  target_rw = target_sw / steer_ratio
-  last_rw   = float(last_sw_deg) / steer_ratio
-
-  # --- accel limit ---
-  rw_max_rad = np.arctan((max_lat_accel * wheelbase_m) / (v * v))
-  rw_max = float(np.degrees(rw_max_rad))
-
-  # --- jerk -> rate limit ---
-  sec2 = 1.2
-  max_drw_dt = (max_lat_jerk * wheelbase_m) / (v * v * sec2)     # rad/s
-  max_drw_per_tick = max_drw_dt * DT_CTRL                        # rad/tick
-  max_drw_per_tick_deg = float(np.degrees(max_drw_per_tick))
-
-  max_drw_per_tick_deg = min(
-    max_drw_per_tick_deg,
-    max_sw_rate_deg_per_tick / steer_ratio
-  )
-  err = abs(target_sw - last_sw_deg)
-  if err > 20.0:
-    max_drw_per_tick_deg *= 0.5
-  
-  # --- rate limit ---
-  cmd_rw = rate_limit(target_rw, last_rw, -max_drw_per_tick_deg, max_drw_per_tick_deg)
-
-  # --- accel clip ---
-  cmd_rw = float(np.clip(cmd_rw, -rw_max, rw_max))
-
-  if not lat_active:
-    cmd_rw = float(steering_sw_deg) / steer_ratio
-
-  cmd_sw = cmd_rw * steer_ratio
-  return float(np.clip(cmd_sw, -steer_sw_max_deg, steer_sw_max_deg))
+  if lat_active:
+    command = rate_limit(target / steer_ratio, float(last_sw_deg) / steer_ratio, -per_tick, per_tick)
+    command = float(np.clip(command, -max_road_angle, max_road_angle))
+  else:
+    command = float(steering_sw_deg) / steer_ratio
+  return float(np.clip(command * steer_ratio, -steer_sw_max_deg, steer_sw_max_deg))
 
 
 class CarController(CarControllerBase):
@@ -132,8 +104,8 @@ class CarController(CarControllerBase):
     self.car_fingerprint = CP.carFingerprint
     self.last_button_frame = 0
 
-    self.hyundai_jerk = HyundaiJerk()
-    self.speedCameraHapticEndFrame = 0
+    self.longitudinal_profile = KydLongitudinalProfile()
+    self.camera_alert_until = 0
     self.hapticFeedbackWhenSpeedCamera = 0
     self.max_angle_frames = MAX_ANGLE_FRAMES
     self.blinking_signal = False # 1Hz
@@ -157,10 +129,9 @@ class CarController(CarControllerBase):
     self.driver_steering_angle_above_timer = 150
 
     self.canfd_debug = 0
-    self.MainMode_ACC_trigger = 0
-    self.LFA_trigger = 0
+    self.assist_request_ticks = (0, 0)
 
-    self.guidanceLevel = 0
+    self.previous_guidance_level = 0
     self.camera_scc_params = Params().get("HyundaiCameraCruiseMode", return_default=True)
     self.is_ldws_car = Params().get_bool("IsLdwsCar")
     self.enable_corner_radar = 0
@@ -260,7 +231,7 @@ class CarController(CarControllerBase):
     #apply_angle = apply_std_steer_angle_limits(actuators.steeringAngleDeg, self.apply_angle_last, CS.out.vEgoRaw, 
     #                                           CS.out.steeringAngleDeg, CC.latActive, self.params.ANGLE_LIMITS)
 
-    apply_angle = apply_steer_angle_limits_physics(
+    apply_angle = _limit_steering_by_vehicle_motion(
       actuators.steeringAngleDeg,
       self.apply_angle_last,
       CS.out.vEgoRaw,
@@ -322,23 +293,9 @@ class CarController(CarControllerBase):
     sys_warning, sys_state, left_lane_warning, right_lane_warning = process_hud_alert(CC.enabled, self.car_fingerprint,
                                                                                       hud_control)
 
-    active_speed_decel = hud_control.guidanceLevel == 3 and self.guidanceLevel != 3 # 3: Speed Decel
-    self.guidanceLevel = hud_control.guidanceLevel
-    if active_speed_decel and self.speedCameraHapticEndFrame < 0: # 과속카메라 감속시작
-      self.speedCameraHapticEndFrame = self.frame + (8.0 / DT_CTRL)  #8초간 켜줌.
-    elif not active_speed_decel:
-      self.speedCameraHapticEndFrame = -1
-
-    if 0 <= self.speedCameraHapticEndFrame - self.frame < int(8.0 / DT_CTRL) and self.hapticFeedbackWhenSpeedCamera > 0:
-      t = (self.frame - (self.speedCameraHapticEndFrame - int(8.0 / DT_CTRL))) * DT_CTRL
-
-      for start, end in vibrate_intervals:
-        if start <= t < end:
-          left_lane_warning = right_lane_warning = self.hapticFeedbackWhenSpeedCamera
-          break
-
-    if self.frame >= self.speedCameraHapticEndFrame:
-      self.speedCameraHapticEndFrame = -1
+    camera_warning = self._camera_alert_warning(hud_control.guidanceLevel)
+    if camera_warning is not None:
+      left_lane_warning = right_lane_warning = camera_warning
 
     if self.frame % self.blinking_frame == 0:
       self.blinking_signal = True
@@ -365,12 +322,12 @@ class CarController(CarControllerBase):
         can_sends.append(make_tester_present_msg(0x7b1, self.CAN.ECAN, suppress_response=True))
 
     if self.CP.flags & HyundaiFlags.CANFD:
-      can_sends.extend(self._create_canfd_frames(
+      can_sends.extend(self.create_canfd_msgs(
         CC, CS, actuators, hud_control, camera_scc, apply_steer_req, apply_torque,
         apply_angle, angle_control, accel, stopping, set_speed_in_units,
         left_lane_warning, right_lane_warning, now_nanos))
     else:
-      can_sends.extend(self._create_classic_can_frames(
+      can_sends.extend(self.create_can_msgs(
         CC, CS, actuators, hud_control, camera_scc, apply_steer_req, apply_torque,
         accel, stopping, set_speed_in_units, left_lane_warning, right_lane_warning,
         torque_fault, sys_warning, sys_state))
@@ -382,29 +339,29 @@ class CarController(CarControllerBase):
       self.e2e_standstill_timer2 = 0
       self.e2e_standstill_timer_buf = 0
     else:
-      if self.e2e_standstill: # 1초동안 출발 이벤트 보냄
+      if self.e2e_standstill:
         self.e2e_standstill_timer += 1
         if self.e2e_standstill_timer > 100:
           self.e2e_standstill = False
           self.e2e_standstill_timer = 0
-      elif CS.out.vEgo > 0.2: # 움직일때
+      elif CS.out.vEgo > 0.2:
         self.e2e_standstill = False
         self.e2e_standstill_stat = False
         self.e2e_standstill_timer = 0
         self.e2e_standstill_timer2 = 0
         self.e2e_standstill_timer_buf = 0
-      elif self.e2e_standstill_stat and self.e2e_x > (40 if 0 < CS.out.radarDRel < 15 else 25) and CS.out.vEgo < 0.2: # 신호가 바뀌면 이벤트 발생
+      elif self.e2e_standstill_stat and self.e2e_x > (40 if 0 < CS.out.radarDRel < 15 else 25) and CS.out.vEgo < 0.2:
         self.e2e_standstill_timer2 += 1
         if self.e2e_standstill_timer2 > 20 and not CS.out.gasPressed:
           self.e2e_standstill_timer2 = 0
           self.e2e_standstill = True
           self.e2e_standstill_stat = False
           self.e2e_standstill_timer = 0
-          self.e2e_standstill_timer_buf += 500 # 멈췄는데 다른 이벤트로 e2eX가 변한경우 5초 추가
-      elif 0 < self.e2e_x < 10 and CS.out.vEgo == 0: # 멈췄을때
+          self.e2e_standstill_timer_buf += 500
+      elif 0 < self.e2e_x < 10 and CS.out.vEgo == 0:
         self.e2e_standstill_timer += 1
         self.e2e_standstill_timer2 = 0
-        if self.e2e_standstill_timer > (100 + self.e2e_standstill_timer_buf): # 멈추고 1초+(5초) 후 standstill상태
+        if self.e2e_standstill_timer > (100 + self.e2e_standstill_timer_buf):
           self.e2e_standstill_stat = True
       else:
         self.e2e_standstill_timer = 0
@@ -449,12 +406,11 @@ class CarController(CarControllerBase):
     return new_actuators, can_sends
 
 
-  def _create_canfd_frames(self, CC, CS, actuators, hud_control, camera_scc, apply_steer_req, apply_torque,
-                           apply_angle, angle_control, accel, stopping, set_speed_in_units,
-                           left_lane_warning, right_lane_warning, now_nanos):
+  def create_canfd_msgs(self, CC, CS, actuators, hud_control, camera_scc, apply_steer_req, apply_torque,
+                        apply_angle, angle_control, accel, stopping, set_speed_in_units,
+                        left_lane_warning, right_lane_warning, now_nanos):
     can_sends = []
-    hda2 = self.CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG
-    hda2_long = hda2 and self.CP.openpilotLongitudinalControl
+    lka_steering = self.CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG
 
     # steering control
     if camera_scc:
@@ -463,78 +419,79 @@ class CarController(CarControllerBase):
       can_sends.extend(hyundaicanfd.create_steering_messages(self.packer, self.CP, self.CAN, CC.enabled, apply_steer_req, apply_torque, apply_angle, self.lkas_max_torque, angle_control))
 
     # prevent LFA from activating on HDA2 by sending "no lane lines detected" to ADAS ECU
-    if self.frame % 5 == 0 and hda2 and not camera_scc:
+    if self.frame % 5 == 0 and lka_steering and not camera_scc:
       can_sends.extend(hyundaicanfd.create_suppress_lfa(self.packer, self.CAN, CS))
 
     # LFA and HDA icons
     if self.frame % 5 == 0 and camera_scc:
       can_sends.extend(hyundaicanfd.create_lfahda_cluster(self.packer, CS, self.CAN, CC.longActive, CC.latActive))
 
-    # The test shares card's single sendcan publisher; no SPAS1 or ECU-disable.
-    if self.blinker_test is not None and now_nanos - self.last_spas_poll_nanos >= 20_000_000:
-      # Controller ticks can bunch after a scheduling delay. Pace by time.
-      self.last_spas_poll_nanos = now_nanos
-      now = now_nanos / 1e9
-      test_supported = (self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_5_PE and
-                        any(int(c.safetyParam) & SAFETY_FLAG for c in self.CP.safetyConfigs) and
-                        not (self.CP.flags & HyundaiFlags.CANFD_ENABLE_BLINKERS) and
-                        self.CAN.ECAN % 4 == (1 if hda2 and not camera_scc else 0))
-      stock_fresh = 0 <= now - getattr(CS, "stock_spas_time", 0) < .25
-      stock_active = not stock_fresh or getattr(CS, "stock_spas_mode", 7) not in (0, 3)
-      # Keep one owner until its neutral release frames finish. Give an
-      # eligible app request priority when choosing the next owner.
-      if not self.spas_sender.clear_frames:
-        sender = self.blinker_test
-        if not sender.has_request(now):
-          if self.overtake_signal_test is not None and self.overtake_signal_test.has_request(now):
-            sender = self.overtake_signal_test
-          elif self.tbt_blinker is not None:
-            sender = self.tbt_blinker
-        if sender is not self.spas_sender:
-          sender.last_status = -1.0
-          self.spas_sender = sender
-      test_command = self.spas_sender.update(now, CS.out, CC, test_supported, stock_active)
-      if test_command is not None and test_supported:
-        can_sends.append(self.packer.make_can_msg("SPAS2", self.CAN.ECAN,
-                                                 {"BLINKER_CONTROL": test_command}))
+    can_sends.extend(self._create_kyd_blinker_messages(CC, CS, lka_steering, camera_scc, now_nanos))
 
     # blinkers
-    if hda2 and self.CP.flags & HyundaiFlags.CANFD_ENABLE_BLINKERS:
+    if lka_steering and self.CP.flags & HyundaiFlags.CANFD_ENABLE_BLINKERS:
       can_sends.extend(hyundaicanfd.create_spas_messages(self.packer, self.CAN, self.frame, CC.leftBlinker, CC.rightBlinker))
 
     if self.camera_scc_params in [2, 3]:
-      self.canfd_toggle_adas(CC, CS)
+      self._advance_assist_requests(CC, CS)
     if self.CP.openpilotLongitudinalControl:
-      self.hyundai_jerk.make_jerk(self.CP, CS, accel, actuators, hud_control)
-      self.hyundai_jerk.update_kisa_cruise(CC, CS, hud_control, stopping, accel, actuators.aTarget)
+      self.longitudinal_profile.advance(self.CP, CC, CS, accel, actuators, hud_control, stopping)
 
-      if True: #not camera_scc:
-        can_sends.extend(hyundaicanfd.create_ccnc_messages(self.CP, self.packer, self.CAN, self.frame, CC, CS, hud_control, apply_angle, left_lane_warning, right_lane_warning, self.enable_corner_radar))
-        # if hda2:
-        #   can_sends.extend(hyundaicanfd.create_adrv_messages(self.CP, self.packer, self.CAN, self.frame))
-        # else:
-        #   can_sends.extend(hyundaicanfd.create_fca_warning_light(self.CP, self.packer, self.CAN, self.frame))
+      # KYD: CCNC displays use their own message schedule.
+      can_sends.extend(hyundaicanfd.create_ccnc_messages(
+        self.CP, self.packer, self.CAN, self.frame, CC, CS, hud_control, apply_angle,
+        left_lane_warning, right_lane_warning, self.enable_corner_radar))
       if self.frame % 2 == 0:
         if self.CP.flags & HyundaiFlags.CANFD_CAMERA_SCC:
           can_sends.append(hyundaicanfd.create_acc_control_scc2(self.packer, self.CAN, CC.enabled, self.accel_last, accel, stopping, CC.cruiseControl.override,
-                                                           set_speed_in_units, hud_control, self.hyundai_jerk, CS))
+                                                           set_speed_in_units, hud_control, self.longitudinal_profile, CS))
           can_sends.extend(hyundaicanfd.create_tcs_messages(self.packer, self.CAN, CS)) # for sorento SCC radar...
         else:
           can_sends.append(hyundaicanfd.create_acc_control(self.packer, self.CAN, CC.enabled, self.accel_last, accel, stopping, CC.cruiseControl.override,
-                                                           set_speed_in_units, hud_control, self.hyundai_jerk.jerk_u, self.hyundai_jerk.jerk_l, CS))
+                                                           set_speed_in_units, hud_control, self.longitudinal_profile.jerk_u, self.longitudinal_profile.jerk_l, CS))
         self.accel_last = accel
     else:
       # button presses
       if self.camera_scc_params == 3: # camera scc but stock long
-        send_button = self.make_spam_button(CC, CS)
-        can_sends.extend(hyundaicanfd.forward_button_message(self.packer, self.CAN, self.frame, CS, send_button, self.MainMode_ACC_trigger, self.LFA_trigger))
+        button = self._plan_stock_cruise_press(CC, CS)
+        can_sends.extend(hyundaicanfd.forward_button_message(self.packer, self.CAN, self.frame, CS, button, *self.assist_request_ticks))
       else:
-        can_sends.extend(self.create_button_messages(CC, CS, use_clu11=False))
+        can_sends.extend(self._stock_cruise_fd_frames(CC, CS))
     return can_sends
 
-  def _create_classic_can_frames(self, CC, CS, actuators, hud_control, camera_scc, apply_steer_req, apply_torque,
-                                 accel, stopping, set_speed_in_units, left_lane_warning, right_lane_warning,
-                                 torque_fault, sys_warning, sys_state):
+  def _create_kyd_blinker_messages(self, CC, CS, lka_steering, camera_scc, now_nanos):
+    # KYD: keep a single SPAS2 sender and pace it by elapsed time.
+    if self.blinker_test is None or now_nanos - self.last_spas_poll_nanos < 20_000_000:
+      return []
+
+    self.last_spas_poll_nanos = now_nanos
+    now = now_nanos / 1e9
+    test_supported = (self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_5_PE and
+                      any(int(c.safetyParam) & SAFETY_FLAG for c in self.CP.safetyConfigs) and
+                      not (self.CP.flags & HyundaiFlags.CANFD_ENABLE_BLINKERS) and
+                      self.CAN.ECAN % 4 == (1 if lka_steering and not camera_scc else 0))
+    stock_fresh = 0 <= now - getattr(CS, "stock_spas_time", 0) < .25
+    stock_active = not stock_fresh or getattr(CS, "stock_spas_mode", 7) not in (0, 3)
+    # Keep one owner until its neutral release frames finish. Give an
+    # eligible app request priority when choosing the next owner.
+    if not self.spas_sender.clear_frames:
+      sender = self.blinker_test
+      if not sender.has_request(now):
+        if self.overtake_signal_test is not None and self.overtake_signal_test.has_request(now):
+          sender = self.overtake_signal_test
+        elif self.tbt_blinker is not None:
+          sender = self.tbt_blinker
+      if sender is not self.spas_sender:
+        sender.last_status = -1.0
+        self.spas_sender = sender
+    test_command = self.spas_sender.update(now, CS.out, CC, test_supported, stock_active)
+    if test_command is None or not test_supported:
+      return []
+    return [self.packer.make_can_msg("SPAS2", self.CAN.ECAN, {"BLINKER_CONTROL": test_command})]
+
+  def create_can_msgs(self, CC, CS, actuators, hud_control, camera_scc, apply_steer_req, apply_torque,
+                     accel, stopping, set_speed_in_units, left_lane_warning, right_lane_warning,
+                     torque_fault, sys_warning, sys_state):
     can_sends = []
     can_sends.append(hyundaican.create_lkas11(self.packer, self.frame, self.CP, apply_torque, apply_steer_req,
                                               torque_fault, CS.lkas11, sys_warning, sys_state, CC.enabled,
@@ -542,22 +499,21 @@ class CarController(CarControllerBase):
                                               left_lane_warning, right_lane_warning, self.is_ldws_car))
 
     if not self.CP.openpilotLongitudinalControl:
-      can_sends.extend(self.create_button_messages(CC, CS, use_clu11=True))
+      can_sends.extend(self._stock_cruise_clu_frames(CC, CS))
     if self.CP.carFingerprint in CAN_GEARS["send_mdps12"]:  # send mdps12 to LKAS to prevent LKAS error
       can_sends.append(hyundaican.create_mdps12(self.packer, self.frame, CS.mdps12))
 
     casper_opt = self.CP.carFingerprint in (CAR.HYUNDAI_CASPER_EV)
     if self.frame % 2 == 0 and self.CP.openpilotLongitudinalControl:
-      self.hyundai_jerk.make_jerk(self.CP, CS, accel, actuators, hud_control)
-      self.hyundai_jerk.update_kisa_cruise(CC, CS, hud_control, stopping, accel, actuators.aTarget)
+      self.longitudinal_profile.advance(self.CP, CC, CS, accel, actuators, hud_control, stopping)
       #jerk = 3.0 if actuators.longControlState == LongCtrlState.pid else 1.0
       use_fca = self.CP.flags & HyundaiFlags.USE_FCA.value
       if camera_scc:
-        can_sends.extend(hyundaican.create_acc_commands_scc(self.packer, CC.enabled, accel, self.hyundai_jerk, int(self.frame / 2),
+        can_sends.extend(hyundaican.create_acc_commands_scc(self.packer, CC.enabled, accel, self.longitudinal_profile, int(self.frame / 2),
                                                         hud_control, set_speed_in_units, stopping,
                                                         CC.cruiseControl.override, casper_opt, CS, self.soft_hold_mode))
       else:
-        can_sends.extend(hyundaican.create_acc_commands(self.packer, CC.enabled, accel, self.hyundai_jerk, int(self.frame / 2),
+        can_sends.extend(hyundaican.create_acc_commands(self.packer, CC.enabled, accel, self.longitudinal_profile, int(self.frame / 2),
                                               hud_control, set_speed_in_units, stopping,
                                               CC.cruiseControl.override, use_fca, self.CP, CS, self.soft_hold_mode))
 
@@ -566,179 +522,160 @@ class CarController(CarControllerBase):
     if self.frame % 5 == 0 and self.CP.flags & HyundaiFlags.SEND_LFA.value:
       can_sends.append(hyundaican.create_lfahda_mfc(self.packer, CC, self.blinking_signal))
 
-    # 5 Hz ACC options
-    if self.frame % 20 == 0 and self.CP.openpilotLongitudinalControl:
-      if camera_scc:
-        if CS.scc13 is not None:
-          if casper_opt:
-            #can_sends.append(hyundaican.create_acc_opt_copy(CS, self.packer))
-            pass
-        pass
-      else:
+    # KYD: factory camera SCC supplies its own ACC and front-radar options.
+    if self.CP.openpilotLongitudinalControl and not camera_scc:
+      if self.frame % 20 == 0:
         can_sends.extend(hyundaican.create_acc_opt(self.packer, self.CP))
-
-    # 2 Hz front radar options
-    if self.frame % 50 == 0 and self.CP.openpilotLongitudinalControl and not camera_scc:
-      can_sends.append(hyundaican.create_frt_radar_opt(self.packer))
+      if self.frame % 50 == 0:
+        can_sends.append(hyundaican.create_frt_radar_opt(self.packer))
     return can_sends
 
-  def create_button_messages(self, CC: structs.CarControl, CS: CarState, use_clu11: bool):
-    can_sends = []
-    if CS.out.brakePressed or CS.out.brakeHoldActive:
-      return can_sends
-    if use_clu11:
-      if CC.cruiseControl.cancel:
-        can_sends.append(hyundaican.create_clu11(self.packer, self.frame, CS.clu11, Buttons.CANCEL, self.CP))
-      elif False: #CC.cruiseControl.resume:
-        # send resume at a max freq of 10Hz
-        if (self.frame - self.last_button_frame) * DT_CTRL > 0.1:
-          # send 25 messages at a time to increases the likelihood of resume being accepted
-          can_sends.extend([hyundaican.create_clu11(self.packer, self.frame, CS.clu11, Buttons.RES_ACCEL, self.CP)] * 25)
-          if (self.frame - self.last_button_frame) * DT_CTRL >= 0.15:
-            self.last_button_frame = self.frame
-
-      if self.last_button_frame != self.frame:
-        send_button = self.make_spam_button(CC, CS)
-        if send_button > 0:
-          can_sends.append(hyundaican.create_clu11_button(self.packer, self.frame, CS.clu11, send_button, self.CP))
-
-    else:
-
-      # carrot.. 왜 alt_cruise_button는 값이 리스트일까?, 그리고 왜? 빈데이터가 들어오는것일까?
-      if CS.cruise_buttons_msg is not None and self.CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS:
-        try:
-          cruise_buttons_msg_values = {key: value[0] for key, value in CS.cruise_buttons_msg.items()}
-        except: # IndexError:
-          #print("IndexError....")
-          cruise_buttons_msg_values = None
-          self.cruise_buttons_msg_cnt += 1
-        if cruise_buttons_msg_values is not None:
-          self.cruise_buttons_msg_values = cruise_buttons_msg_values
-          self.cruise_buttons_msg_cnt = 0
-
-      if (self.frame - self.last_button_frame) * DT_CTRL > 0.25:
-        # cruise cancel
-        if CC.cruiseControl.cancel:
-          if (self.frame - self.last_button_frame) * DT_CTRL > 0.1:
-            print("cruiseControl.cancel222222")
-            if self.CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS:
-              #can_sends.append(hyundaicanfd.create_acc_cancel(self.packer, self.CP, self.CAN, CS.cruise_info))
-              if self.cruise_buttons_msg_values is not None:
-                can_sends.append(hyundaicanfd.alt_cruise_buttons(self.packer, self.CP, self.CAN, Buttons.CANCEL, self.cruise_buttons_msg_values, self.cruise_buttons_msg_cnt))
-
-            else:
-              for _ in range(20):
-                can_sends.append(hyundaicanfd.create_buttons(self.packer, self.CP, self.CAN, CS.buttons_counter+1, Buttons.CANCEL))
-            self.last_button_frame = self.frame
-
-        # cruise standstill resume
-        elif False: #CC.cruiseControl.resume:
-          if self.CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS:
-            # TODO: resume for alt button cars
-            pass
-          else:
-            for _ in range(20):
-              can_sends.append(hyundaicanfd.create_buttons(self.packer, self.CP, self.CAN, CS.buttons_counter+1, Buttons.RES_ACCEL))
-            self.last_button_frame = self.frame
-
-      ## button 스패밍을 안했을때...
-      if self.last_button_frame != self.frame:
-        dat = self.canfd_speed_control_pcm(CC, CS, self.cruise_buttons_msg_values)
-        if dat is not None:
-          for _ in range(self.button_spam3):
-            can_sends.append(dat)
-          self.cruise_buttons_msg_cnt += 1
-
-    return can_sends
-
-  def canfd_toggle_adas(self, CC, CS):
-    trigger_min = -200
-    trigger_start = 6
-    self.MainMode_ACC_trigger = max(trigger_min, self.MainMode_ACC_trigger - 1)
-    self.LFA_trigger = max(trigger_min, self.LFA_trigger - 1)
-    if self.MainMode_ACC_trigger == trigger_min and self.LFA_trigger == trigger_min:
-      if CC.enabled and not CS.MainMode_ACC and CS.out.vEgo > 3.:
-        self.MainMode_ACC_trigger = trigger_start
-      elif CC.latActive and CS.LFA_ICON == 0:
-        self.LFA_trigger = trigger_start
-
-  def canfd_speed_control_pcm(self, CC, CS, cruise_buttons_msg_values):
-
-    alt_buttons = True if self.CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS else False
-
-    if alt_buttons and cruise_buttons_msg_values is None:
+  def _camera_alert_warning(self, guidance_level):
+    entering_decel = guidance_level == 3 and self.previous_guidance_level != 3
+    self.previous_guidance_level = guidance_level
+    if not entering_decel:
+      self.camera_alert_until = -1
       return None
 
-    send_button = self.make_spam_button(CC, CS)
-    if send_button > 0:
-      if alt_buttons:
-        return hyundaicanfd.alt_cruise_buttons(self.packer, self.CP, self.CAN, send_button, cruise_buttons_msg_values, self.cruise_buttons_msg_cnt)
-      else:
-        return hyundaicanfd.create_buttons(self.packer, self.CP, self.CAN, CS.buttons_counter+1, send_button)
+    duration = CAMERA_ALERT_DURATION_S / DT_CTRL
+    if self.camera_alert_until < 0:
+      self.camera_alert_until = self.frame + duration
+    remaining = self.camera_alert_until - self.frame
+    warning = None
+    if 0 <= remaining < int(duration) and self.hapticFeedbackWhenSpeedCamera > 0:
+      elapsed = (self.frame - (self.camera_alert_until - int(duration))) * DT_CTRL
+      if any(start <= elapsed < start + 0.5 for start in CAMERA_ALERT_PULSES_S):
+        warning = self.hapticFeedbackWhenSpeedCamera
+    if remaining <= 0:
+      self.camera_alert_until = -1
+    return warning
 
-    return None
+  def _stock_cruise_clu_frames(self, CC, CS):
+    # KYD: a brake input blocks both cancellation and synthetic CLU11 button presses.
+    if CS.out.brakePressed or CS.out.brakeHoldActive:
+      return []
 
+    frames = []
+    if CC.cruiseControl.cancel:
+      frames.append(hyundaican.create_clu11(self.packer, self.frame, CS.clu11, Buttons.CANCEL, self.CP))
 
-  def make_spam_button(self, CC, CS):
-    hud_control = CC.hudControl
-    set_speed_in_units = hud_control.setSpeed * (CV.MS_TO_KPH if CS.is_metric else CV.MS_TO_MPH)
-    target = int(set_speed_in_units+0.5)
-    current = int(CS.out.cruiseState.speed * (CV.MS_TO_KPH if CS.is_metric else CV.MS_TO_MPH) + 0.5)
-    v_ego_kph = CS.out.vEgo * CV.MS_TO_KPH
+    if self.last_button_frame != self.frame:
+      button = self._plan_stock_cruise_press(CC, CS)
+      if button > 0:
+        frames.append(hyundaican.create_clu11_button(self.packer, self.frame, CS.clu11, button, self.CP))
+    return frames
 
-    send_button = 0
-    activate_cruise = False
+  def _stock_cruise_fd_frames(self, CC, CS):
+    # KYD: build each cancel frame separately, because the packer can advance counters.
+    if CS.out.brakePressed or CS.out.brakeHoldActive:
+      return []
 
-    if CC.enabled:
-      if not CS.out.cruiseState.enabled:
-        if (hud_control.leadVisible or v_ego_kph > 10.0) and self.activateCruise == 0:
-          send_button = Buttons.RES_ACCEL
-          self.activateCruise = 1
-          activate_cruise = True
-      elif CC.cruiseControl.resume:
-        send_button = Buttons.RES_ACCEL
-      elif target < current and current>= 31:
-        send_button = Buttons.SET_DECEL
-      elif target > current and current < 160:
-        send_button = Buttons.RES_ACCEL
-    elif CS.out.activateCruise: #CC.cruiseControl.activate:
-      if (hud_control.leadVisible or v_ego_kph > 10.0) and self.activateCruise == 0:
-        self.activateCruise = 1
-        send_button = Buttons.RES_ACCEL
-        activate_cruise = True
+    use_alt = bool(self.CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS)
+    if use_alt and CS.cruise_buttons_msg is not None:
+      self._capture_stock_button_frame(CS.cruise_buttons_msg)
 
+    if CC.cruiseControl.cancel and (self.frame - self.last_button_frame) * DT_CTRL > 0.25:
+      count = 1 if use_alt else 20
+      frames = []
+      for _ in range(count):
+        frame = self._encode_stock_cruise_press(CS, Buttons.CANCEL, use_alt)
+        if frame is not None:
+          frames.append(frame)
+      self.last_button_frame = self.frame
+      return frames
+
+    if self.frame == self.last_button_frame or (use_alt and self.cruise_buttons_msg_values is None):
+      return []
+    button = self._plan_stock_cruise_press(CC, CS)
+    if not button > 0:
+      return []
+    frame = self._encode_stock_cruise_press(CS, button, use_alt)
+    if frame is None:
+      return []
+    self.cruise_buttons_msg_cnt += 1
+    return [frame] * self.button_spam3
+
+  def _capture_stock_button_frame(self, signals):
+    try:
+      self.cruise_buttons_msg_values = {name: samples[0] for name, samples in signals.items()}
+    except (IndexError, TypeError, KeyError, AttributeError):
+      self.cruise_buttons_msg_cnt += 1
+    else:
+      self.cruise_buttons_msg_cnt = 0
+
+  def _encode_stock_cruise_press(self, CS, button, use_alt):
+    if use_alt:
+      if self.cruise_buttons_msg_values is None:
+        return None
+      return hyundaicanfd.alt_cruise_buttons(self.packer, self.CP, self.CAN, button,
+                                            self.cruise_buttons_msg_values, self.cruise_buttons_msg_cnt)
+    return hyundaicanfd.create_buttons(self.packer, self.CP, self.CAN, CS.buttons_counter + 1, button)
+
+  def _advance_assist_requests(self, CC, CS):
+    # KYD: keep the two requests in one timer state and give ACC first priority.
+    idle = -200
+    acc_ticks, lane_ticks = (max(idle, ticks - 1) for ticks in self.assist_request_ticks)
+    if acc_ticks == lane_ticks == idle:
+      if CC.enabled and not CS.MainMode_ACC and CS.out.vEgo > 3.:
+        acc_ticks = 6
+      elif CC.latActive and CS.LFA_ICON == 0:
+        lane_ticks = 6
+    self.assist_request_ticks = acc_ticks, lane_ticks
+
+  def _plan_stock_cruise_press(self, CC, CS):
+    # KYD: evaluate the desired press first, then apply driver input and burst pacing.
+    units_per_mps = CV.MS_TO_KPH if CS.is_metric else CV.MS_TO_MPH
+    stock = CS.out.cruiseState
+    target = int(CC.hudControl.setSpeed * units_per_mps + 0.5)
+    displayed = int(stock.speed * units_per_mps + 0.5)
+    request = self._select_stock_cruise_button(CC, CS, target, displayed)
+    starting = request == Buttons.RES_ACCEL and not self.activateCruise and (
+      (CC.enabled and not stock.enabled) or (not CC.enabled and CS.out.activateCruise))
+    if starting:
+      self.activateCruise = 1
     if CS.out.brakePressed or CS.out.gasPressed:
       self.activateCruise = 0
 
-    if send_button == 0:
+    speed_changed = abs(self.prev_clu_speed - displayed) > 0
+    self.prev_clu_speed = displayed
+    if request == Buttons.NONE:
       self.button_spamming_count = 0
-      self.prev_clu_speed = current
-      return 0
+      return Buttons.NONE
 
-    speed_diff = self.prev_clu_speed - current
-    spamming_max = self.button_spam1
-    if CS.cruise_buttons[-1] != Buttons.NONE:
+    return self._pace_stock_cruise_press(request, starting, speed_changed, CS.cruise_buttons[-1], CC.cruiseControl.resume)
+
+  def _pace_stock_cruise_press(self, request, starting, speed_changed, driver_button, resume_requested):
+    # KYD: finish the current burst and observe the cooldown before another press.
+    driver_pressed = driver_button != Buttons.NONE
+    burst_complete = abs(self.button_spamming_count) >= self.button_spam1
+    if driver_pressed or burst_complete or speed_changed:
       self.last_button_frame = self.frame
-      self.button_wait = self.button_spam2
-      self.button_spamming_count = 0
-    elif abs(self.button_spamming_count) >= spamming_max or abs(speed_diff) > 0:
-      self.last_button_frame = self.frame
-      self.button_wait = self.button_spam2 if abs(self.button_spamming_count) >= spamming_max else 7
+      self.button_wait = self.button_spam2 if driver_pressed or burst_complete else 7
       self.button_spamming_count = 0
 
-    self.prev_clu_speed = current
-    send_button_allowed = (self.frame - self.last_button_frame) > self.button_wait
-    #CC.debugTextCC = "{} speed_diff={:.1f},{:.0f}/{:.0f}, button={}, button_wait={}, count={}".format(
-    #  send_button_allowed, speed_diff, target, current, send_button, self.button_wait, self.button_spamming_count)
+    wait_complete = self.frame - self.last_button_frame > self.button_wait
+    resume_tick = resume_requested and self.frame % 2 == 0
+    if wait_complete or starting or resume_tick:
+      self.button_spamming_count += 1 if request == Buttons.RES_ACCEL else -1
+      return request
+    self.button_spamming_count = 0
+    return Buttons.NONE
 
-    if send_button_allowed or activate_cruise or (CC.cruiseControl.resume and self.frame % 2 == 0):
-      self.button_spamming_count = self.button_spamming_count + 1 if send_button == Buttons.RES_ACCEL else self.button_spamming_count - 1
-      return send_button
-    else:
-      self.button_spamming_count = 0
-    return 0
+  def _select_stock_cruise_button(self, CC, CS, target, displayed):
+    if CC.enabled and CS.out.cruiseState.enabled:
+      if CC.cruiseControl.resume or displayed < target and displayed < 160:
+        return Buttons.RES_ACCEL
+      if target < displayed and displayed >= 31:
+        return Buttons.SET_DECEL
+      return Buttons.NONE
 
-class HyundaiJerk:
+    activation_requested = CC.enabled or CS.out.activateCruise
+    can_activate = CC.hudControl.leadVisible or CS.out.vEgo * CV.MS_TO_KPH > 10.0
+    return Buttons.RES_ACCEL if activation_requested and can_activate and self.activateCruise == 0 else Buttons.NONE
+
+
+# KYD: Kisa cruise and the platform-specific longitudinal jerk profile.
+class KydLongitudinalProfile:
   def __init__(self):
     self.params = Params()
     self.jerk = 0.0
@@ -751,51 +688,49 @@ class HyundaiJerk:
     self.kisa_turn_decel = self.params.get("KisaTurnDecel", return_default=True)
     self.timer = 0
 
-  def update_kisa_cruise(self, CC, CS, hud_control, stopping, accel, a_target):
+  def advance(self, CP, CC, CS, accel, actuators, hud_control, stopping):
+    state = actuators.longControlState
+    self.jerk = self._requested_jerk(state, CS.out.aEgo, actuators)
+    self._set_comfort_limits(state, CP.flags, accel)
+    self._advance_kisa_target(CC, CS, hud_control.atcDistance, stopping, accel, actuators.aTarget)
+
+  def _requested_jerk(self, state, measured_accel, actuators):
+    if state == LongCtrlState.stopping:
+      return self.jerk_u_min / 2 - measured_accel
+    return actuators.jerk if state == LongCtrlState.pid else 0.0
+
+  def _set_comfort_limits(self, state, flags, accel):
+    self.cb_upper = self.cb_lower = 0.0
+    max_jerk = 5.0
+    if state == LongCtrlState.off:
+      self.jerk_u = self.jerk_l = max_jerk
+      return
+
+    self.jerk_u = min(max(self.jerk_u_min, self.jerk * 2.0), max_jerk)
+    self.jerk_l = min(max(1.0, -self.jerk * 4.0), max_jerk)
+    if not flags & HyundaiFlags.CANFD:
+      accel_band = accel * 0.2
+      self.cb_upper = np.clip(0.9 + accel_band, 0, 1.2)
+      self.cb_lower = np.clip(0.8 + accel_band, 0, 1.2)
+
+  def _advance_kisa_target(self, CC, CS, turn_distance, stopping, accel, requested_accel):
     self.timer += 1
-    if self.timer % int(3.0/DT_CTRL) == 0:
+    if self.timer % int(3.0 / DT_CTRL) == 0:
       self.timer = 0
       self.kisa_cruise_decel = self.params.get("KisaCruiseDecel", return_default=True)
       self.kisa_turn_decel = self.params.get("KisaTurnDecel", return_default=True)
-    if self.kisa_turn_decel >= 0 and 0 < hud_control.atcDistance < 500:
+    if self.kisa_turn_decel >= 0 and 0 < turn_distance < 500:
       self.kisa_cruise_decel = max(self.kisa_cruise_decel, self.kisa_turn_decel)
-    self.kisa_cruise_mode = 0
-    if CS.out.kisaCruise > 0 and not CC.cruiseControl.override:
-      if CS.softHoldActive == 0 and not stopping:
-        if CS.out.vEgo > 10/3.6:
-          if self.kisa_cruise_decel < 0:
-            if (a_target > -0.1 or accel > -0.1):
-              self.kisa_cruise_mode = 1
-              self.kisa_cruise_accel = 0.0
-          else:
-            self.kisa_cruise_mode = 2
-            kisa_cruise_mode = min(accel, -self.kisa_cruise_decel * 0.01)
-            self.kisa_cruise_accel = max(kisa_cruise_mode, self.kisa_cruise_accel - 1.0 * DT_CTRL) #  점진적으로 줄임.
-    if self.kisa_cruise_mode == 0:
+
+    adjusting = (CS.out.kisaCruise > 0 and not CC.cruiseControl.override and
+                 CS.softHoldActive == 0 and not stopping and CS.out.vEgo > 10 / 3.6)
+    if adjusting and not self.kisa_cruise_decel < 0:
+      self.kisa_cruise_mode = 2
+      speed_limit_accel = min(accel, -self.kisa_cruise_decel * 0.01)
+      self.kisa_cruise_accel = max(speed_limit_accel, self.kisa_cruise_accel - DT_CTRL)
+    elif adjusting and (requested_accel > -0.1 or accel > -0.1):
+      self.kisa_cruise_mode = 1
+      self.kisa_cruise_accel = 0.0
+    else:
+      self.kisa_cruise_mode = 0
       self.kisa_cruise_accel = CS.out.aEgo
-
-  def make_jerk(self, CP, CS, accel, actuators, hud_control):
-    if actuators.longControlState == LongCtrlState.stopping:
-      self.jerk = self.jerk_u_min / 2 - CS.out.aEgo
-    else:
-      jerk = actuators.jerk if actuators.longControlState == LongCtrlState.pid else 0.0
-      #a_error = actuators.aTarget - CS.out.aEgo
-      self.jerk = jerk# + a_error
-
-    jerk_max_l = 5.0
-    jerk_max_u = jerk_max_l
-    if actuators.longControlState == LongCtrlState.off:
-      self.jerk_u = jerk_max_u
-      self.jerk_l = jerk_max_l
-      self.cb_upper = self.cb_lower = 0.0
-    else:
-      if CP.flags & HyundaiFlags.CANFD:
-        self.jerk_u = min(max(self.jerk_u_min, self.jerk * 2.0), jerk_max_u)
-        self.jerk_l = min(max(1.0, -self.jerk * 4.0), jerk_max_l)
-        self.cb_upper = self.cb_lower = 0.0
-      else:
-        self.jerk_u = min(max(self.jerk_u_min, self.jerk * 2.0), jerk_max_u)
-        self.jerk_l = min(max(1.0, -self.jerk * 4.0), jerk_max_l)
-        self.cb_upper = np.clip(0.9 + accel * 0.2, 0, 1.2)
-        self.cb_lower = np.clip(0.8 + accel * 0.2, 0, 1.2)
-

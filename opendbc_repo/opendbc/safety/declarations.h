@@ -44,7 +44,6 @@
 #define SAFETY_MG 38U
 #endif
 
-#define GET_BIT(msg, b) ((((msg)->data[((b) / 8U)] >> ((b) % 8U)) & 0x1U) != 0U)
 #define GET_FLAG(value, mask) (((value) & (mask)) == (mask))
 
 // length of an RX check array; fails to compile if it has more checks than rx_status can track:
@@ -276,6 +275,7 @@ typedef struct {
   struct sample_t meas;          // last 6 steer curvatures
 } CurvatureSteeringState;
 
+// KYD: State for the Hyundai CAN FD turn-signal test and navigation blinker.
 typedef struct {
   uint32_t stalk_ts;
   uint32_t wheel_ts;
@@ -306,6 +306,7 @@ typedef struct {
   bool steering_disengage;
   bool steering_disengage_prev;
   bool cruise_engaged_prev;
+  // KYD: Track the previous Hyundai cruise main button state for edge detection.
   bool cruise_main_prev;
   struct sample_t vehicle_speed;
   struct sample_t vehicle_speed_2;
@@ -346,6 +347,7 @@ typedef struct {
   bool honda_fwd_brake;
 
   uint8_t hyundai_last_button_interaction;  // button messages since the user pressed an enable button
+  // KYD: Keep turn-signal state in each redundant safety copy.
   HyundaiCanfdBlinkerState hyundai_canfd_blinker;
 
   bool tesla_stock_aeb;
@@ -393,6 +395,7 @@ typedef struct {
   bool hyundai_legacy;
   bool hyundai_canfd_alt_buttons;
   bool hyundai_canfd_lka_steer_msg_alt;
+  // KYD: Hyundai CAN FD turn-signal test, navigation, and road-test configuration flags.
   bool hyundai_canfd_blinker_test;
   bool hyundai_canfd_tbt_blinker;
   bool hyundai_canfd_moving_road_test;

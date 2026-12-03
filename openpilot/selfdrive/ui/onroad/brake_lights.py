@@ -10,6 +10,7 @@ import math
 import numpy as np
 
 
+# KYD: Carry the camera evidence used by the lead brake-light detector.
 @dataclass(frozen=True)
 class Observation:
   state: str = "UNKNOWN"

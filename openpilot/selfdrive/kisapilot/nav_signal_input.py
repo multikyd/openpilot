@@ -2,6 +2,15 @@
 import math
 
 
+# KYD: Keep movement-specific phase and countdown fields paired at the app boundary.
+SIGNAL_MOVEMENTS = ("straight", "left", "right", "uturn")
+LEGACY_LAMP_PRIORITY = ("red", "left", "green", "right", "uturn")
+
+
+def movement_phase(data, direction):
+  return str(data.get(direction, "")).upper()
+
+
 def normalized_position(lat, lon):
   try:
     lat, lon = float(lat), float(lon)
@@ -34,8 +43,8 @@ def signal_from_sinf(data):
 
 def directional_signal(data, now, navigation, gps):
   movements = {}
-  for direction in ('straight', 'left', 'right', 'uturn'):
-    state = str(data.get(direction, '')).upper()
+  for direction in SIGNAL_MOVEMENTS:
+    state = movement_phase(data, direction)
     try:
       remain = float(data.get(direction + '_remain_time', 0))
     except (TypeError, ValueError):

@@ -47,37 +47,32 @@ def get_coast_accel(pitch):
 
 
 def get_future_curvature(model_msg, fallback_curvature, lookahead=TURN_CURVATURE_LOOKAHEAD):
-  if (len(model_msg.orientationRate.z) != ModelConstants.IDX_N or
-      len(model_msg.velocity.x) != ModelConstants.IDX_N):
+  # KYD: preview curvature from paired yaw-rate and speed samples.
+  yaw_samples = model_msg.orientationRate.z
+  speed_samples = model_msg.velocity.x
+  sample_count = ModelConstants.IDX_N
+  if len(yaw_samples) != sample_count or len(speed_samples) != sample_count:
     return fallback_curvature
 
-  yaw_rate_future = float(np.interp(lookahead, ModelConstants.T_IDXS, model_msg.orientationRate.z))
-  velocity_future = float(np.interp(lookahead, ModelConstants.T_IDXS, model_msg.velocity.x))
-  if not (np.isfinite(yaw_rate_future) and np.isfinite(velocity_future)):
-    return fallback_curvature
+  horizon = ModelConstants.T_IDXS
+  yaw_rate = float(np.interp(lookahead, horizon, yaw_samples))
+  longitudinal_speed = float(np.interp(lookahead, horizon, speed_samples))
+  if np.isfinite(yaw_rate) and np.isfinite(longitudinal_speed):
+    return yaw_rate / max(abs(longitudinal_speed), TURN_CURVATURE_MIN_SPEED)
+  return fallback_curvature
 
-  return yaw_rate_future / max(abs(velocity_future), TURN_CURVATURE_MIN_SPEED)
 
-def limit_accel_in_turns(v_ego, curvature, a_target, a_lat_max,
-                         safety_ratio=0.70,   # 0.60~0.85 (작을수록 더 얌전)
-                         min_v=0.1):
-
+def limit_accel_in_turns(v_ego, curvature, a_target, a_lat_max, safety_ratio=0.70, min_v=0.1):
+  # KYD: keep the requested braking bound and cap forward acceleration through turns.
   if v_ego < min_v or a_lat_max <= 0.0:
     return a_target
 
-  a_lat_eff = abs(a_lat_max) * float(safety_ratio)
+  lateral_load = abs((v_ego * v_ego) * curvature)
+  total_budget = abs(a_lat_max) * float(safety_ratio)
+  forward_budget = 0.0 if lateral_load >= total_budget else math.sqrt(
+    total_budget * total_budget - lateral_load * lateral_load)
+  return [a_target[0], min(a_target[1], forward_budget)]
 
-  # 횡가속
-  a_y_abs = abs((v_ego * v_ego) * curvature)
-
-  # 남은 종가속 여유 (원형 경계)
-  if a_y_abs >= a_lat_eff:
-    a_x_allowed = 0.0
-  else:
-    a_x_allowed = math.sqrt(a_lat_eff * a_lat_eff - a_y_abs * a_y_abs)
-
-  # a_target = [min, max] 중 max만 제한
-  return [a_target[0], min(a_target[1], a_x_allowed)]
 
 class LongitudinalPlanner:
   def __init__(self, CP, init_v=0.0, init_a=0.0, dt=DT_MDL):
@@ -166,23 +161,27 @@ class LongitudinalPlanner:
 
   @staticmethod
   def parse_model(model_msg):
-    if (len(model_msg.position.x) == ModelConstants.IDX_N and
-      len(model_msg.velocity.x) == ModelConstants.IDX_N and
-      len(model_msg.acceleration.x) == ModelConstants.IDX_N):
-      x = np.interp(T_IDXS_MPC, ModelConstants.T_IDXS, model_msg.position.x)
-      v = np.interp(T_IDXS_MPC, ModelConstants.T_IDXS, model_msg.velocity.x)
-      a = np.interp(T_IDXS_MPC, ModelConstants.T_IDXS, model_msg.acceleration.x)
-      j = np.zeros(len(T_IDXS_MPC))
+    # KYD: accept a model trajectory only when all three longitudinal axes align.
+    axes = (model_msg.position.x, model_msg.velocity.x, model_msg.acceleration.x)
+    grid = T_IDXS_MPC
+    if all(len(axis) == ModelConstants.IDX_N for axis in axes):
+      motion = tuple(np.interp(grid, ModelConstants.T_IDXS, axis) for axis in axes)
     else:
-      x = np.zeros(len(T_IDXS_MPC))
-      v = np.zeros(len(T_IDXS_MPC))
-      a = np.zeros(len(T_IDXS_MPC))
-      j = np.zeros(len(T_IDXS_MPC))
-    if len(model_msg.meta.disengagePredictions.gasPressProbs) > 1:
-      throttle_prob = model_msg.meta.disengagePredictions.gasPressProbs[1]
-    else:
-      throttle_prob = 1.0
-    return x, v, a, j, throttle_prob
+      motion = tuple(np.zeros(len(grid)) for _ in axes)
+    gas_predictions = model_msg.meta.disengagePredictions.gasPressProbs
+    throttle_probability = gas_predictions[1] if len(gas_predictions) > 1 else 1.0
+    return (*motion, np.zeros(len(grid)), throttle_probability)
+
+  def _select_longitudinal_target(self, action_time, model_action):
+    # KYD: combine the model and MPC only in blended mode.
+    mpc_accel, mpc_stop, mpc_speed, _ = get_accel_from_plan(
+      self.v_desired_trajectory, self.a_desired_trajectory, CONTROL_N_T_IDX,
+      action_t=action_time, vEgoStopping=self.vEgoStopping)
+    if self.mpc.mode == 'acc':
+      return mpc_accel, mpc_speed, mpc_stop
+    return (min(mpc_accel, model_action.desiredAcceleration),
+            min(mpc_speed, model_action.desiredVelocity),
+            model_action.shouldStop or mpc_stop)
 
   def update(self, sm, driving_policy, overtake=None):
     self.mpc.mode = 'acc'
@@ -302,24 +301,13 @@ class LongitudinalPlanner:
       # Clip aEgo to cruise limits to prevent large accelerations when becoming active
       self.a_desired = np.clip(sm['carState'].aEgo, accel_limits[0], accel_limits[1])
       
-      self.mpc.a_prev = np.full(N+1, self.a_desired) ## carrot
+      self.mpc.a_prev = np.full(N+1, self.a_desired)
 
       self.reset_decel_timer = int(RESET_DECEL_RAMP_TIME / self.dt)
       self.reset_decel_start_a = self.a_desired
 
     elif self.reset_decel_timer > 0:
-      ramp_steps = max(1, int(RESET_DECEL_RAMP_TIME / self.dt))
-      t = float(np.clip(self.reset_decel_timer / ramp_steps, 0.0, 1.0))
-      self.reset_decel_timer -= 1
-
-      # 2초 동안 감속 하한을 현재 가속도 근처에서 원래 limit으로 천천히 복귀
-      soft_min_accel = min(0.0, self.reset_decel_start_a - 0.05)
-      ramped_min_accel = soft_min_accel * t + accel_limits_turns[0] * (1.0 - t)
-
-      accel_limits_turns[0] = max(
-        accel_limits_turns[0],
-        min(0.0, ramped_min_accel)
-      )
+      accel_limits_turns[0] = self._ramp_reengagement_floor(accel_limits_turns[0])
 
     # Prevent divergence, smooth in current v_ego
     self.v_desired_filter.x = max(0.0, self.v_desired_filter.update(v_ego))
@@ -384,57 +372,18 @@ class LongitudinalPlanner:
                                         (self.params.get("EnableCornerRadar") or 0) > 1)
       self.longitudinalActuatorDelay = self.params.get("LongitudinalDelaySec")
       self.vEgoStopping = self.params.get("ModelStopThresholdMps")
-    action_t =  self.longitudinalActuatorDelay + DT_MDL
+    action_t = self.longitudinalActuatorDelay + DT_MDL
+    output_a_target, output_v_target_now, self.output_should_stop = self._select_longitudinal_target(
+      action_t, sm['modelV2'].action)
 
-    output_a_target_mpc, output_should_stop_mpc, output_v_target_mpc, _ = get_accel_from_plan(self.v_desired_trajectory, self.a_desired_trajectory, CONTROL_N_T_IDX,
-                                                                        action_t=action_t, vEgoStopping=self.vEgoStopping)
-    output_a_target_e2e = sm['modelV2'].action.desiredAcceleration
-    output_should_stop_e2e = sm['modelV2'].action.shouldStop
-    output_v_target_now_e2e = sm['modelV2'].action.desiredVelocity
-
-    if self.mpc.mode == 'acc':
-      output_a_target = output_a_target_mpc
-      output_v_target_now = output_v_target_mpc
-      self.output_should_stop = output_should_stop_mpc
-    else:
-      output_a_target = min(output_a_target_mpc, output_a_target_e2e)
-      output_v_target_now = min(output_v_target_mpc, output_v_target_now_e2e)
-      self.output_should_stop = output_should_stop_e2e or output_should_stop_mpc
-
-    #for idx in range(2):
-    #  accel_clip[idx] = np.clip(accel_clip[idx], self.prev_accel_clip[idx] - 0.05, self.prev_accel_clip[idx] + 0.05)
-    #self.output_a_target = np.clip(output_a_target, accel_clip[0], accel_clip[1])
-    #self.prev_accel_clip = accel_clip
     now = max(sm.logMonoTime[k] for k in ('carState', 'radarState', 'modelV2'))*1e-9
     fresh = all(0. <= now-sm.logMonoTime[k]*1e-9 <= age for k, age in
                 (('carState', .1), ('radarState', .2), ('modelV2', .2)))
     cs = sm['carState']
     nav = sm['kisaNavigation']
-    bump_active = nav.desiredSource == 'bump'
-    before_bump_entry = output_a_target
-    output_a_target = self.bump_brake_entry.update(
-      now, nav.bumpDistance, min(nav.bumpTarget, nav.desiredSpeed)*CV.KPH_TO_MS,
-      cs.vEgo, output_a_target, self.output_a_target, cs.aEgo,
-      active=bump_active,
-      enabled=(self.CP.openpilotLongitudinalControl and self.mpc.mode == 'acc' and
-               self.mpc.source == log.LongitudinalPlan.LongitudinalPlanSource.cruise and not reset_state and not force_slow_decel and
-               not self.output_should_stop and not self.fcw and fresh and
-               not (cs.gasPressed or cs.brakePressed) and
-               not (sm['radarState'].leadOne.present or sm['radarState'].leadTwo.present) and
-               sm.all_checks(['carState', 'radarState', 'modelV2', 'kisaNavigation', 'carControl']) and
-               sm['carControl'].longActive and 0. <= now-sm.logMonoTime['kisaNavigation']*1e-9 <= .3),
-      max_decel=-accel_limits_turns[0])
-    output_j_target = self.j_desired_trajectory[0]
-    if output_a_target > before_bump_entry+1e-6:
-      # Keep the PID speed reference consistent with the softened acceleration.
-      output_v_target_now = max(output_v_target_now, max(0., cs.vEgo+min(0., output_a_target)*self.dt))
-      output_j_target = (output_a_target-self.output_a_target)/self.dt
-    bump_entry_limited = output_a_target > before_bump_entry+1e-6
-    if bump_entry_limited != self._bump_entry_limited:
-      cloudlog.event('bump_brake_entry', active=bump_entry_limited, distance=int(nav.bumpDistance),
-                     speed=float(cs.vEgo), requested_accel=float(before_bump_entry),
-                     applied_accel=float(output_a_target))
-      self._bump_entry_limited = bump_entry_limited
+    output_a_target, output_v_target_now, output_j_target = self._apply_bump_entry(
+      sm, now, fresh, cs, nav, reset_state, force_slow_decel, accel_limits_turns[0],
+      output_a_target, output_v_target_now)
     # Lead-gap, stopping and brake-light caps below always take priority.
     gap_cap = self.lead_gap_reserve.update(
       sm['radarState'].leadOne, cs.vEgo, self.mpc.t_follow, driving_policy.stop_distance,
@@ -477,6 +426,45 @@ class LongitudinalPlanner:
     self.output_a_target = output_a_target
     self.output_v_target_now = output_v_target_now
     self.output_j_target_now = output_j_target
+
+  def _apply_bump_entry(self, sm, now, fresh, cs, nav, reset_state, force_slow_decel,
+                        braking_limit, output_a_target, output_v_target_now):
+    # KYD: keep acceleration, target speed, and jerk in sync during bump entry.
+    bump_active = nav.desiredSource == 'bump'
+    before_bump_entry = output_a_target
+    output_a_target = self.bump_brake_entry.update(
+      now, nav.bumpDistance, min(nav.bumpTarget, nav.desiredSpeed)*CV.KPH_TO_MS,
+      cs.vEgo, output_a_target, self.output_a_target, cs.aEgo,
+      active=bump_active,
+      enabled=(self.CP.openpilotLongitudinalControl and self.mpc.mode == 'acc' and
+               self.mpc.source == log.LongitudinalPlan.LongitudinalPlanSource.cruise and not reset_state and not force_slow_decel and
+               not self.output_should_stop and not self.fcw and fresh and
+               not (cs.gasPressed or cs.brakePressed) and
+               not (sm['radarState'].leadOne.present or sm['radarState'].leadTwo.present) and
+               sm.all_checks(['carState', 'radarState', 'modelV2', 'kisaNavigation', 'carControl']) and
+               sm['carControl'].longActive and 0. <= now-sm.logMonoTime['kisaNavigation']*1e-9 <= .3),
+      max_decel=-braking_limit)
+    output_j_target = self.j_desired_trajectory[0]
+    if output_a_target > before_bump_entry+1e-6:
+      # Keep the PID speed reference consistent with the softened acceleration.
+      output_v_target_now = max(output_v_target_now, max(0., cs.vEgo+min(0., output_a_target)*self.dt))
+      output_j_target = (output_a_target-self.output_a_target)/self.dt
+    bump_entry_limited = output_a_target > before_bump_entry+1e-6
+    if bump_entry_limited != self._bump_entry_limited:
+      cloudlog.event('bump_brake_entry', active=bump_entry_limited, distance=int(nav.bumpDistance),
+                     speed=float(cs.vEgo), requested_accel=float(before_bump_entry),
+                     applied_accel=float(output_a_target))
+      self._bump_entry_limited = bump_entry_limited
+    return output_a_target, output_v_target_now, output_j_target
+
+  def _ramp_reengagement_floor(self, normal_floor):
+    # KYD: restore the braking floor gradually after cruise re-engages.
+    total_frames = max(1, int(RESET_DECEL_RAMP_TIME / self.dt))
+    blend = float(np.clip(self.reset_decel_timer / total_frames, 0.0, 1.0))
+    self.reset_decel_timer -= 1
+    initial_floor = min(0.0, self.reset_decel_start_a - 0.05)
+    floor = initial_floor * blend + normal_floor * (1.0 - blend)
+    return max(normal_floor, min(0.0, floor))
 
   def publish(self, sm, pm, driving_policy):
     plan_send = messaging.new_message('longitudinalPlan')

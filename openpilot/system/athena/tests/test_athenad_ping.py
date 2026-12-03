@@ -56,11 +56,11 @@ class TestAthenadPing(OpenpilotTestCase):
       self.athenad.join()
 
   def assertTimeout(self, reconnect_time: float, subtests, mocker) -> None:
-    self.athenad.start()
-
+    # KYD: Observe reconnects in the existing threaded Athena session.
     mock_create_connection = mocker.patch('openpilot.system.athena.athenad.create_connection',
                                           new_callable=lambda: mocker.MagicMock(wraps=athenad.create_connection))
 
+    self.athenad.start()
     time.sleep(1)
     mock_create_connection.assert_called_once()
     mock_create_connection.reset_mock()

@@ -15,7 +15,7 @@ from opendbc.car.structs import car
 from openpilot.common.params import Params
 
 from datetime import datetime
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -30,18 +30,48 @@ BUTTONS_DICT = {Buttons.RES_ACCEL: ButtonType.accelCruise, Buttons.SET_DECEL: Bu
 GearShifter = structs.CarState.GearShifter
 
 
-NUMERIC_TO_TZ = {
-    840: "America/New_York",   # 미국 (US) → 동부 시간대
-    124: "America/Toronto",    # 캐나다 (CA) → 동부 시간대
-    250: "Europe/Paris",       # 프랑스 (FR)
-    276: "Europe/Berlin",      # 독일 (DE)
-    826: "Europe/London",      # 영국 (GB)
-    392: "Asia/Tokyo",         # 일본 (JP)
-    156: "Asia/Shanghai",      # 중국 (CN)
-    410: "Asia/Seoul",         # 한국 (KR)
-     36: "Australia/Sydney",   # 호주 (AU)
-    356: "Asia/Kolkata",       # 인도 (IN)
-}
+class _VehicleClock:
+  # KYD: the navigation region supplies the reference timezone for the CAN clock.
+  _REGION_ZONES = {
+    36: "Australia/Sydney",
+    124: "America/Toronto",
+    156: "Asia/Shanghai",
+    250: "Europe/Paris",
+    276: "Europe/Berlin",
+    356: "Asia/Kolkata",
+    392: "Asia/Tokyo",
+    410: "Asia/Seoul",
+    826: "Europe/London",
+    840: "America/New_York",
+  }
+  _CLOCK_FIELDS = ("TIME_YEAR", "TIME_MONTH", "TIME_DAY", "HOURS", "MINUTES", "SECONDS")
+
+  def __init__(self):
+    self._country = None
+    self._zone = None
+
+  def observe_region(self, country):
+    if country == self._country:
+      return
+    zone_name = self._REGION_ZONES.get(country)
+    if zone_name is None:
+      return
+    try:
+      zone = ZoneInfo(zone_name)
+    except ZoneInfoNotFoundError:
+      return
+    self._country, self._zone = country, zone
+
+  def timestamp_ms(self, frame):
+    if self._zone is None:
+      return None
+    try:
+      year, *local_fields = (int(frame[key]) for key in self._CLOCK_FIELDS)
+      local_time = datetime(2000 + year, *local_fields, tzinfo=self._zone)
+      return int(local_time.timestamp() * 1000)
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+      return None
+
 
 class CarState(CarStateBase):
   def __init__(self, CP):
@@ -52,23 +82,9 @@ class CarState(CarStateBase):
     self.cruise_buttons: deque = deque([Buttons.NONE] * PREV_BUTTON_SAMPLES, maxlen=PREV_BUTTON_SAMPLES)
     self.main_buttons: deque = deque([Buttons.NONE] * PREV_BUTTON_SAMPLES, maxlen=PREV_BUTTON_SAMPLES)
 
-    self.gear_msg_canfd = "GEAR" if CP.extFlags & HyundaiExtFlags.CANFD_GEARS_69 else \
-                          "ACCELERATOR" if CP.flags & HyundaiFlags.EV else \
-                          "GEAR_ALT" if CP.flags & HyundaiFlags.CANFD_ALT_GEARS else \
-                          "GEAR_ALT_2" if CP.flags & HyundaiFlags.CANFD_ALT_GEARS_2 else \
-                          "GEAR_SHIFTER"
-    if CP.flags & HyundaiFlags.CANFD:
-      self.shifter_values = can_define.dv[self.gear_msg_canfd]["GEAR"]
-    elif CP.flags & (HyundaiFlags.HYBRID | HyundaiFlags.EV):
-      self.shifter_values = can_define.dv["ELECT_GEAR"]["Elect_Gear_Shifter"]
-    elif self.CP.flags & HyundaiFlags.CLUSTER_GEARS:
-      self.shifter_values = can_define.dv["CLU15"]["CF_Clu_Gear"]
-    elif self.CP.flags & HyundaiFlags.TCU_GEARS:
-      self.shifter_values = can_define.dv["TCU12"]["CUR_GR"]
-    elif CP.flags & HyundaiFlags.FCEV:
-      self.shifter_values = can_define.dv["EMS20"]["HYDROGEN_GEAR_SHIFTER"]
-    else:
-      self.shifter_values = can_define.dv["LVR12"]["CF_Lvr_Gear"]
+    self.gear_msg_canfd, gear_location = self._select_gear_signal(CP)
+    gear_message, gear_signal = gear_location
+    self.shifter_values = can_define.dv[gear_message][gear_signal]
 
     self.accelerator_msg_canfd = "ACCELERATOR" if CP.flags & HyundaiFlags.EV else \
                                  "ACCELERATOR_ALT" if CP.flags & HyundaiFlags.HYBRID else \
@@ -128,52 +144,60 @@ class CarState(CarStateBase):
     #self.lf_lateral = 0
     #self.rf_lateral = 0
 
-    fingerprints_str = Params().get("FingerPrints")
-    fingerprints = ast.literal_eval(fingerprints_str)
-    #print("fingerprints =", fingerprints)
-    ecu_disabled = False
-    camera_scc = self.CP.flags & (HyundaiFlags.CAMERA_SCC | HyundaiFlags.CANFD_CAMERA_SCC)
-    if self.CP.openpilotLongitudinalControl and not camera_scc:
-      ecu_disabled = True
+    self._set_kyd_frame_presence(ast.literal_eval(Params().get("FingerPrints")))
+    self._vehicle_clock = _VehicleClock()
 
-    if ecu_disabled:
-      self.SCC11 = self.SCC12 = self.SCC13 = self.SCC14 = self.FCA11 = False
-    else:
-      bus_cruise = 2 if camera_scc else 0
-      self.SCC11 = True if 1056 in fingerprints[bus_cruise] else False
-      self.SCC12 = True if 1057 in fingerprints[bus_cruise] else False
-      self.SCC13 = True if 1290 in fingerprints[bus_cruise] else False
-      self.SCC14 = True if 905 in fingerprints[bus_cruise] else False
+  def _set_kyd_frame_presence(self, fingerprints):
+    # KYD: the DBC defines the signals and the fingerprint identifies their buses.
+    flags = self.CP.flags
+    camera_scc = flags & (HyundaiFlags.CAMERA_SCC | HyundaiFlags.CANFD_CAMERA_SCC)
+    scc_disabled = self.CP.openpilotLongitudinalControl and not camera_scc
+    cruise_frames = () if scc_disabled else fingerprints[2 if camera_scc else 0]
+    for name, address in (("SCC11", 0x420), ("SCC12", 0x421), ("SCC13", 0x50A), ("SCC14", 0x389)):
+      setattr(self, name, address in cruise_frames)
     self.FCA11 = False
     self.FCA11_bus = Bus.cam
-      
-    self.HAS_LFA_BUTTON = True if 913 in fingerprints[0] else False
-    self.CRUISE_BUTTON_ALT = True if 1007 in fingerprints[0] else False
 
-    cam_bus = CanBus(CP).CAM
-    pt_bus = CanBus(CP).ECAN
-    alt_bus = CanBus(CP).ACAN
-    self.CCNC_0x161 = True if 0x161 in fingerprints[cam_bus] else False
-    self.CCNC_0x162 = True if 0x162 in fingerprints[cam_bus] else False
-    self.ADRV_0x200 = True if 0x200 in fingerprints[cam_bus] else False
-    self.ADRV_0x1ea = True if 0x1ea in fingerprints[cam_bus] else False
-    self.ADRV_0x160 = True if 0x160 in fingerprints[cam_bus] else False
-    self.ADRV_0x345 = True if 0x345 in fingerprints[cam_bus] else False
-    self.ADRV_0x1DA = True if 0x1da in fingerprints[cam_bus] else False
-    self.LFAHDA_CLUSTER = True if 480 in fingerprints[cam_bus] else False
-    self.HDA_INFO_4A3 = True if 0x4a3 in fingerprints[pt_bus] else False
-    self.CLU_SPD_LIM_INFO = True if 0x1fa in fingerprints[pt_bus] else False
-    self.NEW_MSG_4B4 = True if 0x4b4 in fingerprints[pt_bus] else False
-    self.GEAR = True if 69 in fingerprints[pt_bus] else False
-    self.GEAR_ALT = True if 64 in fingerprints[pt_bus] else False
-    self.CAM_0x362 = True if 0x362 in fingerprints[alt_bus] else False
-    self.CAM_0x2a4 = True if 0x2a4 in fingerprints[alt_bus] else False
-    self.STEER_TOUCH_2AF = True if 0x2af in fingerprints[pt_bus] else False
-    self.TPMS = True if 0x3a0 in fingerprints[pt_bus] else False
-    self.LOCAL_TIME = True if 1264 in fingerprints[pt_bus] else False
+    self.HAS_LFA_BUTTON = 0x391 in fingerprints[0]
+    self.CRUISE_SWITCH_3EF = 0x3EF in fingerprints[0]
+    buses = CanBus(self.CP)
+    frame_layouts = (
+      (buses.CAM, (("CCNC_0x161", 0x161), ("CCNC_0x162", 0x162), ("ADRV_0x200", 0x200),
+                   ("ADRV_0x1ea", 0x1EA), ("ADRV_0x160", 0x160), ("ADRV_0x345", 0x345),
+                   ("ADRV_0x1DA", 0x1DA), ("LFAHDA_CLUSTER", 0x1E0))),
+      (buses.ECAN, (("ROAD_CONTEXT_4A3", 0x4A3), ("CLU_SPD_LIM_INFO", 0x1FA), ("FRAME_4B4", 0x4B4),
+                    ("GEAR", 0x45), ("GEAR_ALT", 0x40), ("HOD_FD_01_100ms", 0x2AF),
+                    ("TIRE_MONITOR_3A0", 0x3A0), ("LOCAL_TIME", 0x4F0))),
+      (buses.ACAN, (("CAM_0x362", 0x362), ("CAM_0x2a4", 0x2A4))),
+    )
+    for bus, frames in frame_layouts:
+      for name, address in frames:
+        setattr(self, name, address in fingerprints[bus])
 
-    self.time_zone = "UTC"
+  @staticmethod
+  def _select_gear_signal(CP):
+    # KYD: use fingerprint-based precedence for CAN FD, including the 0x45 gear frame.
+    flags = CP.flags
+    fd_message = "GEAR" if CP.extFlags & HyundaiExtFlags.CANFD_GEARS_69 else next(
+      (message for flag, message in (
+        (HyundaiFlags.EV, "ACCELERATOR"),
+        (HyundaiFlags.CANFD_ALT_GEARS, "GEAR_ALT"),
+        (HyundaiFlags.CANFD_ALT_GEARS_2, "GEAR_ALT_2"),
+      ) if flags & flag), "GEAR_SHIFTER")
+    if flags & HyundaiFlags.CANFD:
+      return fd_message, (fd_message, "GEAR")
 
+    for flag, location in (
+      (HyundaiFlags.HYBRID | HyundaiFlags.EV, ("ELECT_GEAR", "Elect_Gear_Shifter")),
+      (HyundaiFlags.CLUSTER_GEARS, ("CLU15", "CF_Clu_Gear")),
+      (HyundaiFlags.TCU_GEARS, ("TCU12", "CUR_GR")),
+      (HyundaiFlags.FCEV, ("EMS20", "HYDROGEN_GEAR_SHIFTER")),
+    ):
+      if flags & flag:
+        return fd_message, location
+    return fd_message, ("LVR12", "CF_Lvr_Gear")
+
+  # KYD: decode tire pressures for the vehicle display.
   def get_tpms(self, unit, fl, fr, rl, rr):
     factor = 0.72519 if unit == 1 else 0.1 if unit == 2 else 1 # 0:psi, 1:kpa, 2:bar
     tpms = car.CarState.TPMS.new_message()
@@ -281,7 +305,7 @@ class CarState(CarStateBase):
     # as this seems to be standard over all cars, but is not the preferred method.
     if self.CP.flags & (HyundaiFlags.HYBRID | HyundaiFlags.EV):
       gear = cp.vl["ELECT_GEAR"]["Elect_Gear_Shifter"]
-      ret.gearStep = cp.vl["ELECT_GEAR"]["Elect_Gear_Step"]
+      ret.gearStep = cp.vl["ELECT_GEAR"]["GEAR_POSITION"]
     elif self.CP.flags & HyundaiFlags.FCEV:
       gear = cp.vl["EMS20"]["HYDROGEN_GEAR_SHIFTER"]
     elif self.CP.flags & HyundaiFlags.CLUSTER_GEARS:
@@ -331,29 +355,7 @@ class CarState(CarStateBase):
     self.lkas11 = copy.copy(cp_cam.vl["LKAS11"])
     self.clu11 = copy.copy(cp.vl["CLU11"])
     self.steer_state = cp.vl["MDPS12"]["CF_Mdps_ToiActive"]  # 0 NOT ACTIVE, 1 ACTIVE
-    prev_cruise_buttons = self.cruise_buttons[-1]
-    ret.cruiseButtons = self.cruise_buttons[-1]
-    #self.cruise_buttons.extend(cp.vl_all["CLU11"]["CF_Clu_CruiseSwState"])
-    #carrot {{
-    #if self.CRUISE_BUTTON_ALT and cp.vl["CRUISE_BUTTON_ALT"]["SET_ME_1"] == 1:
-    #  self.cruise_buttons_alt = True
-
-    cruise_button = [Buttons.NONE]
-    if self.cruise_buttons_alt:
-      lfa_button = cp.vl["CRUISE_BUTTON_LFA"]["CruiseSwLfa"]
-      cruise_button = [Buttons.LFA_BUTTON] if lfa_button > 0 else [cp.vl["CRUISE_BUTTON_ALT"]["CruiseSwState"]]
-    elif self.HAS_LFA_BUTTON and cp.vl["BCM_PO_11"]["LFA_Pressed"] == 1:  # for K5
-      cruise_button = [Buttons.LFA_BUTTON]
-    else:
-      cruise_button = cp.vl_all["CLU11"]["CF_Clu_CruiseSwState"]
-    self.cruise_buttons.extend(cruise_button)
-    # }} carrot
-    prev_main_buttons = self.main_buttons[-1]
-    #self.cruise_buttons.extend(cp.vl_all["CLU11"]["CF_Clu_CruiseSwState"])
-    if self.cruise_buttons_alt:
-      self.main_buttons.extend(cp.vl_all["CRUISE_BUTTON_ALT"]["CruiseSwMain"])
-    else:
-      self.main_buttons.extend(cp.vl_all["CLU11"]["CF_Clu_CruiseSwMain"])
+    prev_cruise_buttons, prev_main_buttons = self._read_classic_cruise_switches(ret, cp)
     self.mdps12 = copy.copy(cp.vl["MDPS12"])
 
     ret.buttonEvents = [*create_button_events(self.cruise_buttons[-1], prev_cruise_buttons, BUTTONS_DICT),
@@ -400,15 +402,19 @@ class CarState(CarStateBase):
 
     return ret
 
+  # KYD: track the remaining distance for the camera speed limit.
   def update_speed_limit(self, ret, speed_limit_cam):
     self.totalDistance += ret.vEgo * DT_CTRL
-    if ret.speedLimit > 0 and not ret.gasPressed and speed_limit_cam:
-      if self.speedLimitDistance <= self.totalDistance:
-        self.speedLimitDistance = self.totalDistance + ret.speedLimit * 6
-      self.speedLimitDistance = max(self.totalDistance + 1, self.speedLimitDistance)
-    else:
-      self.speedLimitDistance = self.totalDistance
-    ret.speedLimitDistance = self.speedLimitDistance - self.totalDistance
+    camera_limit_active = ret.speedLimit > 0 and not ret.gasPressed and speed_limit_cam
+    limit_end = self.totalDistance
+    if camera_limit_active:
+      limit_end = self.speedLimitDistance
+      if limit_end <= self.totalDistance:
+        limit_end = self.totalDistance + ret.speedLimit * 6
+      limit_end = max(self.totalDistance + 1, limit_end)
+
+    self.speedLimitDistance = limit_end
+    ret.speedLimitDistance = limit_end - self.totalDistance
 
   def update_canfd(self, can_parsers) -> structs.CarState:
     cp = can_parsers[Bus.pt]
@@ -426,7 +432,6 @@ class CarState(CarStateBase):
       ret.gasPressed = bool(cp.vl[self.accelerator_msg_canfd]["ACCELERATOR_PEDAL_PRESSED"])
 
     ret.brakePressed = cp.vl["TCS"]["DriverBraking"] == 1
-    #print(cp.vl["TCS"], cp.vl_all["TCS"]["DriverBraking"][-10:])
 
     ret.doorOpen = cp.vl["DOORS_SEATBELTS"]["DRIVER_DOOR"] == 1
     ret.seatbeltUnlatched = cp.vl["DOORS_SEATBELTS"]["DRIVER_SEATBELT"] == 0
@@ -434,47 +439,46 @@ class CarState(CarStateBase):
     gear = cp.vl[self.gear_msg_canfd]["GEAR"]
     ret.gearShifter = self.parse_gear_shifter(self.shifter_values.get(gear))
 
-    if self.TPMS:
+    if self.TIRE_MONITOR_3A0:
       ret.tpms = self.get_tpms(
-        cp.vl["TPMS"]["UNIT"],
-        cp.vl["TPMS"]["PRESSURE_FL"],
-        cp.vl["TPMS"]["PRESSURE_FR"],
-        cp.vl["TPMS"]["PRESSURE_RL"],
-        cp.vl["TPMS"]["PRESSURE_RR"],
+        cp.vl["TIRE_MONITOR_3A0"]["TIRE_PRESSURE_UNIT"],
+        cp.vl["TIRE_MONITOR_3A0"]["TIRE_PRESSURE_FRONT_LEFT"],
+        cp.vl["TIRE_MONITOR_3A0"]["TIRE_PRESSURE_FRONT_RIGHT"],
+        cp.vl["TIRE_MONITOR_3A0"]["TIRE_PRESSURE_REAR_LEFT"],
+        cp.vl["TIRE_MONITOR_3A0"]["TIRE_PRESSURE_REAR_RIGHT"],
       )
 
     # TODO: figure out positions
     self.parse_wheel_speeds(ret,
-      cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_1"],
-      cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_2"],
-      cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_3"],
-      cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_4"],
+      cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_FL_16BIT"],
+      cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_FR_16BIT"],
+      cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_RL_16BIT"],
+      cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_RR_16BIT"],
     )
-    ret.standstill = cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_1"] <= STANDSTILL_THRESHOLD and cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_2"] <= STANDSTILL_THRESHOLD and \
-                     cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_3"] <= STANDSTILL_THRESHOLD and cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_4"] <= STANDSTILL_THRESHOLD
+    ret.standstill = cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_FL_16BIT"] <= STANDSTILL_THRESHOLD and cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_FR_16BIT"] <= STANDSTILL_THRESHOLD and \
+                     cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_RL_16BIT"] <= STANDSTILL_THRESHOLD and cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_RR_16BIT"] <= STANDSTILL_THRESHOLD
 
-    ret.brakeLights = ret.brakePressed or cp.vl["TCS"]["BrakeLight"] == 1 or ret.brakeHoldActive or self.i_pedel_stop
+    ret.brakeLights = ret.brakePressed or cp.vl["TCS"]["BRAKE_LAMP_STATE"] == 1 or ret.brakeHoldActive or self.i_pedel_stop
 
     ret.steeringRateDeg = cp.vl["STEERING_SENSORS"]["STEERING_RATE"]
 
-    # steering angle deg값이 이상함. mdps값이 더 신뢰가 가는듯.. torque steering 차량도 확인해야함.
     #ret.steeringAngleDeg = cp.vl["STEERING_SENSORS"]["STEERING_ANGLE"] * -1
     if self.CP.steerControlType == structs.CarParams.SteerControlType.angle:
-      ret.steeringAngleDeg = cp.vl["MDPS"]["STEERING_ANGLE_2"] * -1
+      ret.steeringAngleDeg = cp.vl["MDPS"]["MDPS_ANGLE_SECONDARY"] * -1
     else:
       ret.steeringAngleDeg = cp.vl["STEERING_SENSORS"]["STEERING_ANGLE"] * -1
 
-    ret.steeringTorque = cp.vl["MDPS"]["STEERING_COL_TORQUE"]
-    ret.steeringTorqueEps = cp.vl["MDPS"]["STEERING_OUT_TORQUE"]
+    ret.steeringTorque = cp.vl["MDPS"]["MDPS_StrTqSnsrVal"]
+    ret.steeringTorqueEps = cp.vl["MDPS"]["MDPS_OutTqVal"]
     ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > self.params.STEER_THRESHOLD, 5)
-    ret.steerFaultTemporary = cp.vl["MDPS"]["LKA_FAULT"] != 0 or cp.vl["MDPS"]["LFA2_FAULT"] != 0
+    ret.steerFaultTemporary = cp.vl["MDPS"]["LANE_ASSIST_FAULT"] != 0 or cp.vl["MDPS"]["ANGLE_ASSIST_FAULT"] != 0
     #ret.steerFaultTemporary = False
 
     self.mdps_info = copy.copy(cp.vl["MDPS"])
-    if self.STEER_TOUCH_2AF:
-      self.steer_touch_info = cp.vl["STEER_TOUCH_2AF"]
-      self.wheel_touched = self.steer_touch_info["TOUCH_STAT"] > 0
-      ret.steerTouch = self.steer_touch_info["TOUCH_DETECT"] > 0
+    if self.HOD_FD_01_100ms:
+      self.steer_touch_info = cp.vl["HOD_FD_01_100ms"]
+      self.wheel_touched = self.steer_touch_info["HOD_Dir_Status"] > 0
+      ret.steerTouch = self.steer_touch_info["HANDS_ON_CODE"] > 0
 
     blinkers_info = cp.vl["BLINKERS"]  
     left_blinker_lamp = blinkers_info["LEFT_LAMP"] or blinkers_info["LEFT_LAMP_ALT"]
@@ -483,9 +487,9 @@ class CarState(CarStateBase):
 
     if self.CP.enableBsm:
       cp_bsm = cp_cam if self.CP.flags & HyundaiFlags.CANFD_CAMERA_SCC.value else cp
-      bsm_info = cp_bsm.vl["BLINDSPOTS_REAR_CORNERS"]
-      ret.leftBlindspot = (bsm_info["FL_INDICATOR"] + bsm_info["INDICATOR_LEFT_TWO"] + bsm_info["INDICATOR_LEFT_FOUR"]) > 0
-      ret.rightBlindspot = (bsm_info["FR_INDICATOR"] + bsm_info["INDICATOR_RIGHT_TWO"] + bsm_info["INDICATOR_RIGHT_FOUR"]) > 0
+      bsm_info = cp_bsm.vl["ADAS_CMD_50_50ms"]
+      ret.leftBlindspot = (bsm_info["BSM_LEFT_INDICATOR_RAW"] + bsm_info["BSM_LEFT_BIT30"] + bsm_info["BSM_LEFT_BIT138"]) > 0
+      ret.rightBlindspot = (bsm_info["BSM_RIGHT_INDICATOR_RAW"] + bsm_info["BSM_RIGHT_BIT32"] + bsm_info["BSM_RIGHT_BIT141"]) > 0
 
     # cruise state
     if cp.vl[self.cruise_btns_msg_canfd]["CRUISE_BUTTONS"] in [Buttons.RES_ACCEL, Buttons.SET_DECEL] and self.CP.openpilotLongitudinalControl:
@@ -495,7 +499,7 @@ class CarState(CarStateBase):
     if self.CP.flags & HyundaiFlags.CANFD_CAMERA_SCC.value:
       self.MainMode_ACC = cp_cam.vl["SCC_CONTROL"]["MainMode_ACC"] == 1
       self.ACCMode = cp_cam.vl["SCC_CONTROL"]["ACCMode"]
-      self.LFA_ICON = cp_cam.vl["LFAHDA_CLUSTER"]["HDA_LFA_SymSta"]
+      self.LFA_ICON = cp_cam.vl["LFAHDA_CLUSTER"]["LFA_ICON"]
       ret.aReqValue = cp_cam.vl["SCC_CONTROL"]["aReqValue"]
       ret.radarDRel = cp_cam.vl["SCC_CONTROL"]["ACC_ObjDist"]
       ret.radarVRel = cp_cam.vl["SCC_CONTROL"]["ACC_ObjRelSpd"]
@@ -510,10 +514,10 @@ class CarState(CarStateBase):
     else:
       cp_cruise_info = cp_cam if self.CP.flags & HyundaiFlags.CANFD_CAMERA_SCC else cp
       ret.cruiseState.enabled = cp_cruise_info.vl["SCC_CONTROL"]["ACCMode"] in (1, 2)
-      if cp_cruise_info.vl["SCC_CONTROL"]["MainMode_ACC"] == 1: # carrot
+      if cp_cruise_info.vl["SCC_CONTROL"]["MainMode_ACC"] == 1:
         ret.cruiseState.available = self.main_enabled = True
         ret.pcmCruiseGap = int(np.clip(cp_cruise_info.vl["SCC_CONTROL"]["DISTANCE_SETTING"], 1, 4))
-      ret.cruiseState.standstill = cp_cruise_info.vl["SCC_CONTROL"]["InfoDisplay"] >= 4
+      ret.cruiseState.standstill = cp_cruise_info.vl["SCC_CONTROL"]["ACC_DISPLAY_STATE"] >= 4
       ret.cruiseState.speed = cp_cruise_info.vl["SCC_CONTROL"]["VSetDis"] * speed_factor
       self.cruise_info = copy.copy(cp_cruise_info.vl["SCC_CONTROL"])
       ret.brakeHoldActive = cp.vl["ESP_STATUS"]["AUTO_HOLD"] == 1 and cp_cruise_info.vl["SCC_CONTROL"]["ACCMode"] not in (1, 2)
@@ -529,26 +533,26 @@ class CarState(CarStateBase):
         self.lfahda_cluster_info = cp_cam.vl["LFAHDA_CLUSTER"]
         
       corner = False
-      self.adrv_info_161 = cp_cam.vl["ADRV_0x161"] if self.CCNC_0x161 else None
+      self.adrv_info_161 = cp_cam.vl["CCNC_0x161"] if self.CCNC_0x161 else None
       self.adrv_info_162 = cp_cam.vl["CCNC_0x162"] if self.CCNC_0x162 else None
       if self.adrv_info_161 is not None:
-        ret.leftLongDist = self.lf_distance = self.adrv_info_162["LF_DETECT_DISTANCE"]
-        ret.rightLongDist = self.rf_distance = self.adrv_info_162["RF_DETECT_DISTANCE"]
-        self.lr_distance = self.adrv_info_162["LR_DETECT_DISTANCE"]
-        self.rr_distance = self.adrv_info_162["RR_DETECT_DISTANCE"]
-        ret.leftLatDist = self.adrv_info_162["LF_DETECT_LATERAL"]
-        ret.rightLatDist = self.adrv_info_162["RF_DETECT_LATERAL"]
+        ret.leftLongDist = self.lf_distance = self.adrv_info_162["LEAD_LEFT_DISTANCE"]
+        ret.rightLongDist = self.rf_distance = self.adrv_info_162["LEAD_RIGHT_DISTANCE"]
+        self.lr_distance = self.adrv_info_162["LEAD_LEFT_REAR_DISTANCE"]
+        self.rr_distance = self.adrv_info_162["LEAD_RIGHT_REAR_DISTANCE"]
+        ret.leftLatDist = self.adrv_info_162["LEAD_LEFT_LATERAL"]
+        ret.rightLatDist = self.adrv_info_162["LEAD_RIGHT_LATERAL"]
         corner = True
       self.adrv_info_200 = cp_cam.vl["ADRV_0x200"] if self.ADRV_0x200 else None
       self.adrv_info_1ea = cp_cam.vl["ADRV_0x1ea"] if self.ADRV_0x1ea else None
       if self.adrv_info_1ea is not None:
         if not corner:
-          ret.leftLongDist = self.adrv_info_1ea["LF_DETECT_DISTANCE"]
-          ret.rightLongDist = self.adrv_info_1ea["RF_DETECT_DISTANCE"]
-          self.lr_distance = self.adrv_info_1ea["LR_DETECT_DISTANCE"]
-          self.rr_distance = self.adrv_info_1ea["RR_DETECT_DISTANCE"]
-          ret.leftLatDist = self.adrv_info_1ea["LF_DETECT_LATERAL"]
-          ret.rightLatDist = self.adrv_info_1ea["RF_DETECT_LATERAL"]
+          ret.leftLongDist = self.adrv_info_1ea["FRONT_LEFT_OBJECT_RANGE"]
+          ret.rightLongDist = self.adrv_info_1ea["FRONT_RIGHT_OBJECT_RANGE"]
+          self.lr_distance = self.adrv_info_1ea["REAR_LEFT_OBJECT_RANGE"]
+          self.rr_distance = self.adrv_info_1ea["REAR_RIGHT_OBJECT_RANGE"]
+          ret.leftLatDist = self.adrv_info_1ea["FRONT_LEFT_OBJECT_OFFSET"]
+          ret.rightLatDist = self.adrv_info_1ea["FRONT_RIGHT_OBJECT_OFFSET"]
           corner = True
       if corner:
         left_block = True if 0 < ret.leftLongDist < 7.0 or 0 < self.lr_distance < 7.0 else False
@@ -560,7 +564,7 @@ class CarState(CarStateBase):
 
       lane_colors = self.adrv_info_161
       lane_change = self.adrv_info_1ea
-      color_stamp = cp_cam.ts_nanos.get("ADRV_0x161", {}).get("COUNTER", 0)
+      color_stamp = cp_cam.ts_nanos.get("CCNC_0x161", {}).get("COUNTER", 0)
       state_stamp = cp_cam.ts_nanos.get("ADRV_0x1ea", {}).get("COUNTER", 0)
       now = cp_cam._last_update_nanos
       ret.oemLaneChangeStateValid = bool(
@@ -568,7 +572,7 @@ class CarState(CarStateBase):
         color_stamp > 0 and state_stamp > 0 and
         0 <= now - color_stamp <= 200_000_000 and 0 <= now - state_stamp <= 200_000_000)
       if (ret.oemLaneChangeStateValid and
-          lane_change["HDA_MODE2"] == 2 and lane_change["LANE_CHANGING"] == 0 and
+          lane_change["ADRV_HDA_STATE"] == 2 and lane_change["LANE_CHANGE_PHASE"] == 0 and
           lane_colors["LCA_LEFT_ARROW"] == 0 and lane_colors["LCA_RIGHT_ARROW"] == 0):
         ret.leftOemLaneChangeReady = lane_colors["LANELINE_LEFT"] == 6
         ret.rightOemLaneChangeReady = lane_colors["LANELINE_RIGHT"] == 6
@@ -577,31 +581,27 @@ class CarState(CarStateBase):
       self.adrv_info_345 = cp_cam.vl["ADRV_0x345"] if self.ADRV_0x345 else None
       self.adrv_info_1da = cp_cam.vl["ADRV_0x1da"] if self.ADRV_0x1DA else None
 
-      self.hda_info_4a3 = cp.vl["HDA_INFO_4A3"] if self.HDA_INFO_4A3 else None
+      self.hda_info_4a3 = cp.vl["ROAD_CONTEXT_4A3"] if self.ROAD_CONTEXT_4A3 else None
       if self.hda_info_4a3 is not None:
-        speedLimit = self.hda_info_4a3["SPEED_LIMIT"]
+        speedLimit = self.hda_info_4a3["ROAD_CONTEXT_LIMIT"]
         if not self.is_metric:
           speedLimit *= CV.MPH_TO_KPH
         ret.speedLimit = speedLimit if speedLimit < 255 else 0
-        if int(self.hda_info_4a3["MapSource"]) == 2:
+        if int(self.hda_info_4a3["MAP_ORIGIN_CODE"]) == 2:
           speed_limit_cam = True
 
-        if self.time_zone == "UTC":
-          country_code = int(self.hda_info_4a3["CountryCode"])
-          self.time_zone = ZoneInfo(NUMERIC_TO_TZ.get(country_code, "UTC"))
-
-      self.clu_spd_lim_info = cp.vl["CLUSTER_SPEED_LIMIT"] if self.CLU_SPD_LIM_INFO else None
+      self.clu_spd_lim_info = cp.vl["FR_CMR_02_100ms"] if self.CLU_SPD_LIM_INFO else None
       if self.clu_spd_lim_info is not None:
-        if self.clu_spd_lim_info["SPEED_LIMIT_1"] != 0:
-          ret.roadLimitSpeed = self.clu_spd_lim_info["SPEED_LIMIT_1"]
+        if self.clu_spd_lim_info["CLUSTER_LIMIT_PRIMARY_7BIT"] != 0:
+          ret.roadLimitSpeed = self.clu_spd_lim_info["CLUSTER_LIMIT_PRIMARY_7BIT"]
 
-      self.new_msg_4b4 = cp.vl["NEW_MSG_4B4"] if self.NEW_MSG_4B4 else None
+      self.new_msg_4b4 = cp.vl["FRAME_4B4"] if self.FRAME_4B4 else None
       self.tcs_info_373 = cp.vl["TCS"]
     
-    ret.gearStep = cp.vl["GEAR"]["GEAR_STEP"] if self.GEAR else 0
+    ret.gearStep = cp.vl["GEAR"]["GEAR_POSITION"] if self.GEAR else 0
     if 1 <= ret.gearStep <= 8 and ret.gearShifter == GearShifter.unknown:
       ret.gearShifter = GearShifter.drive
-    ret.gearStep = cp.vl["GEAR_ALT"]["GEAR_STEP"] if self.GEAR_ALT else ret.gearStep
+    ret.gearStep = cp.vl["GEAR_ALT"]["GEAR_POSITION"] if self.GEAR_ALT else ret.gearStep
 
     if cp_alt and self.CP.flags & HyundaiFlags.CANFD_CAMERA_SCC:
       lane_info = None
@@ -609,12 +609,12 @@ class CarState(CarStateBase):
       lane_info = cp_alt.vl["CAM_0x2a4"] if self.CAM_0x2a4 else lane_info
 
       if lane_info is not None:
-        left_lane_prob = lane_info["LEFT_LANE_PROB"]
-        right_lane_prob = lane_info["RIGHT_LANE_PROB"]
-        left_lane_type = lane_info["LEFT_LANE_TYPE"] # 0: dashed, 1: solid, 2: undecided, 3: road edge, 4: DLM Inner Solid, 5: DLM InnerDashed, 6:DLM Inner Undecided, 7: Botts Dots, 8: Barrier
-        right_lane_type = lane_info["RIGHT_LANE_TYPE"]
-        left_lane_color = lane_info["LEFT_LANE_COLOR"]
-        right_lane_color = lane_info["RIGHT_LANE_COLOR"]
+        left_lane_prob = lane_info["BYTE3"]
+        right_lane_prob = lane_info["BYTE4"]
+        left_lane_type = lane_info["LEFT_MARKING_TYPE"] # 0: dashed, 1: solid, 2: undecided, 3: road edge, 4: DLM Inner Solid, 5: DLM InnerDashed, 6:DLM Inner Undecided, 7: Botts Dots, 8: Barrier
+        right_lane_type = lane_info["RIGHT_MARKING_TYPE"]
+        left_lane_color = lane_info["LEFT_MARKING_COLOR"]
+        right_lane_color = lane_info["RIGHT_MARKING_COLOR"]
         left_lane_info = left_lane_color * 10 + left_lane_type
         right_lane_info = right_lane_color * 10 + right_lane_type
         ret.leftLaneLine = left_lane_info
@@ -628,46 +628,14 @@ class CarState(CarStateBase):
       ret.cruiseState.nonAdaptive = cp.vl["MANUAL_SPEED_LIMIT_ASSIST"]["MSLA_ENABLED"] == 1
       self.i_pedel_stop = cp.vl["MANUAL_SPEED_LIMIT_ASSIST"]["I_PEDAL_STOP"] == 1
 
-    if self.LOCAL_TIME and self.time_zone != "UTC":
-      lt = cp.vl["LOCAL_TIME"]
-      y, m, d, H, M, S = int(lt["YEAR"]) + 2000, int(lt["MONTH"]), int(lt["DATE"]), int(lt["HOURS"]), int(lt["MINUTES"]), int(lt["SECONDS"])
-      try:
-        dt_local = datetime(y, m, d, H, M, S, tzinfo=self.time_zone)
-        ret.datetime = int(dt_local.timestamp() * 1000)
-      except:
-        #print(f"Error parsing local time: {y}-{m}-{d} {H}:{M}:{S} in {self.time_zone}")
-        pass
+    if self.LOCAL_TIME:
+      if self.hda_info_4a3 is not None:
+        self._vehicle_clock.observe_region(int(self.hda_info_4a3["NAV_COUNTRY_CODE"]))
+      vehicle_time_ms = self._vehicle_clock.timestamp_ms(cp.vl["LOCAL_TIME"])
+      if vehicle_time_ms is not None:
+        ret.datetime = vehicle_time_ms
 
-    prev_cruise_buttons = self.cruise_buttons[-1]
-    ret.cruiseButtons = self.cruise_buttons[-1]
-    #self.cruise_buttons.extend(cp.vl_all[self.cruise_btns_msg_canfd]["CRUISE_BUTTONS"])
-    #carrot {{
-
-    if cp.vl[self.cruise_btns_msg_canfd]["LFA_BTN"]:
-      cruise_button = [Buttons.LFA_BUTTON]
-    else:
-      cruise_button = cp.vl_all[self.cruise_btns_msg_canfd]["CRUISE_BUTTONS"]
-
-    self.cruise_buttons.extend(cruise_button)
-    # }} carrot
-
-    if self.cruise_btns_msg_canfd in cp.vl:
-      self.cruise_buttons_msg = copy.copy(cp.vl[self.cruise_btns_msg_canfd])
-    """
-    if self.cruise_btns_msg_canfd in cp.vl: #carrot
-      if not cp.vl[self.cruise_btns_msg_canfd]["CRUISE_BUTTONS"]:
-        pass
-        #print("empty cruise btns...")
-      else:
-        self.cruise_buttons_msg = copy.copy(cp.vl[self.cruise_btns_msg_canfd])
-     """
-    prev_main_buttons = self.main_buttons[-1]
-    #self.cruise_buttons.extend(cp.vl_all[self.cruise_btns_msg_canfd]["CRUISE_BUTTONS"])
-    self.main_buttons.extend(cp.vl_all[self.cruise_btns_msg_canfd]["ADAPTIVE_CRUISE_MAIN_BTN"])
-    if self.main_buttons[-1] != prev_main_buttons and not self.main_buttons[-1]: # and self.CP.openpilotLongitudinalControl: #carrot
-      self.main_enabled = not self.main_enabled
-      print("main_enabled = {}".format(self.main_enabled))
-    self.buttons_counter = cp.vl[self.cruise_btns_msg_canfd]["COUNTER"]
+    prev_cruise_buttons, prev_main_buttons = self._read_fd_cruise_switches(ret, cp)
     ret.accFaulted = cp.vl["TCS"]["ACCEnable"] != 0  # 0 ACC CONTROL ENABLED, 1-3 ACC CONTROL DISABLED
 
     if not (self.CP.flags & HyundaiFlags.CANFD_CAMERA_SCC):
@@ -675,18 +643,14 @@ class CarState(CarStateBase):
       self.msg_0x2a4 = cp_cam.vl["CAM_0x2a4"]
 
     speed_conv = CV.KPH_TO_MS # if self.is_metric else CV.MPH_TO_MS
-    cluSpeed = cp.vl["CRUISE_BUTTONS_ALT"]["CLU_SPEED"]
-    ret.vEgoCluster = cluSpeed  * speed_conv # MPH단위에서도 KPH로 나오는듯..
+    cluSpeed = cp.vl["CRUISE_BUTTONS_ALT"]["BYTE8"]
+    ret.vEgoCluster = cluSpeed  * speed_conv
     vEgoClu, aEgoClu = self.update_clu_speed_kf(ret.vEgoCluster)
     ret.vCluRatio = (ret.vEgo / vEgoClu) if (vEgoClu > 3. and ret.vEgo > 3.) else 1.0
 
     self.update_speed_limit(ret, speed_limit_cam)
 
-    paddle_button = self.paddle_button_prev
-    if self.cruise_btns_msg_canfd == "CRUISE_BUTTONS":
-      paddle_button = 1 if cp.vl["CRUISE_BUTTONS"]["LEFT_PADDLE"] == 1 else 2 if cp.vl["CRUISE_BUTTONS"]["RIGHT_PADDLE"] == 1 else 0
-    elif self.gear_msg_canfd == "GEAR":
-      paddle_button = 1 if cp.vl["GEAR"]["LEFT_PADDLE"] == 1 else 2 if cp.vl["GEAR"]["RIGHT_PADDLE"] == 1 else 0
+    paddle_button = self._read_paddle_button(cp)
 
     ret.buttonEvents = [*create_button_events(self.cruise_buttons[-1], prev_cruise_buttons, BUTTONS_DICT),
                         *create_button_events(paddle_button, self.paddle_button_prev, {1: ButtonType.paddleLeft, 2: ButtonType.paddleRight}),
@@ -695,24 +659,77 @@ class CarState(CarStateBase):
     self.paddle_button_prev = paddle_button
     return ret
 
+  def _read_classic_cruise_switches(self, ret, cp):
+    # KYD: preserve the previous switch state for event generation and CLU reporting.
+    previous = self.cruise_buttons[-1], self.main_buttons[-1]
+    ret.cruiseButtons = previous[0]
+    if self.cruise_buttons_alt:
+      lfa_pressed = cp.vl["LANE_ASSIST_SWITCH_416"]["LANE_ASSIST_SWITCH"] > 0
+      button = Buttons.LFA_BUTTON if lfa_pressed else cp.vl["CRUISE_SWITCH_3EF"]["CRUISE_SWITCH_CODE"]
+      self.cruise_buttons.append(button)
+      self.main_buttons.extend(cp.vl_all["CRUISE_SWITCH_3EF"]["CRUISE_MAIN_SWITCH"])
+    else:
+      lfa_pressed = self.HAS_LFA_BUTTON and cp.vl["BCM_PO_11"]["LDA_BTN"] == 1
+      if lfa_pressed:
+        self.cruise_buttons.append(Buttons.LFA_BUTTON)
+      else:
+        self.cruise_buttons.extend(cp.vl_all["CLU11"]["CF_Clu_CruiseSwState"])
+      self.main_buttons.extend(cp.vl_all["CLU11"]["CF_Clu_CruiseSwMain"])
+    return previous
+
+  def _read_fd_cruise_switches(self, ret, cp):
+    # KYD: retain both the decoded switch history and the original frame for forwarding.
+    previous = self.cruise_buttons[-1], self.main_buttons[-1]
+    ret.cruiseButtons = previous[0]
+    message = self.cruise_btns_msg_canfd
+    frame = cp.vl[message]
+    samples = cp.vl_all[message]
+    if frame["LDA_BTN"]:
+      self.cruise_buttons.append(Buttons.LFA_BUTTON)
+    else:
+      self.cruise_buttons.extend(samples["CRUISE_BUTTONS"])
+
+    if message in cp.vl:
+      self.cruise_buttons_msg = copy.copy(frame)
+    self.main_buttons.extend(samples["ADAPTIVE_CRUISE_MAIN_BTN"])
+    current_main = self.main_buttons[-1]
+    if current_main != previous[1] and not current_main:
+      self.main_enabled = not self.main_enabled
+    self.buttons_counter = frame["COUNTER"]
+    return previous
+
+  def _read_paddle_button(self, cp):
+    # KYD: paddle inputs can arrive on the cruise-button or gear frame.
+    if self.cruise_btns_msg_canfd == "CRUISE_BUTTONS":
+      paddle_signals = cp.vl["CRUISE_BUTTONS"]
+    elif self.gear_msg_canfd == "GEAR":
+      paddle_signals = cp.vl["GEAR"]
+    else:
+      return self.paddle_button_prev
+
+    if paddle_signals["PADDLE_LEFT_PRESSED"] == 1:
+      return 1
+    return 2 if paddle_signals["PADDLE_RIGHT_PRESSED"] == 1 else 0
+
   def get_can_parsers_canfd(self, CP):
+    dbc_name = DBC[CP.carFingerprint][Bus.pt]
+    can_bus = CanBus(CP)
     msgs = []
     if not (CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS):
-      # TODO: this can be removed once we add dynamic support to vl_all
-      msgs += [
-        ("CRUISE_BUTTONS", 50)
-      ]
+      # KYD: cruise-button history uses this explicitly registered 50 Hz signal.
+      msgs.append(("CRUISE_BUTTONS", 50))
     return {
-      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], msgs, CanBus(CP).ECAN),
-      Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus(CP).CAM),
-      Bus.alt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus(CP).ACAN),
+      Bus.pt: CANParser(dbc_name, msgs, can_bus.ECAN),
+      Bus.cam: CANParser(dbc_name, [], can_bus.CAM),
+      Bus.alt: CANParser(dbc_name, [], can_bus.ACAN),
     }
 
   def get_can_parsers(self, CP):
     if CP.flags & HyundaiFlags.CANFD:
       return self.get_can_parsers_canfd(CP)
 
+    dbc_name = DBC[CP.carFingerprint][Bus.pt]
     return {
-      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], 0),
-      Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], 2),
+      Bus.pt: CANParser(dbc_name, [], 0),
+      Bus.cam: CANParser(dbc_name, [], 2),
     }

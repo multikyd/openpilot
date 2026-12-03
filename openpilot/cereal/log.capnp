@@ -888,15 +888,16 @@ struct SelfdriveState {
     preAlert @9;
     complete @10;
 
-    trafficSignGreen @12;
-    trafficSignChanged @13;
-    laneChange @14;
-    stopping @15;
-    autoHold @16;
-    bsdWarning @17;
-    speedDown @18;
-    stopStop @19;
-    reverseGear @20;
+    # KYD: Driving cues keep their existing ordinals in recorded messages.
+    signalProceed @12;
+    signalPhaseUpdate @13;
+    laneManeuverCue @14;
+    stopApproachCue @15;
+    brakeHoldCue @16;
+    blindZoneCaution @17;
+    speedReductionCue @18;
+    urgentStopCue @19;
+    reverseSelectedCue @20;
     dingdong @21;
     bumpChime @22;
     signalCoast @23;

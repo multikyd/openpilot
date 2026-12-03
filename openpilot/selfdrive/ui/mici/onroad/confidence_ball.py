@@ -52,6 +52,7 @@ class ConfidenceBall(Widget):
     margin = 10
     dot_x = self._rect.x + self._rect.width - margin - status_dot_radius
     # rests at the bottom while disengaged. the color still comes from the confidence, so it doesn't pass through the low zones
+    # KYD: Fade the dot position with the shared engagement state.
     height = self._confidence_filter.x * (1 - status_fade.weight(UIStatus.DISENGAGED))
     dot_height = (1 - height) * (self._rect.height - 2 * (status_dot_radius + margin)) + status_dot_radius + margin
     dot_height = self._rect.y + dot_height

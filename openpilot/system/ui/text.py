@@ -38,7 +38,7 @@ def wrap_text(text, font_size, max_width):
       if lines:
         lines.append("")
       continue
-    indent = re.match(r"^\s*", paragraph).group()
+    indent = paragraph[:len(paragraph) - len(paragraph.lstrip())]
     current_line = indent
     words = re.split(r"(\s+|-)", paragraph[len(indent):])
     while len(words):
@@ -88,6 +88,7 @@ class TextWindow(Widget):
     self._button.render(button_bounds)
 
 
+# KYD: Restart the companion agent before opening the standalone text screen.
 if __name__ == "__main__":
   try:
     subprocess.run(

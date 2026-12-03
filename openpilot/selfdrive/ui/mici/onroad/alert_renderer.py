@@ -54,6 +54,7 @@ class AlertLayout(NamedTuple):
 class AlertRenderer(Widget):
   def __init__(self):
     super().__init__()
+    self._left_text_inset = 0.0
 
     self._alert_text1_label = UnifiedLabel(text="", font_size=ALERT_FONT_BIG, font_weight=FontWeight.DISPLAY, line_height=0.86,
                                            letter_spacing=ALERT_TITLE_LETTER_SPACING)
@@ -85,6 +86,10 @@ class AlertRenderer(Widget):
     self._txt_turn_signal_right = gui_app.texture('icons_mici/onroad/turn_signal_left.png', 104, 96, flip_x=True)
     self._txt_blind_spot_left = gui_app.texture('icons_mici/onroad/blind_spot_left.png', 134, 150)
     self._txt_blind_spot_right = gui_app.texture('icons_mici/onroad/blind_spot_left.png', 134, 150, flip_x=True)
+
+  # KYD: Keep alert text clear of the left camera overlay.
+  def set_left_text_inset(self, inset: float) -> None:
+    self._left_text_inset = inset
 
   def will_render(self) -> tuple[Alert | None, bool]:
     alert = get_alert(ui_state.sm)
@@ -135,8 +140,9 @@ class AlertRenderer(Widget):
     self._last_icon_side = icon_side
 
     # create text rect based on icon presence
-    text_x = self._rect.x + ALERT_MARGIN
-    text_width = self._rect.width - 2 * ALERT_MARGIN
+    left_margin = max(ALERT_MARGIN, self._left_text_inset)
+    text_x = self._rect.x + left_margin
+    text_width = max(1, self._rect.width - left_margin - ALERT_MARGIN)
     if icon_side == 'left':
       text_x = self._rect.x + self._txt_turn_signal_right.width
       text_width = self._rect.width - ALERT_MARGIN - self._txt_turn_signal_right.width

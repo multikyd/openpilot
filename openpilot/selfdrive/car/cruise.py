@@ -1,4 +1,5 @@
 import math
+import time
 import numpy as np
 
 from opendbc.car.structs import car
@@ -8,8 +9,6 @@ from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from opendbc.car import structs
 GearShifter = structs.CarState.GearShifter
-
-import time
 
 # WARNING: this value was determined based on the model's training distribution,
 #          model predictions above this speed can be unpredictable
@@ -34,13 +33,15 @@ CRUISE_INTERVAL_SIGN = {
 
 
 class VCruiseHelper:
-  def __init__(self, CP):
+  def __init__(self, CP, *, kyd_params: Params | None = None):
     self.CP = CP
     self.v_cruise_kph = V_CRUISE_UNSET
     self.v_cruise_cluster_kph = V_CRUISE_UNSET
     self.v_cruise_kph_last = 0
     self.button_timers = {ButtonType.decelCruise: 0, ButtonType.accelCruise: 0}
     self.button_change_states = {btn: {"standstill": False, "enabled": False} for btn in self.button_timers}
+    if kyd_params is not None:
+      self._init_kyd_cruise(kyd_params)
 
   @property
   def v_cruise_initialized(self):
@@ -141,674 +142,339 @@ class VCruiseHelper:
     self.v_cruise_cluster_kph = self.v_cruise_kph
 
 
-class KisaCruiseHelper:
-  def __init__(self, CP):
-    self.CP = CP
-    self.params = Params()
-    self.v_cruise_kph = 20 #V_CRUISE_UNSET
-    self.v_cruise_cluster_kph = 20 #V_CRUISE_UNSET
-    self.v_cruise_kph_last = 20
-    self.v_cruise_kph_prev = 0
+  # KYD: card opts into the navigation and driver-input extensions explicitly.
+  def _init_kyd_cruise(self, params):
+    self._kyd_params = params
+    self.v_cruise_kph = self.v_cruise_cluster_kph = self.v_cruise_kph_last = 20
+    self._metric_buttons = True
+    self._held_switch = ButtonType.unknown
+    self._switch_ticks = 0
+    self._hold_threshold = 40
+    self._hold_fired = False
+    self._cruise_was_available = False
+    self._displayed_speed_kph = 0
+    self._steering_assist_requested = params.get("StartupEngagementMode") > 0
+    self._resume_request = 0
+    self._resume_pending = False
+    self._manual_cancel = False
+    self._resume_inhibit_ticks = 0
+    self._hold_braking_ticks = 0
+    self._brake_hold_stage = 0
+    self._accelerator_ticks = 0
+    self._accelerator_tapped = False
+    self._paddle_slowdown = False
+    self._traffic_speed_assist = False
+    self._block_speed_raise = False
+    self._following_bars = params.get("LongitudinalPersonality") + 1
+    self._nav_command = (0, "", "")
+    self._last_nav_command = 0
+    self._nav_limit_kph = 200
+    self._last_limit_for_raise = 30
+    self._observed_limit_kph = None
+    self._lead_distance_m = 0
+    self._lead_speed_kph = 0
+    self._last_settings_poll = time.monotonic()
+    self._read_kyd_settings(1.0)
 
-    self.enabled_last = False
+  def _read_kyd_settings(self, speed_conversion):
+    params = self._kyd_params
+    self._resume_policy = params.get("AutoCruiseResumeMode") * speed_conversion
+    self._lead_speed_ceiling_ratio = params.get("LeadSpeedIncreaseLimitPct") * 0.01
+    self._limit_adjustment_ratio = params.get("SpeedLimitSetpointPolicy") * 0.01
+    self._limit_offset_kph = params.get("RoadLimitOffsetKph")
+    self._enforcement_ratio = params.get("EnforcementTargetPct") * 0.01
+    self._button_step = params.get("CruiseButtonBasicStep")
+    self._extended_step = params.get("CruiseButtonExtendedStep")
+    self._set_button_policy = params.get("CruiseButtonMode")
+    self._paddle_policy = params.get("PaddleMode")
+    self._cancel_policy = params.get("CancelButtonMode")
+    self._lane_button_policy = params.get("LfaButtonMode")
+    lane_minimum = params.get("LaneModeMinSpeedKph") * speed_conversion
+    if lane_minimum != getattr(self, "_configured_lane_minimum", None):
+      self._selected_lane_minimum = lane_minimum
+    self._configured_lane_minimum = lane_minimum
 
-    self.long_pressed = False
-    self.button_cnt = 0
-    self.button_prev = ButtonType.unknown
-    self.button_long_time = 40
+  def update_kyd_cruise(self, car_state, channels, is_metric):
+    now = time.monotonic()
+    if now - self._last_settings_poll >= 5:
+      self._last_settings_poll = time.monotonic()
+      self._read_kyd_settings(1.0 if is_metric else CV.MPH_TO_KPH)
+    self._metric_buttons = is_metric
+    self._refresh_kyd_inputs(channels)
 
-    self.is_metric = True
-
-    self.v_ego_kph_set = 0
-    self._cruise_speed_min, self._cruise_speed_max = 5, 161
-    self._cruise_speed_unit = 10
-    self._cruise_speed_unit_basic = 1
-    self._cruise_button_mode = 2
-    self._cancel_button_mode = 0
-    self._lfa_button_mode = 0
-
-    self._gas_pressed_count = 0
-    self._gas_pressed_count_last = 0
-    self._gas_tok_timer = int(0.4 / 0.01) # 0.4 sec
-    self.gas_tok = False
-    self._brake_pressed_count = 0
-    self._soft_hold_count = 0
-    self._soft_hold_active = 0
-    self._cruise_ready = False
-    self._cruise_cancel_state = False
-    self._pause_auto_speed_up = False
-    self._activate_cruise = 0
-    self._lat_enabled = self.params.get("StartupEngagementMode") > 0
-    self._v_cruise_kph_at_brake = 0
-    self.cruise_state_available_last = False
-
-    self._paddle_decel_active = False
-    self.kisa_cruise_active = False
-
-    #self.events = []
-    self.xState = 0
-    self.trafficState = 0
-    self.aTarget = 0
-    self.nRoadLimitSpeed = 30
-    self.desiredSpeed = 250
-    self.road_limit_kph = 30
-    self.nRoadLimitSpeed_last = 30
-    self._road_limit_sync_last = None
-
-    self.last_navigation_command_index = 0
-    self.navigation_command_index = 0
-    self.navigation_command = ""
-    self.navigation_argument = ""
-
-
-    self._cancel_timer = 0
-    self.d_rel = 0
-    self.v_rel = 0
-    self.v_lead_kph = 0
-
-    self.autoCruiseControl = 0
-    self.autoCruiseControl_cancel_timer = 0
-    self.LeadSpeedIncreaseLimitPct = 0.0
-
-    self.cruiseGap = self.params.get('LongitudinalPersonality') + 1
-
-    self.nRoadLimitSpeed = 200
-    self.autoRoadSpeedLimitOffset = self.params.get("RoadLimitOffsetKph")
-
-    self.last_time = time.monotonic()
-    unit_factor = 1.0 # if is_metric else CV.MPH_TO_KPH
-
-    self.autoCruiseControl = self.params.get("AutoCruiseResumeMode") * unit_factor
-    self.autoGasTokSpeed = self.params.get("PedalTapResumeThreshold") * unit_factor
-    self.autoGasSyncSpeed = self.params.get_bool("SyncSetSpeedOnAccelerator")
-    self.autoSpeedUptoRoadSpeedLimit = self.params.get("LeadSpeedIncreaseLimitPct") * 0.01
-    self.autoRoadSpeedAdjust = self.params.get("SpeedLimitSetpointPolicy") * 0.01
-    self.smartSpeedControl = self.params.get("KisaSmartSpeedControl")
-    self.useLaneLineSpeed = self.params.get("LaneModeMinSpeedKph") * unit_factor
-    self.useLaneLineSpeedApply = self.useLaneLineSpeed
-
-    self._cruise_speed_unit = self.params.get("CruiseButtonExtendedStep")
-    self._cruise_speed_unit_basic = self.params.get("CruiseButtonBasicStep")
-    self._paddle_mode = self.params.get("PaddleMode")
-    self._cruise_button_mode = self.params.get("CruiseButtonMode")
-    self._cancel_button_mode = self.params.get("CancelButtonMode")
-    self._lfa_button_mode = self.params.get("LfaButtonMode")
-    self.autoRoadSpeedLimitOffset = self.params.get("RoadLimitOffsetKph")
-    self.autoNaviSpeedSafetyFactor = self.params.get("EnforcementTargetPct") * 0.01
-    self.cruiseOnDist = self.params.get("AutoResumeLeadDistanceM")
-    cruiseSpeed1 = self.params.get("CruiseSpeedPreset1") * unit_factor
-    cruiseSpeed2 = self.params.get("CruiseSpeedPreset2") * unit_factor
-    cruiseSpeed3 = self.params.get("CruiseSpeedPreset3") * unit_factor
-    cruiseSpeed4 = self.params.get("CruiseSpeedPreset4") * unit_factor
-    cruiseSpeed5 = self.params.get("CruiseSpeedPreset5") * unit_factor
-
-    if cruiseSpeed1 <= 0:
-      if self.autoRoadSpeedLimitOffset < 0:
-        cruiseSpeed1 = self.nRoadLimitSpeed * self.autoNaviSpeedSafetyFactor
-      else:
-        cruiseSpeed1 = self.nRoadLimitSpeed + self.autoRoadSpeedLimitOffset
-    self._cruise_speed_table = [cruiseSpeed1, cruiseSpeed2, cruiseSpeed3, cruiseSpeed4, cruiseSpeed5]
-
-  @property
-  def v_cruise_initialized(self):
-    return self.v_cruise_kph != V_CRUISE_UNSET
-
-  def update_params(self, is_metric):
-    unit_factor = 1.0 if is_metric else CV.MPH_TO_KPH
-    if time.monotonic() - self.last_time >= 5:
-      self.last_time = time.monotonic()
-      self.autoCruiseControl = self.params.get("AutoCruiseResumeMode") * unit_factor
-      self.autoGasTokSpeed = self.params.get("PedalTapResumeThreshold") * unit_factor
-      self.autoGasSyncSpeed = self.params.get_bool("SyncSetSpeedOnAccelerator")
-      self.autoSpeedUptoRoadSpeedLimit = self.params.get("LeadSpeedIncreaseLimitPct") * 0.01
-      self.autoRoadSpeedAdjust = self.params.get("SpeedLimitSetpointPolicy") * 0.01
-      self.smartSpeedControl = self.params.get("KisaSmartSpeedControl")
-
-      useLaneLineSpeed = self.params.get("LaneModeMinSpeedKph") * unit_factor
-      if self.useLaneLineSpeed != useLaneLineSpeed:
-        self.useLaneLineSpeedApply = useLaneLineSpeed
-      self.useLaneLineSpeed = useLaneLineSpeed
-
-      self._cruise_speed_unit = self.params.get("CruiseButtonExtendedStep")
-      self._cruise_speed_unit_basic = self.params.get("CruiseButtonBasicStep")
-      self._paddle_mode = self.params.get("PaddleMode")
-      self._cruise_button_mode = self.params.get("CruiseButtonMode")
-      self._cancel_button_mode = self.params.get("CancelButtonMode")
-      self._lfa_button_mode = self.params.get("LfaButtonMode")
-      self.autoRoadSpeedLimitOffset = self.params.get("RoadLimitOffsetKph")
-      self.autoNaviSpeedSafetyFactor = self.params.get("EnforcementTargetPct") * 0.01
-      self.cruiseOnDist = self.params.get("AutoResumeLeadDistanceM")
-      cruiseSpeed1 = self.params.get("CruiseSpeedPreset1") * unit_factor
-      cruiseSpeed2 = self.params.get("CruiseSpeedPreset2") * unit_factor
-      cruiseSpeed3 = self.params.get("CruiseSpeedPreset3") * unit_factor
-      cruiseSpeed4 = self.params.get("CruiseSpeedPreset4") * unit_factor
-      cruiseSpeed5 = self.params.get("CruiseSpeedPreset5") * unit_factor
-      if cruiseSpeed1 <= 0:
-        if self.autoRoadSpeedLimitOffset < 0:
-          cruiseSpeed1 = self.nRoadLimitSpeed * self.autoNaviSpeedSafetyFactor
-        else:
-          cruiseSpeed1 = self.nRoadLimitSpeed + self.autoRoadSpeedLimitOffset
-      self._cruise_speed_table = [cruiseSpeed1, cruiseSpeed2, cruiseSpeed3, cruiseSpeed4, cruiseSpeed5]
-
-  def update_v_cruise(self, CS, sm, is_metric):
-    self.update_params(is_metric)
-    if CS.gearShifter != GearShifter.drive:
-      self.autoCruiseControl_cancel_timer = 20 * 100  # 20 sec
-    else:
-      self.autoCruiseControl_cancel_timer = max(0, self.autoCruiseControl_cancel_timer - 1)
-
-    CC = sm['carControl']
-    if sm.alive['kisaNavigation']:
-      navigation = sm['kisaNavigation']
-      self.nRoadLimitSpeed = navigation.nRoadLimitSpeed
-      self.desiredSpeed = navigation.desiredSpeed
-      self.navigation_command_index = navigation.commandIndex
-      self.navigation_command = navigation.commandName
-      self.navigation_argument = navigation.commandArgument
-    if sm.alive['longitudinalPlan']:
-      lp = sm['longitudinalPlan']
-      self.xState = lp.xState
-      self.trafficState = lp.trafficState
-      self.aTarget = lp.aTarget
-    if sm.alive['radarState']:
-      lead = sm['radarState'].leadOne
-      self.d_rel = lead.dRel if lead.present else 0
-      self.v_rel = lead.vRel if lead.present else 0
-      self.v_lead_kph = lead.vLeadK * CV.MS_TO_KPH if lead.present else 0
-
+    driving = car_state.gearShifter == GearShifter.drive
+    self._resume_inhibit_ticks = max(0, self._resume_inhibit_ticks - 1) if driving else 2000
     self.v_cruise_kph_last = self.v_cruise_kph
-    self.is_metric = is_metric
+    self._displayed_speed_kph = int(car_state.vEgoCluster * CV.MS_TO_KPH + 0.5)
+    self._resume_request = 0
+    self._read_pedal_state(car_state, driving)
 
-    self._cancel_timer = max(0, self._cancel_timer - 1)
+    control = channels["carControl"]
+    if control.enabled:
+      self._resume_pending = False
+    target = self._dispatch_kyd_switch(car_state, control, self.v_cruise_kph)
+    navigation_valid = (channels.alive["kisaNavigation"] and channels.valid["kisaNavigation"] and
+                        (channels["kisaNavigation"].guidanceLevel > 0 or car_state.roadLimitSpeed > 0))
+    target = self._follow_changed_road_limit(car_state, control, target, navigation_valid)
+    if self._resume_request:
+      self._resume_pending = self._resume_request == -2
 
-    #self.events = []
-    self.v_ego_kph_set = int(CS.vEgoCluster * CV.MS_TO_KPH + 0.5)
-    self._activate_cruise = 0
-    self._prepare_brake_gas(CS, CC)
-    if CC.enabled:
-      self._cruise_ready = False
-    v_cruise_kph = self._update_cruise_buttons(CS, CC, self.v_cruise_kph)
-    road_limit_valid = (sm.alive['kisaNavigation'] and sm.valid['kisaNavigation'] and
-                        (sm['kisaNavigation'].guidanceLevel > 0 or CS.roadLimitSpeed > 0))
-    v_cruise_kph = self._sync_road_limit_speed(CS, CC, v_cruise_kph, road_limit_valid)
+    available = car_state.cruiseState.available
+    if available and not self._cruise_was_available:
+      self._steering_assist_requested = True
+    lower_bound = 30 if available and self.CP.pcmCruise else 5
+    self.v_cruise_kph = self.v_cruise_cluster_kph = np.clip(target, lower_bound, 161)
+    self._cruise_was_available = available
 
-    if self._activate_cruise > 0:
-      #self.events.append(EventName.buttonEnable)
-      self._cruise_ready = False
-    elif self._activate_cruise < 0:
-      #self.events.append(EventName.buttonCancel)
-      self._cruise_ready = True if self._activate_cruise == -2 else False
+  def publish_kyd_state(self, car_state, plan):
+    car_state.vCruise = 0.0 if self._paddle_slowdown else float(self.v_cruise_kph)
+    car_state.vCruiseCluster = 0.0 if self._paddle_slowdown else float(self.v_cruise_cluster_kph)
+    car_state.softHoldActive = self._brake_hold_stage
+    car_state.activateCruise = self._resume_request
+    car_state.latEnabled = self._steering_assist_requested
+    car_state.useLaneLineSpeed = self._selected_lane_minimum
+    car_state.kisaCruise = int(self._traffic_speed_assist)
+    car_state.cruiseGap = self._following_bars if plan.enableSpeedTF >= 0 else int(plan.personality + 1)
+    car_state.gasTok = self._accelerator_tapped
 
-    if CS.cruiseState.available:
-      if not self.cruise_state_available_last:
-        self._lat_enabled = True
-      if not self.CP.pcmCruise:
-        # if stock cruise is completely disabled, then we can use our own set speed logic
-        self.v_cruise_kph = np.clip(v_cruise_kph, self._cruise_speed_min, self._cruise_speed_max)
-        self.v_cruise_cluster_kph = self.v_cruise_kph
-      else:
-        self.v_cruise_kph = np.clip(v_cruise_kph, 30, self._cruise_speed_max)
-        self.v_cruise_cluster_kph = self.v_cruise_kph
+  def _refresh_kyd_inputs(self, channels):
+    if channels.alive["kisaNavigation"]:
+      nav = channels["kisaNavigation"]
+      self._nav_limit_kph = nav.nRoadLimitSpeed
+      self._nav_command = nav.commandIndex, nav.commandName, nav.commandArgument
+    if channels.alive["radarState"]:
+      lead = channels["radarState"].leadOne
+      self._lead_distance_m = lead.dRel if lead.present else 0
+      self._lead_speed_kph = lead.vLeadK * CV.MS_TO_KPH if lead.present else 0
+
+  def _read_pedal_state(self, car_state, driving):
+    self._accelerator_tapped = not car_state.gasPressed and 0 < self._accelerator_ticks < 40
+    if car_state.gasPressed:
+      self._accelerator_ticks = max(1, self._accelerator_ticks + 1)
+      self._paddle_slowdown = False
+      self._brake_hold_stage = 0
     else:
-      self.v_cruise_kph = np.clip(v_cruise_kph, self._cruise_speed_min, self._cruise_speed_max) #max(20, self.v_ego_kph_set) #V_CRUISE_UNSET
-      self.v_cruise_cluster_kph = self.v_cruise_kph #V_CRUISE_UNSET
-      #  self._lat_enabled = False
+      self._accelerator_ticks = min(-1, self._accelerator_ticks - 1)
 
-    self.cruise_state_available_last = CS.cruiseState.available
-    self.enabled_last = CC.enabled
+    if not car_state.brakePressed:
+      self._hold_braking_ticks = 0
+      return
+    self._resume_pending = False
+    self._paddle_slowdown = False
+    stopped_in_drive = car_state.vEgo < 0.1 and driving
+    self._hold_braking_ticks = self._hold_braking_ticks + 1 if stopped_in_drive else 0
+    self._brake_hold_stage = int(bool(self._resume_policy) and not self.CP.pcmCruise and self._hold_braking_ticks > 60)
 
-  def _prepare_buttons(self, CS, v_cruise_kph):
-    button_kph = v_cruise_kph
-    button_type = 0
-    buttonEvents = CS.buttonEvents
-
-    SPEED_UP_UNIT = self._cruise_speed_unit_basic
-    SPEED_DOWN_UNIT = self._cruise_speed_unit if self._cruise_button_mode in [1, 2, 3] else self._cruise_speed_unit_basic
-    V_CRUISE_DELTA = 10
-    is_metric = self.is_metric
-
-    # long press tracking
-    if self.button_cnt > 0:
-      self.button_cnt += 1
-
-    for b in buttonEvents:
-      bt = b.type
-
-      if bt in [ButtonType.paddleLeft, ButtonType.paddleRight] and b.pressed:
-        button_type = bt
-        self.long_pressed = False
-        self.button_cnt = 0
+  def _read_kyd_switch(self, button_events, target):
+    speed_buttons = (ButtonType.accelCruise, ButtonType.decelCruise)
+    held_buttons = (*speed_buttons, ButtonType.gapAdjustCruise, ButtonType.cancel, ButtonType.lfaButton, ButtonType.mainCruise)
+    result = ButtonType.unknown
+    if self._switch_ticks > 0:
+      self._switch_ticks += 1
+    for event in button_events:
+      button = event.type
+      if event.pressed:
+        if button in (ButtonType.paddleLeft, ButtonType.paddleRight):
+          result = button
+          self._clear_kyd_switch()
+        elif self._switch_ticks == 0 and button in held_buttons:
+          self._held_switch = button
+          self._switch_ticks = 1
+          self._hold_threshold = 40 if button in speed_buttons else 70
         continue
+      if self._switch_ticks <= 0 or button != self._held_switch:
+        continue
+      if not self._hold_fired:
+        target = self._step_kyd_speed(target, button)
+      if not self._hold_fired or button in (ButtonType.cancel, ButtonType.mainCruise):
+        result = button
+      self._clear_kyd_switch()
 
-      if b.pressed and self.button_cnt == 0 and bt in [
-        ButtonType.accelCruise, ButtonType.decelCruise,
-        ButtonType.gapAdjustCruise, ButtonType.cancel,
-        ButtonType.lfaButton, ButtonType.mainCruise
-      ]:
-        self.button_cnt = 1
-        self.button_prev = bt
-        self.button_long_time = 40 if bt in [ButtonType.accelCruise, ButtonType.decelCruise] else 70
+    if self._switch_ticks > self._hold_threshold:
+      self._hold_fired = True
+      if self._held_switch in speed_buttons:
+        remainder = target % 10
+        target = (target + (10 - remainder) if self._held_switch == ButtonType.accelCruise
+                  else target - (10 - (-remainder % 10)))
+        result = self._held_switch
+        self._switch_ticks %= self._hold_threshold
+      elif self._switch_ticks == self._hold_threshold + 1:
+        result = self._held_switch
+    return target, result, self._hold_fired
 
-      elif not b.pressed and self.button_cnt > 0 and bt == self.button_prev:
-        if bt == ButtonType.cancel:
-          button_type = bt
-        elif bt == ButtonType.mainCruise:
-          button_type = bt
-        elif not self.long_pressed:
-          if bt == ButtonType.accelCruise:
-            unit = SPEED_UP_UNIT if is_metric else SPEED_UP_UNIT * CV.MPH_TO_KPH
-            button_kph = math.ceil((button_kph + 0.01) / unit) * unit
-          elif bt == ButtonType.decelCruise:
-            unit = SPEED_DOWN_UNIT if is_metric else SPEED_DOWN_UNIT * CV.MPH_TO_KPH
-            button_kph = math.floor((button_kph - 0.01) / unit) * unit
-          button_type = bt
-        self.long_pressed = False
-        self.button_cnt = 0
+  def _clear_kyd_switch(self):
+    self._switch_ticks = 0
+    self._hold_fired = False
 
-    if self.button_cnt > self.button_long_time:
-      self.long_pressed = True
-      bt = self.button_prev
+  def _step_kyd_speed(self, speed, button):
+    unit_scale = 1.0 if self._metric_buttons else CV.MPH_TO_KPH
+    if button == ButtonType.accelCruise:
+      step = self._button_step * unit_scale
+      return math.ceil((speed + 0.01) / step) * step
+    if button == ButtonType.decelCruise:
+      step = (self._extended_step if self._set_button_policy in (1, 2, 3) else self._button_step) * unit_scale
+      return math.floor((speed - 0.01) / step) * step
+    return speed
 
-      #if bt == ButtonType.cancel:
-      #  button_type = bt
-      #  self.button_cnt = 0
-      if bt in [ButtonType.accelCruise, ButtonType.decelCruise]:
-        mod = button_kph % V_CRUISE_DELTA
-        if bt == ButtonType.accelCruise:
-          button_kph += V_CRUISE_DELTA - mod
-        else:
-          button_kph -= V_CRUISE_DELTA - (-mod % V_CRUISE_DELTA)
-        button_type = bt
-        self.button_cnt %= self.button_long_time
-      else: #if bt in [ButtonType.gapAdjustCruise, ButtonType.lfaButton]:
-        if self.button_cnt < self.button_long_time + 2:
-          button_type = bt
-        #self.button_cnt %= self.button_long_time
+  def _take_nav_command(self, target, button, held):
+    sequence, name, argument = self._nav_command
+    if sequence == self._last_nav_command:
+      return target, button, held
+    self._last_nav_command = sequence
+    match name, argument:
+      case "CRUISE", "OFF":
+        self._queue_cruise_request(-2)
+      case "CRUISE", "ON":
+        self._queue_cruise_request(1)
+      case "CRUISE", "GO" if button == ButtonType.unknown:
+        button, held = ButtonType.accelCruise, False
+      case "CRUISE", "STOP":
+        target = 5
+      case "SPEED", "UP":
+        target = self._nav_speed_raise(target)
+      case "SPEED", "DOWN":
+        if target > 20:
+          target -= 10
+      case "SPEED", value:
+        speed = int(value)
+        if 0 < speed < 200:
+          target = speed
+    return target, button, held
 
-    return button_kph, button_type, self.long_pressed
+  def _dispatch_kyd_switch(self, car_state, control, target):
+    button_speed, button, held = self._read_kyd_switch(car_state.buttonEvents, target)
+    target, button, held = self._take_nav_command(target, button, held)
+    if button in (ButtonType.accelCruise, ButtonType.decelCruise):
+      self._paddle_slowdown = False
+      self._resume_inhibit_ticks = 0
+      self._manual_cancel = False
 
-  def _navigation_command(self, v_cruise_kph, button_type, long_pressed):
-    if self.last_navigation_command_index != self.navigation_command_index:
-      self.last_navigation_command_index = self.navigation_command_index
-      print(f"Navigation command(cruise.py): {self.navigation_command} {self.navigation_argument}")
-      if self.navigation_command == "CRUISE":
-        if self.navigation_argument == "OFF":
-          self._cruise_control(-2, -1, "Cruise off (navigation command)")
-        elif self.navigation_argument == "ON":
-          self._cruise_control(1, -1, "Cruise on (navigation command)")
-        elif self.navigation_argument == "GO":
-          if button_type == 0:
-            button_type = ButtonType.accelCruise
-            long_pressed = False
-        elif self.navigation_argument == "STOP":
-          v_cruise_kph = 5
-      elif self.navigation_command == "SPEED":
-        if self.navigation_argument == "UP":
-          v_cruise_kph = self._auto_speed_up(v_cruise_kph)
-        elif self.navigation_argument == "DOWN":
-          if v_cruise_kph > 20:
-            v_cruise_kph -= 10
-        else:
-          speed_kph = int(self.navigation_argument)
-          if 0 < speed_kph < 200:
-            v_cruise_kph = speed_kph
-    
-    return v_cruise_kph, button_type, long_pressed
-
-  def _update_cruise_buttons(self, CS, CC, v_cruise_kph):
-    button_kph, button_type, long_pressed = self._prepare_buttons(CS, v_cruise_kph)
-
-    v_cruise_kph, button_type, long_pressed = self._navigation_command(v_cruise_kph, button_type, long_pressed)
-
-    if button_type in [ButtonType.accelCruise, ButtonType.decelCruise]:
-      self._paddle_decel_active = False
-      if self.autoCruiseControl_cancel_timer > 0:
-        self.autoCruiseControl_cancel_timer = 0
-      if self._cruise_cancel_state:
-        self._cruise_cancel_state = False
-
-    if not long_pressed:
-      if button_type == ButtonType.accelCruise:
-        self._lat_enabled = True
-        self._pause_auto_speed_up = False
-        if self._soft_hold_active > 0:
-          self._soft_hold_active = 0
-        elif self._cruise_ready or not CC.enabled or CS.cruiseState.standstill or self.kisa_cruise_active:
-          if False: #self._cruise_button_mode in [2, 3]:
-            road_limit_kph = self.nRoadLimitSpeed * self.autoSpeedUptoRoadSpeedLimit
-            if road_limit_kph > 1.0:
-              v_cruise_kph = max(v_cruise_kph, road_limit_kph)
-        else:
-          # While cruising, RES increments the current setting, not old memory.
-          step_kph = self.autoRoadSpeedLimitOffset if self.autoRoadSpeedLimitOffset > 0 else (
-            self._cruise_speed_unit_basic if self.is_metric else self._cruise_speed_unit_basic * CV.MPH_TO_KPH)
-          v_cruise_kph += step_kph
-          self._v_cruise_kph_at_brake = 0
-          self.v_cruise_kph_prev = 0
-        self.kisa_cruise_active = False
-
-      elif button_type == ButtonType.decelCruise:
-        self._lat_enabled = True
-        self._pause_auto_speed_up = True
-        self.v_cruise_kph_prev = 0
-        #self.kisa_cruise_active = False
-
-        if 0 < self.nRoadLimitSpeed < 150:
-          set_speed_kph = self.nRoadLimitSpeed + self.autoRoadSpeedLimitOffset
-        else:
-          set_speed_kph = button_kph
-
-        if self._soft_hold_active > 0:
-          self._cruise_control(-1, -1, "Cruise off,softhold mode (decelCruise)")
-        elif self._cruise_ready:
-          self._paddle_decel_active = True
-          pass
-        elif not CC.enabled:
-          v_cruise_kph = set_speed_kph if 0 < self.nRoadLimitSpeed < 150 else max(self.v_ego_kph_set, self._cruise_speed_min)
-        elif self.v_ego_kph_set > v_cruise_kph + 2 and self._cruise_button_mode in [2, 3]:
-          v_cruise_kph = max(self.v_ego_kph_set, self._cruise_speed_min)
-        elif self._cruise_button_mode in [0, 1]:
-          v_cruise_kph = set_speed_kph
-        elif self.v_ego_kph_set < 1.0:
-          self.kisa_cruise_active = True
-        elif self.v_ego_kph_set > self._cruise_speed_min and v_cruise_kph > self.v_ego_kph_set:
-          v_cruise_kph = self.v_ego_kph_set
-        else:
-          #self._cruise_control(-2, -1, "Cruise off (decelCruise)")
-          self.kisa_cruise_active = True
-          #self.events.append(EventName.audioPrompt)
-        self._v_cruise_kph_at_brake = 0
-
-      elif button_type == ButtonType.gapAdjustCruise:
-        longitudinalPersonalityMax = self.params.get("MaxFollowingPersonality", return_default=True)
-        # if CS.pcmCruiseGap == 0:
-        cruiseGap = (self.params.get('LongitudinalPersonality') - 1) % longitudinalPersonalityMax
-        self.cruiseGap = cruiseGap + 1
-        # else:
-        #   self.cruiseGap = np.clip(CS.pcmCruiseGap - 1, 0, longitudinalPersonalityMax)
-        self.params.put('LongitudinalPersonality', cruiseGap)
-        #self.events.append(EventName.personalityChanged)
-      elif button_type == ButtonType.lfaButton:
-        if self._lfa_button_mode == 0:
-          self._lat_enabled = not self._lat_enabled
-        elif self._lfa_button_mode == 2:
-          self.kisa_cruise_active = True
-        else:
-          if False: #CC.enabled and self._paddle_decel_active:
-            self._paddle_decel_active = False
-          else:          
-            self._paddle_decel_active = True
-        print("lfaButton")
-      elif button_type == ButtonType.mainCruise:
-        self.v_cruise_kph_prev = v_cruise_kph
-      elif button_type == ButtonType.cancel:
-        self._paddle_decel_active = False
-        if self._cancel_button_mode in [1]:
-          self._lat_enabled = False
-        self._cruise_cancel_state = True
-        #self._v_cruise_kph_at_brake = 0
+    if held:
+      target = self._handle_kyd_hold(button, target, button_speed)
     else:
-      if button_type == ButtonType.accelCruise:
-        v_cruise_kph = button_kph
-        self._v_cruise_kph_at_brake = 0
-      elif button_type == ButtonType.decelCruise:
-        self._pause_auto_speed_up = True
-        v_cruise_kph = button_kph
-        self._v_cruise_kph_at_brake = 0
-        self.v_cruise_kph_prev = 0
-      elif button_type == ButtonType.gapAdjustCruise:
-        self.params.put("DrivingProfile", self.params.get("DrivingProfile") % 4 + 1) # 1,2,3,4 (1:eco, 2:safe, 3:normal, 4:high speed)
-      elif button_type == ButtonType.lfaButton:
-        useLaneLineSpeed = max(1, self.useLaneLineSpeed)
-        self.useLaneLineSpeedApply = useLaneLineSpeed if self.useLaneLineSpeedApply == 0 else 0
+      target = self._handle_kyd_tap(car_state, control, button, target, button_speed)
 
-      elif button_type == ButtonType.cancel:
-        self._cruise_cancel_state = True
-        self._lat_enabled = False
-        self._paddle_decel_active = False
-
-    if self._paddle_mode > 0 and button_type in [ButtonType.paddleLeft, ButtonType.paddleRight]:  # paddle button
-      if self._paddle_mode == 3:
-        self.kisa_cruise_active = True
+    if self._paddle_policy > 0 and button in (ButtonType.paddleLeft, ButtonType.paddleRight):
+      if self._paddle_policy == 3:
+        self._traffic_speed_assist = True
       else:
-        self._cruise_control(-2, -1, "Cruise off & Ready (paddle)")
-        if self._paddle_mode == 2:
-          self._paddle_decel_active = True
-    elif self._paddle_decel_active:
-      if not CC.enabled:
-        self._cruise_control(1, -1, "Cruise on (paddle decel)")
-
-    #v_cruise_kph = self._update_cruise_state(CS, CC, v_cruise_kph)
-    return v_cruise_kph
-
-  ## desiredSpeed :
-  #   leadCar_distance, leadCar_speed, leadCar_accel,
-  #   v_ego, tbt_distance, tbt_speed,
-  #   nRoadLimitSpeed, vTurnSpeed
-  #   gasPressed, brakePressed, standstill
-  def _v_cruise_desired(self, CS, v_cruise_kph):
-    if self._cruise_button_mode == 3:
-      for speed in self._cruise_speed_table:
-        if v_cruise_kph < speed:
-          v_cruise_kph = speed
-          break
-      else:
-        v_cruise_kph = ((v_cruise_kph // self._cruise_speed_unit) + 1) * self._cruise_speed_unit
-
-    elif v_cruise_kph < 30: #self.nRoadLimitSpeed:
-      v_cruise_kph = 30 #self.nRoadLimitSpeed
-    else:
-      for speed in range (40, 160, self._cruise_speed_unit):
-        if v_cruise_kph < speed:
-          v_cruise_kph = speed
-          break
-    return v_cruise_kph
-
-  def _sync_road_limit_speed(self, CS, CC, v_cruise_kph, road_limit_valid):
-    # Road-limit mode must update the set speed every cycle, independently of
-    # lead-car auto-speed-up and the optional pedal/resume state machine.
-    road_limit = self.nRoadLimitSpeed
-    if not road_limit_valid or not math.isfinite(road_limit) or not 0 < road_limit < 150:
-      return v_cruise_kph
-    previous = self._road_limit_sync_last
-    self._road_limit_sync_last = road_limit
-    if self.autoRoadSpeedAdjust >= 0:
-      return v_cruise_kph
-    self.nRoadLimitSpeed_last = road_limit
-    if previous is None or previous == road_limit:
-      return v_cruise_kph
-    if not CC.enabled or not CS.cruiseState.enabled or CS.brakePressed:
-      return v_cruise_kph
-    target = (road_limit * self.autoNaviSpeedSafetyFactor if self.autoRoadSpeedLimitOffset < 0
-              else road_limit + self.autoRoadSpeedLimitOffset)
-    self._v_cruise_kph_at_brake = 0
-    self.v_cruise_kph_prev = 0
-    # A held RES belongs to the old limit. Require another press after reset.
-    self.button_cnt = 0
-    self.long_pressed = False
-    cloudlog.info(f"Road limit changed {previous} -> {road_limit}: set {target:.1f}")
+        self._queue_cruise_request(-2)
+        if self._paddle_policy == 2:
+          self._paddle_slowdown = True
+    elif self._paddle_slowdown and not control.enabled:
+      self._queue_cruise_request(1)
     return target
 
-  def _auto_speed_up(self, v_cruise_kph):
-    #if self._pause_auto_speed_up:
-    #  return v_cruise_kph
-
-    road_limit_kph = self.nRoadLimitSpeed * self.autoSpeedUptoRoadSpeedLimit
-    if road_limit_kph < 1.0:
-      return v_cruise_kph
-
-    #if self.autoRoadSpeedLimitOffset > 0:
-    #  self._v_cruise_kph_at_brake = self.nRoadLimitSpeed + self.autoRoadSpeedLimitOffset
-
-    if not self._pause_auto_speed_up and self.v_lead_kph + 5 > v_cruise_kph and v_cruise_kph < road_limit_kph and self.d_rel < 60:
-      v_cruise_kph = min(v_cruise_kph + 5, road_limit_kph)
-    elif self.autoRoadSpeedAdjust < 0 and self.nRoadLimitSpeed != self.nRoadLimitSpeed_last:  # �������Ѽӵ��� �ٲ��, �ٲ�ӵ��� �ӵ��� �ٲ�.
-      if self.autoRoadSpeedLimitOffset < 0:
-        v_cruise_kph = self.nRoadLimitSpeed * self.autoNaviSpeedSafetyFactor
+  def _handle_kyd_tap(self, car_state, control, button, target, button_speed):
+    if button == ButtonType.accelCruise:
+      self._steering_assist_requested = True
+      self._block_speed_raise = False
+      if self._brake_hold_stage > 0:
+        self._brake_hold_stage = 0
+      elif control.enabled and not (self._resume_pending or car_state.cruiseState.standstill or self._traffic_speed_assist):
+        step = self._button_step * (1.0 if self._metric_buttons else CV.MPH_TO_KPH)
+        target += self._limit_offset_kph if self._limit_offset_kph > 0 else step
+      self._traffic_speed_assist = False
+    elif button == ButtonType.decelCruise:
+      target = self._apply_kyd_set(car_state, control, target, button_speed)
+    elif button == ButtonType.gapAdjustCruise:
+      params = self._kyd_params
+      max_gap = params.get("MaxFollowingPersonality", return_default=True)
+      gap = (params.get("LongitudinalPersonality") - 1) % max_gap
+      self._following_bars = gap + 1
+      params.put("LongitudinalPersonality", gap)
+    elif button == ButtonType.lfaButton:
+      if self._lane_button_policy == 0:
+        self._steering_assist_requested = not self._steering_assist_requested
+      elif self._lane_button_policy == 2:
+        self._traffic_speed_assist = True
       else:
-        v_cruise_kph = self.nRoadLimitSpeed + self.autoRoadSpeedLimitOffset
-    elif self.nRoadLimitSpeed < self.nRoadLimitSpeed_last and self.autoRoadSpeedAdjust > 0:
-      new_road_limit_kph = self.nRoadLimitSpeed * self.autoRoadSpeedAdjust + v_cruise_kph * (1 - self.autoRoadSpeedAdjust)
-      v_cruise_kph = min(v_cruise_kph, new_road_limit_kph)
-    self.road_limit_kph = road_limit_kph
-    self.nRoadLimitSpeed_last = self.nRoadLimitSpeed
-    return v_cruise_kph
+        self._paddle_slowdown = True
+    elif button == ButtonType.cancel:
+      self._apply_manual_cancel(disable_steering=self._cancel_policy == 1)
+    return target
 
-  def _cruise_control(self, enable, cancel_timer, reason):
-    if self._cruise_cancel_state: # and self._soft_hold_active != 2:
-      pass
-    elif enable > 0 and self._cancel_timer > 0 and cancel_timer >= 0:
-      enable = 0
+  def _apply_kyd_set(self, car_state, control, target, button_speed):
+    self._steering_assist_requested = True
+    self._block_speed_raise = True
+    road_limit_known = 0 < self._nav_limit_kph < 150
+    suggested = self._nav_limit_kph + self._limit_offset_kph if road_limit_known else button_speed
+    cluster_speed = self._displayed_speed_kph
+    if self._brake_hold_stage > 0:
+      self._queue_cruise_request(-1)
+    elif self._resume_pending:
+      self._paddle_slowdown = True
+    elif not control.enabled:
+      return suggested if road_limit_known else max(cluster_speed, 5)
+    elif cluster_speed > target + 2 and self._set_button_policy in (2, 3):
+      return max(cluster_speed, 5)
+    elif self._set_button_policy in (0, 1):
+      return suggested
+    elif cluster_speed >= 1.0 and cluster_speed > 5 and target > cluster_speed:
+      return cluster_speed
     else:
-      if self.autoCruiseControl == 0 and enable != 0:
-        enable = 0
-        self._soft_hold_active = 0
-        return
-      if self.autoCruiseControl_cancel_timer > 0 and enable != 0:
-        enable = 0
-        self._soft_hold_active = 0
-        return
-      self._activate_cruise = enable
-      self._cancel_timer = int(cancel_timer / 0.01)   # DT_CTRL: 0.01
+      self._traffic_speed_assist = True
+    return target
 
-  def _check_safe_stop(self, CS, safe_distance = 3):
-    v_ego = CS.vEgo
-    decel_rate = 1.5
-    d_stop_ego = (v_ego ** 2) / (2 * decel_rate)
-    d_stop_rel = (self.v_rel ** 2) / (2 * decel_rate)
+  def _handle_kyd_hold(self, button, target, button_speed):
+    if button == ButtonType.accelCruise:
+      return button_speed
+    if button == ButtonType.decelCruise:
+      self._block_speed_raise = True
+      return button_speed
+    if button == ButtonType.gapAdjustCruise:
+      params = self._kyd_params
+      params.put("DrivingProfile", params.get("DrivingProfile") % 4 + 1)
+    elif button == ButtonType.lfaButton:
+      self._selected_lane_minimum = 0 if self._selected_lane_minimum else max(1, self._configured_lane_minimum)
+    elif button == ButtonType.cancel:
+      self._apply_manual_cancel(disable_steering=True)
+    return target
 
-    d_final = self.d_rel - d_stop_ego - d_stop_rel
+  def _apply_manual_cancel(self, *, disable_steering):
+    self._manual_cancel = True
+    self._paddle_slowdown = False
+    if disable_steering:
+      self._steering_assist_requested = False
 
-    if d_final >= safe_distance:
-      return True, d_final
-    else:
-      return False, d_final
+  def _queue_cruise_request(self, request):
+    if self._manual_cancel:
+      return
+    if request and (not self._resume_policy or self._resume_inhibit_ticks > 0):
+      self._brake_hold_stage = 0
+      return
+    self._resume_request = request
 
-  def _update_cruise_state(self, CS, CC, v_cruise_kph):
-    if not CC.enabled:
-      self._pause_auto_speed_up = False
-      if self._brake_pressed_count == -1 and self._soft_hold_active > 0:
-        self._soft_hold_active = 2
-        #self.autoCruiseControl_cancel_timer = 0
-        self._cruise_control(1, -1, "Cruise on (soft hold)")
-      # GM: autoResume
-      elif self.params.get_bool("ActivateCruiseAfterBrake"):
-        self.params.put_bool("ActivateCruiseAfterBrake", False)
-        self._cruise_control(1, -1, "Cruise on (brake)")
-      elif self.v_cruise_kph < self.v_ego_kph_set:
-        self.v_cruise_kph = self.v_ego_kph_set
+  def _limit_based_speed(self, limit):
+    return limit * self._enforcement_ratio if self._limit_offset_kph < 0 else limit + self._limit_offset_kph
 
-    if self._soft_hold_active > 0:
-      #self.events.append(EventName.softHold)
-      #self._cruise_cancel_state = False
-      pass
+  def _follow_changed_road_limit(self, car_state, control, target, valid):
+    # KYD: a fresh limit change applies only while cruise is active and the brake is released.
+    limit = self._nav_limit_kph
+    if not valid or not math.isfinite(limit) or not 0 < limit < 150:
+      return target
+    previous, self._observed_limit_kph = self._observed_limit_kph, limit
+    if self._limit_adjustment_ratio >= 0:
+      return target
+    self._last_limit_for_raise = limit
+    if previous is None or previous == limit or not control.enabled or not car_state.cruiseState.enabled or car_state.brakePressed:
+      return target
+    target = self._limit_based_speed(limit)
+    self._clear_kyd_switch()
+    cloudlog.info(f"KYD set speed {target:.1f} km/h after road limit changed from {previous} to {limit}")
+    return target
 
-    if self.gas_tok and self.v_ego_kph_set >= self.autoGasTokSpeed:
-      if not CC.enabled:
-        #self._cruise_cancel_state = False
-        self._cruise_control(1, -1, "Cruise on (gas tok)")
-        if self.v_ego_kph_set > v_cruise_kph:
-          v_cruise_kph = self.v_ego_kph_set
-      else:
-        v_cruise_kph = self._v_cruise_desired(CS, v_cruise_kph)
-    elif self._gas_pressed_count == -1:
-      if 0 < self.d_rel < CS.vEgo * 0.8:
-        if CS.vEgo < 1.0:
-          self._cruise_control(1, -1 if self.aTarget > 0.0 else 0, "Cruise on (safe speed)")
-        else:
-          self._cruise_control(-1, 0, "Cruise off (lead car too close)")
-      elif self.v_ego_kph_set < 30:
-        self._cruise_control(-1, 0, "Cruise off (gas speed)")
-      elif self.xState == 3:
-        v_cruise_kph = self.v_ego_kph_set
-        self._cruise_control(-1, 3, "Cruise off (traffic sign)")
-      elif self.v_ego_kph_set >= self.autoGasTokSpeed and not CC.enabled:
-        v_cruise_kph = self.v_ego_kph_set
-        self._cruise_control(1, -1 if self.aTarget > 0.0 else 0, "Cruise on (gas pressed)")
-    elif self._brake_pressed_count == -1 and self._soft_hold_active == 0:
-      if self.v_ego_kph_set > self.autoGasTokSpeed:
-        v_cruise_kph = self.v_ego_kph_set
-        self._cruise_control(1, -1 if self.aTarget > 0.0 else 0, "Cruise on (speed)")
-      elif abs(CS.steeringAngleDeg) < 20:
-        if self.xState in [3, 5]:
-          if self.xState == 3:
-            v_cruise_kph = self.v_ego_kph_set
-          self._cruise_control(1, 0, "Cruise on (traffic sign)")
-        elif 0 < self.d_rel < 20: 
-          # v_cruise_kph = self.v_ego_kph_set
-          self._cruise_control(1, -1 if self.v_ego_kph_set < 1 else 0, "Cruise on (lead car)")
-
-    elif self._brake_pressed_count < 0 and self._gas_pressed_count < 0:
-      if not CC.enabled:
-        if self.d_rel > 0 and CS.vEgo > 0.02:
-          safe_state, safe_dist = self._check_safe_stop(CS, 4)
-          if abs(CS.steeringAngleDeg) > 70:
-            pass
-          elif not safe_state:
-            self._cruise_control(1, -1, "Cruise on (fcw)")
-          elif self.d_rel < self.cruiseOnDist:
-            self._cruise_control(1, 0, "Cruise on (fcw dist)")
-          else:
-            pass
-            #self.events.append(EventName.stopStop)
-        if self.desiredSpeed < self.v_ego_kph_set:
-          self._cruise_control(1, -1, "Cruise on (desired speed)")
-        if self._cruise_ready:
-          if self.xState in [3]:
-            self._cruise_control(1, 0, "Cruise on (traffic sign)")
-          elif self.d_rel > 0:
-            self._cruise_control(1, 0, "Cruise on (lead car)")
-      elif self._paddle_decel_active:
-        if self.xState in [3]:
-          self._paddle_decel_active = False
-          v_cruise_kph = self.v_ego_kph_set
-        elif self.d_rel > 0:
-          self._paddle_decel_active = False
-          v_cruise_kph = self.v_ego_kph_set
-          
-
-    if self._gas_pressed_count > self._gas_tok_timer:
-      if CS.aEgo < -0.5:
-        self._cruise_control(-1, 5.0, "Cruise off (gas pressed while braking)")
-      if self.v_ego_kph_set > v_cruise_kph and self.autoGasSyncSpeed:
-        v_cruise_kph = self.v_ego_kph_set
-
-    if self._gas_pressed_count == 1 or CS.vEgo < 0.1:
-      self._pause_auto_speed_up = False
-      if self._gas_pressed_count == 1 and CS.vEgo < 0.1:
-        self._cruise_control(-1, -1, "Cruise off (gasPressed)")
-    elif self._brake_pressed_count == 1:
-      self._pause_auto_speed_up = True
-
-    return self._auto_speed_up(v_cruise_kph)
-
-  def _prepare_brake_gas(self, CS, CC):
-    if CS.gasPressed:
-      self._paddle_decel_active = False
-      self._gas_pressed_count = max(1, self._gas_pressed_count + 1)
-      self._gas_pressed_count_last = self._gas_pressed_count
-      self.gas_tok = False
-      #if self._cruise_cancel_state and self._soft_hold_active == 2:
-      #  self._cruise_control(-1, -1, "Cruise off,softhold mode (gasPressed)")
-      self._soft_hold_active = 0
-    else:
-      self.gas_tok = True if 0 < self._gas_pressed_count < self._gas_tok_timer else False
-      self._gas_pressed_count = min(-1, self._gas_pressed_count - 1)
-      if self._gas_pressed_count < -1:
-        self._gas_pressed_count_last = 0
-        self.gas_tok = False
-
-    if CS.brakePressed:
-      self._cruise_ready = False
-      self._paddle_decel_active = False
-      self._brake_pressed_count = max(1, self._brake_pressed_count + 1)
-      if self._brake_pressed_count == 1 and self.enabled_last:
-        self._v_cruise_kph_at_brake = self.v_cruise_kph_last
-      self._soft_hold_count = self._soft_hold_count + 1 if CS.vEgo < 0.1 and CS.gearShifter == GearShifter.drive else 0
-      if self.autoCruiseControl == 0 or self.CP.pcmCruise:
-        self._soft_hold_active = 0
-      else:
-        self._soft_hold_active = 1 if self._soft_hold_count > 60 else 0
-    else:
-      self._soft_hold_count = 0
-      self._brake_pressed_count = min(-1, self._brake_pressed_count - 1)
+  def _nav_speed_raise(self, target):
+    limit, prior = self._nav_limit_kph, self._last_limit_for_raise
+    ceiling = limit * self._lead_speed_ceiling_ratio
+    if ceiling < 1.0:
+      return target
+    if not self._block_speed_raise and self._lead_speed_kph + 5 > target and target < ceiling and self._lead_distance_m < 60:
+      target = min(target + 5, ceiling)
+    elif self._limit_adjustment_ratio < 0 and limit != prior:
+      target = self._limit_based_speed(limit)
+    elif self._limit_adjustment_ratio > 0 and limit < prior:
+      ratio = self._limit_adjustment_ratio
+      target = min(target, limit * ratio + target * (1 - ratio))
+    self._last_limit_for_raise = limit
+    return target

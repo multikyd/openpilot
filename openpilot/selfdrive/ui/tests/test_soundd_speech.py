@@ -15,8 +15,8 @@ class TestSpeechPlayback(unittest.TestCase):
     return sound
 
   def test_short_events_finish_the_first_spoken_sentence(self):
-    for alert in (AudibleAlert.stopping, AudibleAlert.trafficSignGreen,
-                  AudibleAlert.trafficSignChanged, AudibleAlert.signalCoast):
+    for alert in (AudibleAlert.stopApproachCue, AudibleAlert.signalProceed,
+                  AudibleAlert.signalPhaseUpdate, AudibleAlert.signalCoast):
       with self.subTest(alert=alert):
         sound = self.sound()
         self.assertEqual(sound_list[alert][1], 1)
@@ -30,7 +30,7 @@ class TestSpeechPlayback(unittest.TestCase):
         self.assertEqual(sound.current_alert, AudibleAlert.none)
 
   def test_spoken_alert_does_not_loop_if_event_persists(self):
-    sound = self.sound();alert = AudibleAlert.stopping
+    sound = self.sound();alert = AudibleAlert.stopApproachCue
     sound.update_alert(alert)
     sound.get_sound_data(len(sound.loaded_sounds[alert]))
     sound.update_alert(alert)

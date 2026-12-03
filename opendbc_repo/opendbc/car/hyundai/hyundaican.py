@@ -117,6 +117,7 @@ def create_clu11(packer, frame, clu11, button, CP):
   return packer.make_can_msg("CLU11", bus, values)
 
 
+# KYD: include guidance level and lane-following state in the cluster display.
 def create_lfahda_mfc(packer, CC, blinking_signal):
   guidanceLevel = CC.hudControl.guidanceLevel
   values = {
@@ -126,24 +127,72 @@ def create_lfahda_mfc(packer, CC, blinking_signal):
     "HDA_Icon_State": 0 if guidanceLevel == 3 and blinking_signal else 2 if guidanceLevel >= 1 else 0,
     "HDA_VSetReq": 0, #set_speed_in_units if guidanceLevel >= 2 else 0,
     "HDA_USM" : 2,
-    "HDA_Icon_Wheel" : 1 if CC.latActive else 0,
+    "HDA_STEERING_ICON" : 1 if CC.latActive else 0,
     #"HDA_Chime" : 1 if CC.latActive else 0, # comment for K9 chime, 
   }
   return packer.make_can_msg("LFAHDA_MFC", 0, values)
 
+# KYD: both classic-CAN SCC paths use the same gap encoding and brake overrides.
+def _get_scc_object_gap(hud_control):
+  distance = hud_control.leadDistance
+  gap = 0 if distance == 0 else 2 if distance < 25 else 3 if distance < 40 else 4 if distance < 70 else 5
+  distance_status = 0 if gap == 0 else 2 if hud_control.leadRelSpeed < -0.2 else 1
+  return gap, distance_status
+
+
+def _get_scc_acc_modes(long_enabled, long_override, car_state):
+  if not long_enabled or car_state.brakeHoldActive:
+    return 0, 4
+  mode = 2 if long_override and not car_state.brakePressed else 1
+  return mode, mode
+
+
+def _scc_cluster_fields(hud, available, set_speed, counter, hold):
+  # KYD: both SCC paths report the same lead fields and cluster state.
+  lead_present = int(bool(hud.leadVisible))
+  return {
+    "MainMode_ACC": int(bool(available)),
+    "TauGapSet": hud.leadDistanceBars,
+    "VSetDis": set_speed,
+    "AliveCounterACC": counter,
+    "SCCInfoDisplay": 4 if hold else 0,
+    "ObjValid": lead_present,
+    "ACC_ObjStatus": lead_present,
+    "ACC_ObjLatPos": 0,
+    "ACC_ObjRelSpd": hud.leadRelSpeed,
+    "ACC_ObjDist": int(hud.leadDistance),
+    "DriverAlertDisplay": 0,
+  }
+
+
+def _scc_gap_and_comfort(profile, lower_jerk, mode, gap, trend):
+  return {
+    "ComfortBandUpper": profile.cb_upper,
+    "ComfortBandLower": profile.cb_lower,
+    "JerkUpperLimit": profile.jerk_u,
+    "JerkLowerLimit": lower_jerk,
+    "ACCMode": mode,
+    "ObjGap": gap,
+    "LEAD_DISTANCE_TREND": trend,
+  }
+
+
+def _pack_fca11(packer, fields):
+  preview = packer.make_can_msg("FCA11", 0, fields)
+  fields["CR_FCA_ChkSum"] = hyundai_checksum(preview[1][:7])
+  return packer.make_can_msg("FCA11", 0, fields)
+
+
+# KYD: retain factory fields on the camera path and let the packer generate the SCC12 checksum.
 def create_acc_commands_scc(packer, enabled, accel, jerk, idx, hud_control, set_speed, stopping, long_override, use_fca, CS, soft_hold_mode):
-  from opendbc.car.hyundai.carcontroller import HyundaiJerk
   cruise_available = CS.out.cruiseState.available
   if CS.paddle_button_prev > 0:
     cruise_available = False
-  soft_hold_active = CS.softHoldActive
-  soft_hold_info = soft_hold_active > 1 and enabled
-  #soft_hold_mode = 2 ## some cars can't enable while braking
-  long_enabled = enabled or (soft_hold_active > 0 and soft_hold_mode == 2)
-  stop_req = 1 if stopping or (soft_hold_active > 0 and soft_hold_mode == 2) else 0
-  d = hud_control.leadDistance
-  objGap = 0 if d == 0 else 2 if d < 25 else 3 if d < 40 else 4 if d < 70 else 5 
-  objGap2 = 0 if objGap == 0 else 2 if hud_control.leadRelSpeed < -0.2 else 1
+  soft_hold_enabled = CS.softHoldActive > 0 and soft_hold_mode == 2
+  soft_hold_info = CS.softHoldActive > 1 and enabled
+  long_enabled = enabled or soft_hold_enabled
+  stop_req = 1 if stopping or soft_hold_enabled else 0
+  object_gap, object_distance_status = _get_scc_object_gap(hud_control)
 
   if long_enabled:
     if jerk.kisa_cruise_mode == 1:
@@ -152,139 +201,62 @@ def create_acc_commands_scc(packer, enabled, accel, jerk, idx, hud_control, set_
     elif jerk.kisa_cruise_mode == 2:
       accel = jerk.kisa_cruise_accel
 
-  if long_enabled:
-    scc12_acc_mode = 2 if long_override else 1
-    scc14_acc_mode = 2 if long_override else 1
-    if CS.out.brakeHoldActive:
-      scc12_acc_mode = 0
-      scc14_acc_mode = 4
-    elif CS.out.brakePressed:
-      scc12_acc_mode = 1
-      scc14_acc_mode = 1
-  else:
-    scc12_acc_mode = 0
-    scc14_acc_mode = 4
-
-  warning_front = False
+  scc12_acc_mode, scc14_acc_mode = _get_scc_acc_modes(long_enabled, long_override, CS.out)
 
   commands = []
   if CS.scc11 is not None:
-    values = copy.copy(CS.scc11)
-    values["MainMode_ACC"] = 1 if cruise_available else 0
-    values["TauGapSet"] = hud_control.leadDistanceBars
-    values["VSetDis"] = set_speed if enabled else 0
-    values["AliveCounterACC"] = idx % 0x10
-    values["SCCInfoDisplay"] = 3 if warning_front else 4 if soft_hold_info else 0 if enabled else 0   #2: 크루즈 선택, 3: 전방상황주의, 4: 출발준비
-    values["ObjValid"] = 1 if hud_control.leadVisible else 0
-    values["ACC_ObjStatus"] = 1 if hud_control.leadVisible else 0
-    values["ACC_ObjLatPos"] = 0
-    values["ACC_ObjRelSpd"] = hud_control.leadRelSpeed
-    values["ACC_ObjDist"] = int(hud_control.leadDistance)
-    values["DriverAlertDisplay"] = 0
-    commands.append(packer.make_can_msg("SCC11", 0, values))
-    
+    cluster = copy.copy(CS.scc11)
+    cluster.update(_scc_cluster_fields(hud_control, cruise_available, set_speed if enabled else 0,
+                                       idx % 0x10, soft_hold_info))
+    commands.append(packer.make_can_msg("SCC11", 0, cluster))
+
   if CS.scc12 is not None:
     values = copy.copy(CS.scc12)
-    values["ACCMode"] = scc12_acc_mode #2 if enabled and long_override else 1 if long_enabled else 0
-    values["StopReq"] = stop_req
-    values["aReqRaw"] = accel
-    values["aReqValue"] = accel
-    values["ACCFailInfo"] = 0
-
-    #values["DESIRED_DIST"] = CS.out.vEgo * 1.0 + 4.0  # TF: 1.0 + STOPDISTANCE 4.0 m로 가정함.
-
-    values["CR_VSM_ChkSum"] = 0
+    values.update({
+      "ACCMode": scc12_acc_mode,
+      "StopReq": stop_req,
+      "aReqRaw": accel,
+      "aReqValue": accel,
+      "ACCFailInfo": 0,
+    })
+    values.pop("CR_VSM_ChkSum", None)
     values["CR_VSM_Alive"] = idx % 0xF
-    scc12_dat = packer.make_can_msg("SCC12", 0, values)[1]
-    values["CR_VSM_ChkSum"] = 0x10 - sum(sum(divmod(i, 16)) for i in scc12_dat) % 0x10
-
     commands.append(packer.make_can_msg("SCC12", 0, values))
 
   if CS.scc14 is not None:
-    values = copy.copy(CS.scc14)
-    values["ComfortBandUpper"] = jerk.cb_upper
-    values["ComfortBandLower"] = jerk.cb_lower
-    values["JerkUpperLimit"] = jerk.jerk_u
-    values["JerkLowerLimit"] = jerk.jerk_l if long_enabled else 0 # for KONA test
-    values["ACCMode"] = scc14_acc_mode #2 if enabled and long_override else 1 if long_enabled else 4 # stock will always be 4 instead of 0 after first disengage
-    values["ObjGap"] = objGap #2 if hud_control.leadVisible else 0 # 5: >30, m, 4: 25-30 m, 3: 20-25 m, 2: < 20 m, 0: no lead
-    values["ObjDistStat"] = objGap2
-    commands.append(packer.make_can_msg("SCC14", 0, values))
+    comfort = copy.copy(CS.scc14)
+    comfort.update(_scc_gap_and_comfort(jerk, jerk.jerk_l if long_enabled else 0,
+                                        scc14_acc_mode, object_gap, object_distance_status))
+    commands.append(packer.make_can_msg("SCC14", 0, comfort))
 
-  if CS.fca11 is not None and use_fca: # CASPER_EV의 경우 FCA11에서 fail이 간헐적 발생함.. 그냥막자.. 원인불명..
+  if CS.fca11 is not None and use_fca:
     values = copy.copy(CS.fca11)
     if values["FCA_Failinfo"] != 0:
       values["FCA_Status"] = 2
     values["FCA_Failinfo"] = 0
-    fca11_dat = packer.make_can_msg("FCA11", 0, values)[1]
-    values["CR_FCA_ChkSum"] = hyundai_checksum(fca11_dat[:7])
-    commands.append(packer.make_can_msg("FCA11", 0, values))
-  # Only send FCA11 on cars where it exists on the bus
-  if False: #use_fca:
-    # note that some vehicles most likely have an alternate checksum/counter definition
-    # https://github.com/commaai/opendbc/commit/9ddcdb22c4929baf310295e832668e6e7fcfa602
-    fca11_values = {
-      "CR_FCA_Alive": idx % 0xF,
-      "PAINT1_Status": 1,
-      "FCA_DrvSetStatus": 1,
-      "FCA_Status": 1,  # AEB disabled
-    }
-    fca11_dat = packer.make_can_msg("FCA11", 0, fca11_values)[1]
-    fca11_values["CR_FCA_ChkSum"] = hyundai_checksum(fca11_dat[:7])
-    commands.append(packer.make_can_msg("FCA11", 0, fca11_values))
+    commands.append(_pack_fca11(packer, values))
 
   return commands
 
 def create_acc_opt_copy(CS, packer):
-  values = copy.copy(CS.scc13)
-  if values["NEW_SIGNAL_1"]  == 255:
-    values["NEW_SIGNAL_1"]  = 218
-    values["NEW_SIGNAL_2"]  = 0
+  # KYD: forward the captured SCC13 payload unchanged.
   return packer.make_can_msg("SCC13", 0, CS.scc13)
 
 def create_acc_commands(packer, enabled, accel, jerk, idx, hud_control, set_speed, stopping, long_override, use_fca, CP, CS, soft_hold_mode):
-  from opendbc.car.hyundai.carcontroller import HyundaiJerk
   cruise_available = CS.out.cruiseState.available
-  soft_hold_active = CS.softHoldActive
-  soft_hold_info = soft_hold_active > 1 and enabled
-  #soft_hold_mode = 2 ## some cars can't enable while braking
-  long_enabled = enabled or (soft_hold_active > 0 and soft_hold_mode == 2)
-  stop_req = 1 if stopping or (soft_hold_active > 0 and soft_hold_mode == 2) else 0
-  d = hud_control.leadDistance
-  objGap = 0 if d == 0 else 2 if d < 25 else 3 if d < 40 else 4 if d < 70 else 5 
-  objGap2 = 0 if objGap == 0 else 2 if hud_control.leadRelSpeed < -0.2 else 1
+  soft_hold_enabled = CS.softHoldActive > 0 and soft_hold_mode == 2
+  soft_hold_info = CS.softHoldActive > 1 and enabled
+  long_enabled = enabled or soft_hold_enabled
+  stop_req = 1 if stopping or soft_hold_enabled else 0
+  object_gap, object_distance_status = _get_scc_object_gap(hud_control)
 
-  if long_enabled:
-    scc12_acc_mode = 2 if long_override else 1
-    scc14_acc_mode = 2 if long_override else 1
-    if CS.out.brakeHoldActive:
-      scc12_acc_mode = 0
-      scc14_acc_mode = 4
-    elif CS.out.brakePressed:
-      scc12_acc_mode = 1
-      scc14_acc_mode = 1
-  else:
-    scc12_acc_mode = 0
-    scc14_acc_mode = 4
-
-  warning_front = False
+  scc12_acc_mode, scc14_acc_mode = _get_scc_acc_modes(long_enabled, long_override, CS.out)
 
   commands = []
 
-  scc11_values = {
-    "MainMode_ACC": 1 if cruise_available else 0,
-    "TauGapSet": hud_control.leadDistanceBars,
-    "VSetDis": set_speed if enabled else 0,
-    "AliveCounterACC": idx % 0x10,
-    "SCCInfoDisplay": 3 if warning_front else 4 if soft_hold_info else 0 if enabled else 0,   
-    "ObjValid": 1 if hud_control.leadVisible else 0, # close lead makes controls tighter
-    "ACC_ObjStatus": 1 if hud_control.leadVisible else 0, # close lead makes controls tighter
-    "ACC_ObjLatPos": 0,
-    "ACC_ObjRelSpd": hud_control.leadRelSpeed,
-    "ACC_ObjDist": int(hud_control.leadDistance), # close lead makes controls tighter
-    "DriverAlertDisplay": 0,
-    }
-  commands.append(packer.make_can_msg("SCC11", 0, scc11_values))
+  cluster = _scc_cluster_fields(hud_control, cruise_available, set_speed if enabled else 0,
+                                idx % 0x10, soft_hold_info)
+  commands.append(packer.make_can_msg("SCC11", 0, cluster))
 
   scc12_values = {
     "ACCMode": scc12_acc_mode,
@@ -301,21 +273,10 @@ def create_acc_commands(packer, enabled, accel, jerk, idx, hud_control, set_spee
     scc12_values["CF_VSM_ConfMode"] = 1
     scc12_values["AEB_Status"] = 1  # AEB disabled
 
-  scc12_dat = packer.make_can_msg("SCC12", 0, scc12_values)[1]
-  scc12_values["CR_VSM_ChkSum"] = 0x10 - sum(sum(divmod(i, 16)) for i in scc12_dat) % 0x10
-
   commands.append(packer.make_can_msg("SCC12", 0, scc12_values))
 
-  scc14_values = {
-    "ComfortBandUpper": jerk.cb_upper, # stock usually is 0 but sometimes uses higher values
-    "ComfortBandLower": jerk.cb_lower, # stock usually is 0 but sometimes uses higher values
-    "JerkUpperLimit": jerk.jerk_u, # stock usually is 1.0 but sometimes uses higher values
-    "JerkLowerLimit": jerk.jerk_l, # stock usually is 0.5 but sometimes uses higher values
-    "ACCMode": scc14_acc_mode, # if enabled and long_override else 1 if enabled else 4, # stock will always be 4 instead of 0 after first disengage
-    "ObjGap": objGap, #2 if hud_control.leadVisible else 0, # 5: >30, m, 4: 25-30 m, 3: 20-25 m, 2: < 20 m, 0: no lead
-    "ObjDistStat": objGap2,
-  }
-  commands.append(packer.make_can_msg("SCC14", 0, scc14_values))
+  comfort = _scc_gap_and_comfort(jerk, jerk.jerk_l, scc14_acc_mode, object_gap, object_distance_status)
+  commands.append(packer.make_can_msg("SCC14", 0, comfort))
 
   # Only send FCA11 on cars where it exists on the bus
   # On Camera SCC cars, FCA11 is not disabled, so we forward stock FCA11 back to the car forward hooks
@@ -328,9 +289,7 @@ def create_acc_commands(packer, enabled, accel, jerk, idx, hud_control, set_spee
       "FCA_DrvSetStatus": 1,
       "FCA_Status": 1,  # AEB disabled
     }
-    fca11_dat = packer.make_can_msg("FCA11", 0, fca11_values)[1]
-    fca11_values["CR_FCA_ChkSum"] = hyundai_checksum(fca11_dat[:7])
-    commands.append(packer.make_can_msg("FCA11", 0, fca11_values))
+    commands.append(_pack_fca11(packer, fca11_values))
 
   return commands
 
@@ -364,23 +323,27 @@ def create_frt_radar_opt(packer):
   return packer.make_can_msg("FRT_RADAR11", 0, frt_radar11_values)
 
 def create_clu11_button(packer, frame, clu11, button, CP):
-  values = clu11
-  values["CF_Clu_CruiseSwState"] = button
-  #values["CF_Clu_AliveCnt1"] = frame % 0x10
-  values["CF_Clu_AliveCnt1"] = (values["CF_Clu_AliveCnt1"] + 1) % 0x10
-  # send buttons to camera on camera-scc based cars
-  bus = 2 if CP.flags & HyundaiFlags.CAMERA_SCC else 0
-  return packer.make_can_msg("CLU11", bus, values)
+  # KYD: advance the captured cluster counter on each synthetic press.
+  output_bus = 2 if CP.flags & HyundaiFlags.CAMERA_SCC else 0
+  counter = (clu11["CF_Clu_AliveCnt1"] + 1) % 16
+  clu11.update(CF_Clu_CruiseSwState=button, CF_Clu_AliveCnt1=counter)
+  return packer.make_can_msg("CLU11", output_bus, clu11)
+
 
 def create_mdps12(packer, frame, mdps12):
-  values = mdps12
-  values["CF_Mdps_ToiActive"] = 0
-  values["CF_Mdps_ToiUnavail"] = 1
-  values["CF_Mdps_MsgCount2"] = frame % 0x100
-  values["CF_Mdps_Chksum2"] = 0
+  # KYD: selected classic-CAN platforms need the MDPS12 status on bus 2.
+  mdps12.update(CF_Mdps_ToiActive=0, CF_Mdps_ToiUnavail=1,
+                CF_Mdps_MsgCount2=frame % 256, CF_Mdps_Chksum2=0)
+  _, payload, _ = packer.make_can_msg("MDPS12", 2, mdps12)
+  mdps12["CF_Mdps_Chksum2"] = sum(payload) & 0xFF
+  return packer.make_can_msg("MDPS12", 2, mdps12)
 
-  dat = packer.make_can_msg("MDPS12", 2, values)[1]
-  checksum = sum(dat) % 256
-  values["CF_Mdps_Chksum2"] = checksum
 
-  return packer.make_can_msg("MDPS12", 2, values)
+def hyundai_can_checksum(address: int, sig, d: bytearray) -> int:
+  if address == 0x386:
+    checksum = sum((b & (0x3F if i % 2 else 0xFF)).bit_count() for i, b in enumerate(d)) ^ 9
+    return (checksum >> (2 if sig.name.endswith("_MSB") else 0)) & 0x3
+
+  if address == 0x394:
+    d = d[:7]
+  return (sig.get_raw_value(d) - sum((b >> 4) + (b & 0xF) for b in d)) & 0xF

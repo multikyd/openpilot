@@ -13,6 +13,7 @@ from openpilot.common.realtime import config_realtime_process
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.locationd.helpers import rotate_std
+# KYD: Keep the camera_odometry_validity helper when merging upstream.
 from openpilot.selfdrive.locationd.camera_odometry_validity import LocationCameraOdometryValidity
 from openpilot.selfdrive.locationd.models.pose_kf import PoseKalman, States
 from openpilot.selfdrive.locationd.models.constants import ObservationKind, GENERATED_DIR
@@ -279,6 +280,7 @@ def main():
   estimator = LocationEstimator(DEBUG)
 
   filter_initialized = False
+  # KYD: Track camera validity grace and report changes in input health.
   last_input_health = None
   camera_validity = LocationCameraOdometryValidity()
   critical_services = ["accelerometer", "gyroscope", "cameraOdometry"]
@@ -301,6 +303,7 @@ def main():
 
     acc_msgs, gyro_msgs = (messaging.drain_sock(sock) for sock in sensor_sockets)
 
+    # KYD: Only a valid camera pose accepted by the estimator can seed a grace window.
     camera_accepted = False
     if filter_initialized:
       msgs = []
@@ -317,6 +320,7 @@ def main():
         if valid:
           t = log_mono_time * 1e-9
           res = estimator.handle_log(t, which, msg)
+          # KYD: Record estimator acceptance separately from the message validity flag.
           if which == "cameraOdometry":
             camera_accepted = res == HandleLogResult.SUCCESS
           if which not in critical_services:
@@ -335,6 +339,7 @@ def main():
 
     if sm.updated["cameraOdometry"]:
       critical_service_inputs_valid = all(observation_input_invalid[s] < input_invalid_threshold[s] for s in critical_services)
+      # KYD: Allow short camera gaps for inputsOK only when other inputs are healthy; never fuse invalid poses.
       other_inputs_valid = all(valid for service, valid in sm.valid.items() if service != "cameraOdometry")
       sensors_valid = sensor_all_checks(acc_msgs, gyro_msgs, sensor_valid, sensor_recv_time, sensor_alive, SIMULATION)
       camera = sm["cameraOdometry"]
@@ -348,6 +353,7 @@ def main():
         cloudlog.event("locationd_camera_grace", active=camera_validity.holding,
                        frame_id=int(camera.frameId), max_gap_s=camera_validity.MAX_GAP)
       inputs_valid = other_inputs_valid and camera_valid and critical_service_inputs_valid
+      # KYD: Log input health transitions with the camera frame and age for Temporary Error diagnosis.
       health = (inputs_valid, sensors_valid, camera_valid, other_inputs_valid, critical_service_inputs_valid)
       if health != last_input_health:
         if last_input_health is not None or not all(health):

@@ -74,6 +74,9 @@ static bool steer_torque_cmd_checks(int desired_torque, bool steer_req, const To
   bool violation = false;
   uint32_t ts = safety_ts;
 
+  // KYD: Review before merging. This shared torque path sets AOL unconditionally,
+  // so controls_allowed alone does not lock out nonzero torque.
+  // Also mirrors an enabled controls state into acc_main_on.
   bool aol_allowed = true;
   if (safety.controls_allowed) safety.acc_main_on = safety.controls_allowed;
   if (safety.controls_allowed || aol_allowed) {
@@ -111,6 +114,7 @@ static bool steer_torque_cmd_checks(int desired_torque, bool steer_req, const To
   }
 
   bool torque_requested = desired_torque != 0;
+  // KYD: The torque gate includes AOL, so verify the disengaged behavior when porting.
   if (!(safety.controls_allowed || aol_allowed) && torque_requested) {
     violation = true;
   }
@@ -153,6 +157,7 @@ static bool steer_torque_cmd_checks(int desired_torque, bool steer_req, const To
   }
 
   // reset to 0 if either controls is not allowed or there's a violation
+  // KYD: Torque history reset follows the same AOL condition as the gate above.
   if (violation || !(safety.controls_allowed || aol_allowed)) {
     safety.valid_steer_req_count = 0;
     safety.invalid_steer_req_count = 0;
@@ -238,6 +243,8 @@ static bool steer_angle_cmd_common_checks(bool limit_violation, int desired_angl
 static bool steer_angle_cmd_checks(int desired_angle, bool steer_control_enabled, const AngleSteeringLimits limits) {
   bool violation = false;
 
+  // KYD: Apply the AOL condition to angle-rate checks. The shared angle check still
+  // rejects active steering when controls_allowed is false.
   bool aol_allowed = true;
   if (safety.controls_allowed) safety.acc_main_on = safety.controls_allowed;
   if ((safety.controls_allowed || aol_allowed) && steer_control_enabled) {
@@ -258,6 +265,7 @@ static bool steer_angle_cmd_checks(int desired_angle, bool steer_control_enabled
     violation = safety_max_limit_check(desired_angle, highest_desired_angle, lowest_desired_angle);
   }
 
+  // KYD: This additional check is inactive while AOL is hard-coded to true.
   violation |= !(safety.controls_allowed || aol_allowed);
 
   return steer_angle_cmd_common_checks(violation, desired_angle, steer_control_enabled, limits.max_angle);

@@ -117,7 +117,7 @@ class TestCornerInterface(unittest.TestCase):
              deduplicate_corner_candidates=identity.deduplicate_corner_candidates,
              CORNER_OBJECT_235_START_ADDR=0x235,CORNER_OBJECT_235_MSG_COUNT=20,CORNER_OBJECT_235_TRACK_ID_OFFSET=200)
     cls=load_methods(ROOT/'opendbc_repo/opendbc/car/hyundai/radar_interface.py','RadarInterface',
-                     {'_update_corner_objects','_clear_point','_clear_corner_objects'},env)
+                     {'_update_corner_objects','_reset_radar_slot','_clear_corner_objects'},env)
     self.r=cls();self.r.v_ego=20.;self.r.pts={i:N(trackId=i,measured=False) for i in range(200,220)}
     self.r.corner_object_ids=identity.CornerObjectTrackIdManager()
     self.r.rcp_corner_objects=N(_last_update_nanos=1_000_000_000,ts_nanos={},vl={})
@@ -149,7 +149,7 @@ class TestCornerInterface(unittest.TestCase):
 
   def test_real_acceleration_filter_survives_slot_handoff(self):
     env=dict(np=np,FirstOrderFilter=FirstOrderFilter)
-    cls=load_methods(ROOT/'opendbc_repo/opendbc/car/interfaces.py','MyTrack',{'__init__','init_point','update'},env)
+    cls=load_methods(ROOT/'opendbc_repo/opendbc/car/interfaces.py','RadarTrackFilter',{'__init__','init_point','update','_filter_measurement'},env)
     filters={}
     for i in range(12):
       p=self.r.rcp_corner_objects;p.ts_nanos.clear();p._last_update_nanos=1_000_000_000+i*50_000_000
@@ -181,8 +181,9 @@ class TestCornerDbcGenerator(unittest.TestCase):
   def test_startup_rejects_missing_identity_in_any_slot(self):
     path=ROOT/'opendbc_repo/opendbc/car/hyundai/radar_interface.py'
     tree=ast.parse(path.read_text(encoding='utf8'))
-    node=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='get_corner_object_can_parser')
-    function=ast.Module(body=[node],type_ignores=[])
+    parser_functions = {"_create_corner_parser", "get_corner_object_can_parser"}
+    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in parser_functions]
+    function = ast.Module(body=nodes, type_ignores=[])
     names=[f'CORNER_RADAR_235_OBJECTS_{addr:x}' for addr in range(0x235,0x249)]
     required={'OBJ_OBJECT_ID','OBJ_AGE','OBJ_QUAL_LEVEL','OBJ_REL_POS_X','OBJ_REL_POS_Y','OBJ_REL_VEL_X','OBJ_REL_VEL_Y','OBJ_REL_ACCEL_X'}
     for missing in (None,'OBJ_OBJECT_ID','OBJ_AGE'):
@@ -190,7 +191,7 @@ class TestCornerDbcGenerator(unittest.TestCase):
       if missing:del parser.vl[names[-1]][missing]
       env=dict(CORNER_OBJECT_235_DBC='test',CORNER_OBJECT_235_START_ADDR=0x235,CORNER_OBJECT_235_MSG_COUNT=20,
                HyundaiFlags=N(CANFD=1),DBC_PATH='.',os=N(path=N(join=lambda *args:'test',exists=lambda p:True)),
-               CanBus=lambda cp:N(ACAN=1),CANParser=lambda *args:parser,print=lambda *args:None)
+               CanBus=lambda cp:N(ACAN=1),CANParser=lambda *args:parser, carlog=N(warning=lambda *args:None))
       exec(compile(function,str(path),'exec'),env)
       result=env['get_corner_object_can_parser'](N(flags=1),True)
       self.assertIs(result,parser if missing is None else None)

@@ -14,7 +14,7 @@ from openpilot.common.swaglog import cloudlog
 
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.vehicle_model import VehicleModel
-from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, get_lag_adjusted_curvature
+from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, get_lag_adjusted_curvature, smooth_value
 from openpilot.selfdrive.controls.lib.close_lead_mode import CloseLeadModelMode
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.selfdrive.controls.lib.model_lane_guard import ModelLaneGuard, LanePositionGuard
@@ -211,35 +211,10 @@ class Controls:
              all(0. <= mode_now-self.sm.logMonoTime[name]*1e-9 <= .2
                  for name in ('carState', 'radarState', 'modelV2'))),
       enabled=(CC.latActive and model_v2.meta.laneChangeState == LaneChangeState.off))
-    if lat_plan.useLaneLines and not close_lead_model:
-      buffer = 5.0  # 속도 버퍼 (±5.0)
-      HOLD_FRAMES = 50  # 약 0.5초 유지 (100Hz 기준: 50프레임)
-
-      # 1. 속도 조건 판단 (현재 모드 상태에 따른 히스테리시스)
-      if getattr(self, 'lanefull_mode_enabled', False):
-        target_request = (v_turn > (self.use_lane_line_curve_speed - buffer))
-      else:
-        target_request = (v_turn > (self.use_lane_line_curve_speed + buffer))
-
-      # 2. 시간 지연(Timer) 판정: 조건 변화 후 0.5초 동안 유지되어야만 최종 전환
-      if target_request != getattr(self, 'lanefull_mode_enabled', False):
-        self.lanefull_timer = getattr(self, 'lanefull_timer', 0) + 1
-        if self.lanefull_timer >= HOLD_FRAMES:
-          self.lanefull_mode_enabled = target_request
-          self.lanefull_timer = 0
-      else:
-        self.lanefull_timer = 0
-    else:
-      # 차선 유실 시 시간 지연 없이 즉시 안전하게 해제
-      self.lanefull_mode_enabled = False
-      self.lanefull_timer = 0
+    self._update_lane_line_mode(lat_plan.useLaneLines and not close_lead_model, v_turn)
 
     steer_actuator_delay = self.sm['lateralDelay'].lateralDelay if self.steer_actuator_delay == 0.0 else self.steer_actuator_delay
     
-    def smooth_value(val, prev_val, tau):
-      alpha = 1 - np.exp(-DT_CTRL / tau) if tau > 0 else 1
-      return alpha * val + (1 - alpha) * prev_val
-
     effective_lat_smoothing = self.lat_smooth_seconds
     model_lane_guard_used = False
     position_guard_used = False
@@ -311,7 +286,7 @@ class Controls:
                            0. <= guard_now-self.sm.logMonoTime['carState'] * 1e-9 <= .1 and
                            0. <= guard_now-self.sm.logMonoTime['modelV2'] * 1e-9 <= .15)
       new_desired_curvature = smooth_value(guarded_curvature, self.desired_curvature,
-                                            0.06 if lane_change_entry else 0.1)
+                                            0.06 if lane_change_entry else 0.1, dt=DT_CTRL)
 
     if not position_guard_used:
       self.lane_position_guard.reset()
@@ -342,6 +317,25 @@ class Controls:
         setattr(actuators, p, 0.0)
 
     return CC, lac_log
+
+  def _update_lane_line_mode(self, available, turn_speed):
+    # KYD: hold a speed-based mode change for 50 ticks and exit immediately if lane data is lost.
+    if not available:
+      self.lanefull_mode_enabled = False
+      self.lanefull_timer = 0
+      return
+
+    enabled = getattr(self, "lanefull_mode_enabled", False)
+    threshold = self.use_lane_line_curve_speed - 5.0 if enabled else self.use_lane_line_curve_speed + 5.0
+    request = turn_speed > threshold
+    if request == enabled:
+      self.lanefull_timer = 0
+      return
+
+    self.lanefull_timer = getattr(self, "lanefull_timer", 0) + 1
+    if self.lanefull_timer >= 50:
+      self.lanefull_mode_enabled = request
+      self.lanefull_timer = 0
 
   def publish(self, CC, lac_log):
     CS = self.sm['carState']

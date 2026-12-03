@@ -97,6 +97,7 @@ def fill_model_msg(msg: capnp._DynamicStructBuilder, net_output_data: dict[str, 
   # action
   modelV2.action = action
 
+  # KYD
   # times at X_IDXS according to model plan
   LINE_T_IDXS = [np.nan] * ModelConstants.IDX_N
   LINE_T_IDXS[0] = 0.0

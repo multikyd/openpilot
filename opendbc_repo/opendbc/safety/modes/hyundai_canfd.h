@@ -257,20 +257,18 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
     }
   }
 
-#if 0
   // cruise buttons check
-  if (msg->addr == 0x1cfU) {
-    uint8_t button = msg->data[2] & 0x7U;
-    bool is_cancel = (button == HYUNDAI_BTN_CANCEL);
-    bool is_resume = (button == HYUNDAI_BTN_RESUME);
-    bool is_set = (button == HYUNDAI_BTN_SET);
+  // if (msg->addr == 0x1cfU) {
+  //   uint8_t button = msg->data[2] & 0x7U;
+  //   bool is_cancel = (button == HYUNDAI_BTN_CANCEL);
+  //   bool is_resume = (button == HYUNDAI_BTN_RESUME);
+  //   bool is_set = (button == HYUNDAI_BTN_SET);
 
-    bool allowed = (is_cancel && safety.cruise_engaged_prev) || (is_resume && safety.controls_allowed) || (is_set && safety.controls_allowed);
-    if (!allowed) {
-      tx = false;
-    }
-  }
-#endif
+  //   bool allowed = (is_cancel && safety.cruise_engaged_prev) || (is_resume && safety.controls_allowed) || (is_set && safety.controls_allowed);
+  //   if (!allowed) {
+  //     tx = false;
+  //   }
+  // }
 
   // UDS: only tester present ("\x02\x3E\x80\x00\x00\x00\x00\x00") allowed on diagnostics address
   if ((safety_setup.hyundai_canfd_lka_steer_msg && (msg->addr == 0x730U)) || (!safety_setup.hyundai_camera_scc && (msg->addr == 0x7D0U))) {
@@ -290,7 +288,6 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
       int cruise_status = ((msg->data[8] >> 4) & 0x7U);
       bool cruise_engaged = (cruise_status == 1) || (cruise_status == 2) || (cruise_status == 4);
       if (cruise_engaged) {
-        if (!safety.controls_allowed) print("automatic controls_allowed enabled....\n");
         safety.controls_allowed = true;
       }
       violation |= longitudinal_accel_checks(desired_accel_raw, HYUNDAI_LONG_LIMITS);
@@ -299,7 +296,6 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
       // only used to cancel on here
       if ((desired_accel_raw != 0) || (desired_accel_val != 0)) {
         violation = true;
-        print("no long violation\n");
       }
     }
 
@@ -378,7 +374,7 @@ static safety_config hyundai_canfd_init(uint16_t param) {
     {0x1E0, 0, 16, .check_relay = true},   // LFAHDA_CLUSTER
     {0x1A0, 0, 32, .check_relay = true},   // SCC_CONTROL
     {0x160, 0, 16, .check_relay = true},   // ADRV_0x160
-    {0x161, 0, 32, .check_relay = true},   // ADRV_0x161
+    {0x161, 0, 32, .check_relay = true},   // CCNC_0x161
     {0x162, 0, 32, .check_relay = true},   // ADRV_0x162
 
     {0x1EA, 0, 32, .check_relay = true},   // ADRV_0x1EA
@@ -390,7 +386,7 @@ static safety_config hyundai_canfd_init(uint16_t param) {
     // {0x110, 1, 32, .check_relay = false},  // LKAS_ALT
     {0xCB,  0, 24, .check_relay = true},   // LFA_ALT
 
-    {0x1BA, 0, 24, .check_relay = false},  // BLINDSPOTS_REAR_CORNERS
+    {0x1BA, 0, 24, .check_relay = false},  // ADAS_CMD_50_50ms
     {0x1E5, 0, 16, .check_relay = false},  // BLINDSPOTS_FRONT_CORNER_1
 
     {0xEA,  2, 24, .check_relay = true},  // MDPS

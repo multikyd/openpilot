@@ -1,7 +1,7 @@
 import copy
 import numpy as np
 from opendbc.car import CanBusBase
-from opendbc.car.crc import CRC16_XMODEM
+from opendbc.car.crc import CRC8H2F, CRC16_XMODEM, mk_crc8_fun
 from opendbc.car.hyundai.values import HyundaiFlags, HyundaiExtFlags
 from openpilot.common.params import Params
 from opendbc.car.common.conversions import Conversions as CV
@@ -12,19 +12,9 @@ LaneChangeDirection = log.LaneChangeDirection
 TurnDirection = log.Desire
 
 
-def hyundai_crc8(data: bytes) -> int:
-  poly = 0x2F
-  crc = 0xFF
+# KYD: use the shared 0x2F CRC table with register init and xor-out both 0xFF.
+hyundai_crc8 = mk_crc8_fun(CRC8H2F, init_crc=0, xor_out=0xFF)
 
-  for byte in data:
-    crc ^= byte
-    for _ in range(8):
-      if crc & 0x80:
-        crc = ((crc << 1) ^ poly) & 0xFF
-      else:
-        crc = (crc << 1) & 0xFF
-
-  return crc ^ 0xFF
 
 class CanBus(CanBusBase):
   def __init__(self, CP, fingerprint=None, lka_steering=None) -> None:
@@ -37,7 +27,7 @@ class CanBus(CanBusBase):
     # have a different harness than the LFA steering variants in order to split
     # a different bus, since the steering is done by different ECUs.
     self._a, self._e = 1, 0
-    if lka_steering and Params().get("HyundaiCameraCruiseMode") == 0:  #배선개조는 무조건 Bus0가 ECAN임.
+    if lka_steering and Params().get("HyundaiCameraCruiseMode") == 0:
       self._a, self._e = 0, 1
 
     self._a += self.offset
@@ -56,13 +46,12 @@ class CanBus(CanBusBase):
   def CAM(self):
     return self._cam
 
-# CAN LIST (CAM)  - 롱컨개조시... ADAS + CAM
 # 160: ADRV_0x160
 # 1da: ADRV_0x1da
 # 1ea: ADRV_0x1ea
 # 200: ADRV_0x200
 # 345: ADRV_0x345
-# 1fa: CLUSTER_SPEED_LIMIT
+# 1fa: FR_CMR_02_100ms
 # 12a: LFA
 # 1e0: LFAHDA_CLUSTER
 # 11a:
@@ -86,79 +75,74 @@ class CanBus(CanBusBase):
 
 
 
+def _pack_camera_mdps(packer, bus, state, angle_control, hands_on_window):
+  fields = copy.copy(state.mdps_info)
+  if angle_control:
+    if state.lfa_alt_info is not None:
+      fields["ANGLE_ASSIST_STATUS"] = state.lfa_alt_info["ANGLE_CONTROL_STATE"]
+  elif state.lfa_info is not None:
+    fields["LANE_ASSIST_STATE"] = int(state.lfa_info["STEER_REQUESTED"] == 1)
+  if hands_on_window:
+    fields["MDPS_StrTqSnsrVal"] += 220
+  return packer.make_can_msg("MDPS", bus, fields)
+
+
+def _pack_camera_hands_on(packer, bus, captured, hands_on_window):
+  # KYD: refresh the touch-sensor CRC when overriding fields in the captured frame.
+  fields = copy.copy(captured)
+  if hands_on_window:
+    fields.update(HANDS_ON_CODE=3, TOUCH_SENSOR_A=50, TOUCH_SENSOR_B=50, TOUCH_CRC8_RAW=0)
+    preview = packer.make_can_msg("HOD_FD_01_100ms", 0, fields)
+    fields["TOUCH_CRC8_RAW"] = hyundai_crc8(preview[1][1:8])
+  return packer.make_can_msg("HOD_FD_01_100ms", bus, fields)
+
+
+# KYD: camera-SCC platforms can use torque or angle steering messages.
 def create_steering_messages_camera_scc(frame, packer, CP, CAN, CC, lat_active, apply_steer, CS, apply_angle, max_torque, angle_control):
 
-  emergency_steering = False
-  if CS.adrv_info_161 is not None:
-    values = copy.copy(CS.adrv_info_161)
-    emergency_steering = values["ALERTS_1"] in [11, 12, 13, 14, 15, 21, 22, 23, 24, 25, 26]
-
-
-  ret = []
-  values = copy.copy(CS.mdps_info)
-  if angle_control:
-    if CS.lfa_alt_info is not None:
-      values["LFA2_ACTIVE"] = CS.lfa_alt_info["LKAS_ANGLE_ACTIVE"]
-  else:
-    if CS.lfa_info is not None:
-      values["LKA_ACTIVE"] = 1 if CS.lfa_info["STEER_REQ"] == 1 else 0
-
-  if frame % 1000 < 40:
-    values["STEERING_COL_TORQUE"] += 220
-  ret.append(packer.make_can_msg("MDPS", CAN.CAM, values))
-
-  if frame % 10 == 0:
-    if CS.steer_touch_info is not None:
-      values = copy.copy(CS.steer_touch_info)
-      if frame % 1000 < 40:
-        values["TOUCH_DETECT"] = 3
-        values["TOUCH1"] = 50
-        values["TOUCH2"] = 50
-        values["CHECKSUM_"] = 0
-        dat = packer.make_can_msg("STEER_TOUCH_2AF", 0, values)[1]
-        values["CHECKSUM_"] = hyundai_crc8(dat[1:8])
-
-      ret.append(packer.make_can_msg("STEER_TOUCH_2AF", CAN.CAM, values))
+  emergency_steering = CS.adrv_info_161 is not None and CS.adrv_info_161["ALERTS_1"] in (
+    11, 12, 13, 14, 15, 21, 22, 23, 24, 25, 26)
+  hands_on_window = frame % 1000 < 40
+  ret = [_pack_camera_mdps(packer, CAN.CAM, CS, angle_control, hands_on_window)]
+  if frame % 10 == 0 and CS.steer_touch_info is not None:
+    ret.append(_pack_camera_hands_on(packer, CAN.CAM, CS.steer_touch_info, hands_on_window))
 
   if angle_control:
     if emergency_steering:
       values = copy.copy(CS.lfa_alt_info)
     else:
       values = {} #CS.lfa_alt_info
-      values["LKAS_ANGLE_ACTIVE"] = 2 if CC.latActive else 1
-      values["LKAS_ANGLE_CMD"] = -apply_angle
-      values["LKAS_ANGLE_MAX_TORQUE"] = max_torque if CC.latActive else 0
+      values["ANGLE_CONTROL_STATE"] = 2 if CC.latActive else 1
+      values["STEER_ANGLE_REQUEST"] = -apply_angle
+      values["ANGLE_TORQUE_LIMIT"] = max_torque if CC.latActive else 0
     ret.append(packer.make_can_msg("LFA_ALT", CAN.ECAN, values))
 
     values = copy.copy(CS.lfa_info)
     if not emergency_steering:
-      values["LKA_MODE"] = 0
-      values["LKA_ICON"] = 2 if CC.latActive else 1
-      values["TORQUE_REQUEST"] = -1024  # apply_steer,
-      values["VALUE63"] = 0 # LKA_ASSIST
-      values["STEER_REQ"] = 0  # 1 if lat_active else 0,
-      values["HAS_LANE_SAFETY"] = 0  # hide LKAS settings
-      values["LKA_ACTIVE"] = 3 if CC.latActive else 0  # this changes sometimes, 3 seems to indicate engaged
-      values["VALUE64"] = 0  #STEER_MODE, NEW_SIGNAL_2
-      values["LKAS_ANGLE_CMD"] = -25.6 #-apply_angle,
-      values["LKAS_ANGLE_ACTIVE"] = 0 #2 if lat_active else 1,
-      values["LKAS_ANGLE_MAX_TORQUE"] = 0 #max_torque if lat_active else 0,
-      values["NEW_SIGNAL_1"] = 10
+      values["LKA_OptUsmSta"] = 0
+      values["LANE_ASSIST_INDICATOR"] = 2 if CC.latActive else 1
+      values["StrTqReqVal"] = -1024  # apply_steer,
+      values["LKA_SysWrn"] = 0 # LKA_ASSIST
+      values["STEER_REQUESTED"] = 0  # 1 if lat_active else 0,
+      values["LANE_SAFETY_MENU"] = 0  # hide LKAS settings
+      values["LANE_ASSIST_STATE"] = 3 if CC.latActive else 0  # this changes sometimes, 3 seems to indicate engaged
+      values["STEERING_BYTE_8"] = 0  #STEER_MODE, NEW_SIGNAL_2
+      values["STEER_ANGLE_REQUEST"] = -25.6 #-apply_angle,
+      values["ANGLE_CONTROL_STATE"] = 0 #2 if lat_active else 1,
+      values["ANGLE_TORQUE_LIMIT"] = 0 #max_torque if lat_active else 0,
+      values["RAW_BIT_75_WIDTH_4"] = 10
 
   else:
-    values = {}
-    values["LKA_MODE"] = 2
-    values["LKA_ICON"] = 2 if lat_active else 1
-    values["TORQUE_REQUEST"] = apply_steer
-    values["STEER_REQ"] = 1 if lat_active else 0
-    values["VALUE64"] = 0  # STEER_MODE, NEW_SIGNAL_2
-    values["HAS_LANE_SAFETY"] = 0
-    values["LKA_ACTIVE"] = 0 # NEW_SIGNAL_1
-
-    values["DampingGain"] = 0 if lat_active else 100  
-    #values["VALUE63"] = 0
-
-    #values["VALUE82_SET256"] = 0
+    values = {
+      "LKA_OptUsmSta": 2,
+      "LANE_ASSIST_INDICATOR": 2 if lat_active else 1,
+      "StrTqReqVal": apply_steer,
+      "STEER_REQUESTED": int(bool(lat_active)),
+      "STEERING_BYTE_8": 0,
+      "LANE_SAFETY_MENU": 0,
+      "LANE_ASSIST_STATE": 0,
+      "Damping_Gain": 0 if lat_active else 100,
+    }
 
   ret.append(packer.make_can_msg("LFA", CAN.ECAN, values))
 
@@ -167,39 +151,40 @@ def create_steering_messages_camera_scc(frame, packer, CP, CAN, CC, lat_active, 
 def create_steering_messages(packer, CP, CAN, enabled, lat_active, apply_steer, apply_angle, max_torque, angle_control):
 
   ret = []
+  damping = 9 if angle_control else 3 if enabled else 100
   if angle_control:
     values = {
-      "LKA_MODE": 0,
-      "LKA_ICON": 2 if enabled else 1,
-      "TORQUE_REQUEST": 0,  # apply_steer,
-      "VALUE63": 0, # LKA_ASSIST
-      "STEER_REQ": 0,  # 1 if lat_active else 0,
-      "HAS_LANE_SAFETY": 0,  # hide LKAS settings
-      "LKA_ACTIVE": 3 if lat_active else 0,  # this changes sometimes, 3 seems to indicate engaged
-      "VALUE64": 0,  #STEER_MODE, NEW_SIGNAL_2
-      "LKAS_ANGLE_CMD": -apply_angle,
-      "LKAS_ANGLE_ACTIVE": 2 if lat_active else 1,
-      "LKAS_ANGLE_MAX_TORQUE": max_torque if lat_active else 0,
+      "LKA_OptUsmSta": 0,
+      "LANE_ASSIST_INDICATOR": 2 if enabled else 1,
+      "StrTqReqVal": 0,  # apply_steer,
+      "LKA_SysWrn": 0, # LKA_ASSIST
+      "STEER_REQUESTED": 0,  # 1 if lat_active else 0,
+      "LANE_SAFETY_MENU": 0,  # hide LKAS settings
+      "LANE_ASSIST_STATE": 3 if lat_active else 0,  # this changes sometimes, 3 seems to indicate engaged
+      "STEERING_BYTE_8": 0,  #STEER_MODE, NEW_SIGNAL_2
+      "STEER_ANGLE_REQUEST": -apply_angle,
+      "ANGLE_CONTROL_STATE": 2 if lat_active else 1,
+      "ANGLE_TORQUE_LIMIT": max_torque if lat_active else 0,
 
       # test for EV6PE
-      "NEW_SIGNAL_1": 10, #2,
-      "DampingGain": 9,
-      "VALUE231": 146,
-      "VALUE239": 1,
-      "VALUE247": 255,
-      "VALUE255": 255,
+      "RAW_BIT_75_WIDTH_4": 10, #2,
+      "Damping_Gain": damping,
+      "RAW_BIT_231_WIDTH_8": 146,
+      "RAW_BIT_239_WIDTH_8": 1,
+      "RAW_BIT_247_WIDTH_8": 255,
+      "RAW_BIT_255_WIDTH_8": 255,
     }
   else:
     values = {
-      "LKA_MODE": 2,
-      "LKA_ICON": 2 if enabled else 1,
-      "TORQUE_REQUEST": apply_steer,
-      "DampingGain": 3 if enabled else 100,
-      "STEER_REQ": 1 if lat_active else 0,
+      "LKA_OptUsmSta": 2,
+      "LANE_ASSIST_INDICATOR": 2 if enabled else 1,
+      "StrTqReqVal": apply_steer,
+      "Damping_Gain": damping,
+      "STEER_REQUESTED": 1 if lat_active else 0,
       #"STEER_MODE": 0,
-      "HAS_LANE_SAFETY": 0,  # hide LKAS settings
-      "VALUE63": 0,
-      "VALUE64": 0,
+      "LANE_SAFETY_MENU": 0,  # hide LKAS settings
+      "LKA_SysWrn": 0,
+      "STEERING_BYTE_8": 0,
     }
 
   if CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG:
@@ -207,41 +192,42 @@ def create_steering_messages(packer, CP, CAN, enabled, lat_active, apply_steer, 
     if CP.openpilotLongitudinalControl:
       ret.append(packer.make_can_msg("LFA", CAN.ECAN, values))
     if not (CP.flags & HyundaiFlags.CANFD_CAMERA_SCC.value):
-      ret.append(packer.make_can_msg(lkas_msg, CAN.ACAN, values))
+      # KYD: LKAS uses the upstream damping name at byte 8. LKAS_ALT also has a separate byte 13.
+      lkas_values = {name: value for name, value in values.items() if name not in ("STEERING_BYTE_8", "Damping_Gain")}
+      lkas_values["Damping_Gain"] = values["STEERING_BYTE_8"]
+      if lkas_msg == "LKAS_ALT":
+        lkas_values["ALT_STEERING_DAMPING"] = damping
+      ret.append(packer.make_can_msg(lkas_msg, CAN.ACAN, lkas_values))
   else:
     ret.append(packer.make_can_msg("LFA", CAN.ECAN, values))
 
   return ret
 
 def create_suppress_lfa(packer, CAN, CS):
-  if CS.msg_0x362 is not None:
-    suppress_msg = "CAM_0x362"
-    lfa_block_msg = CS.msg_0x362
-  elif CS.msg_0x2a4 is not None:
-    suppress_msg = "CAM_0x2a4"
-    lfa_block_msg = CS.msg_0x2a4
-  else:
-    return []
+  # KYD: prefer the 0x362 camera frame when both layouts are present.
+  for message, cache in (("CAM_0x362", "msg_0x362"), ("CAM_0x2a4", "msg_0x2a4")):
+    factory_frame = getattr(CS, cache)
+    if factory_frame is not None:
+      values = copy.copy(factory_frame)
+      values.update({
+        "COUNTER": factory_frame["COUNTER"],
+        "SET_ME_0": 0,
+        "SET_ME_0_2": 0,
+        "LEFT_LANE_LINE": 0,
+        "RIGHT_LANE_LINE": 0,
+      })
+      return [packer.make_can_msg(message, CAN.ACAN, values)]
+  return []
 
-  #values = {f"BYTE{i}": lfa_block_msg[f"BYTE{i}"] for i in range(3, msg_bytes) if i != 7}
-  values = copy.copy(lfa_block_msg)
-  values["COUNTER"] = lfa_block_msg["COUNTER"]
-  values["SET_ME_0"] = 0
-  values["SET_ME_0_2"] = 0
-  values["LEFT_LANE_LINE"] = 0
-  values["RIGHT_LANE_LINE"] = 0
-  return [packer.make_can_msg(suppress_msg, CAN.ACAN, values)]
 
 def create_buttons(packer, CP, CAN, cnt, btn):
-  values = {
+  # KYD: this button frame always goes to ECAN.
+  return packer.make_can_msg("CRUISE_BUTTONS", CAN.ECAN, {
     "COUNTER": cnt,
     "SET_ME_1": 1,
     "CRUISE_BUTTONS": btn,
-  }
+  })
 
-  #bus = CAN.ECAN if CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG else CAN.CAM
-  bus = CAN.ECAN
-  return packer.make_can_msg("CRUISE_BUTTONS", bus, values)
 
 def create_acc_cancel(packer, CP, CAN, cruise_info_copy):
   # TODO: why do we copy different values here?
@@ -277,8 +263,8 @@ def create_lfahda_cluster(packer, CS, CAN, long_active, lat_active):
 
   if CS.lfahda_cluster_info is not None:
     values = {} #
-    values["HDA_CntrlModSta"] = 2 if long_active else 0
-    values["HDA_LFA_SymSta"] = 2 if lat_active else 0
+    values["HDA_CONTROL_MODE"] = 2 if long_active else 0
+    values["LFA_ICON"] = 2 if lat_active else 0
 
     # 
   else:
@@ -286,78 +272,50 @@ def create_lfahda_cluster(packer, CS, CAN, long_active, lat_active):
   return [packer.make_can_msg("LFAHDA_CLUSTER", CAN.ECAN, values)]
 
 
+def _camera_scc_request(requested, previous_accel, accel, override, profile):
+  if profile.kisa_cruise_mode == 1:
+    return False, 4 if requested else 0, 0, 0
+
+  mode = (2 if override else 1) if requested else 0
+  if not requested or override:
+    return requested, mode, 0, 0
+  if profile.kisa_cruise_mode == 2:
+    previous_accel = accel = profile.kisa_cruise_accel
+
+  max_accel_change = 5 / 50
+  ramped = np.clip(accel, previous_accel - max_accel_change, previous_accel + max_accel_change)
+  return requested, mode, ramped, accel
+
+
+# KYD: overlay longitudinal requests on the stock camera SCC frame.
 def create_acc_control_scc2(packer, CAN, enabled, accel_last, accel, stopping, gas_override, set_speed, hud_control, hyundai_jerk, CS):
-  enabled = (enabled or CS.softHoldActive > 0) and CS.paddle_button_prev == 0
-
-  acc_mode = 0 if not enabled else (2 if gas_override else 1)
-
-  if hyundai_jerk.kisa_cruise_mode == 1:
-    acc_mode = 4 if enabled else 0
-    enabled = False
-    accel = accel_last = 0.5
-
-  elif hyundai_jerk.kisa_cruise_mode == 2:
-    accel = accel_last = hyundai_jerk.kisa_cruise_accel
-
-  jerk_u = hyundai_jerk.jerk_u
-  jerk_l = hyundai_jerk.jerk_l
-  jerk = 5
-  jn = jerk / 50
-  if not enabled or gas_override:
-    a_val, a_raw = 0, 0
-  else:
-    a_raw = accel
-    a_val = np.clip(accel, accel_last - jn, accel_last + jn)
-
+  hold = CS.softHoldActive
+  requested = (enabled or hold > 0) and CS.paddle_button_prev == 0
+  active, mode, limited_accel, raw_accel = _camera_scc_request(requested, accel_last, accel, gas_override, hyundai_jerk)
   values = copy.copy(CS.cruise_info)
-  values["ACCMode"] = acc_mode
-  values["MainMode_ACC"] = 1
-  values["StopReq"] = 1 if stopping or CS.softHoldActive > 0 else 0  # 1: Stop control is required, 2: Not used, 3: Error Indicator
-  values["aReqValue"] = a_val
-  values["aReqRaw"] = a_raw
-  values["VSetDis"] = set_speed
-  #values["JerkLowerLimit"] = jerk if enabled else 1
-  #values["JerkUpperLimit"] = 3.0
-  values["JerkLowerLimit"] = jerk_l if enabled else 1
-  values["JerkUpperLimit"] = 2.0 if stopping or CS.softHoldActive else jerk_u
-  values["DISTANCE_SETTING"] = hud_control.leadDistanceBars # + 5
-  #values["DISTANCE_SETTING"] = hud_control.leadDistanceBars  + 5
+  values.update({
+    "ACCMode": mode,
+    "MainMode_ACC": 1,
+    "StopReq": 1 if stopping or hold > 0 else 0,
+    "aReqValue": limited_accel,
+    "aReqRaw": raw_accel,
+    "VSetDis": set_speed,
+    "JerkLowerLimit": hyundai_jerk.jerk_l if active else 1,
+    "JerkUpperLimit": 2.0 if stopping or hold else hyundai_jerk.jerk_u,
+    "DISTANCE_SETTING": hud_control.leadDistanceBars,
+    "NAV_CRUISE_STATE": 1 if active else 0,
+    "NAV_CRUISE_SETTING": 2,
+    "ACC_DRIVE_MODE": 0,
+    "SCC_ObjSta": (1 if values["ACC_ObjRelSpd"] > 0 else 2) if hud_control.leadVisible else 0,
+    "ACC_DRIVER_WARNING": 0,
+    "NEW_SIGNAL_15": CS.out.vEgo * 1.0 + 4.0,
+  })
+  if values["ACC_DISPLAY_STATE"] != 5:  # Preserve the factory front-car departure notice.
+    values["ACC_DISPLAY_STATE"] = 4 if stopping and CS.out.aEgo > -0.3 else 0
 
-  #values["ACC_ObjDist"] = 1
-  #values["ObjValid"] = 0
-  #values["OBJ_STATUS"] =  2
-  values["NSCCOper"] = 1 if enabled else 0 # 0: off, 1: Ready, 2: Act, 3: Error Indicator
-  values["NSCCOnOff"] = 2  # 0: Default, 1: Off, 2: On, 3: Invalid
-  #values["SET_ME_3"] = 0x3  # objRelsped와 충돌
-  #values["ACC_ObjLatPos"] = - hud_control.leadDPath
-  values["DriveMode"] = 0 # 0: Default, 1: Comfort Mode, 2:Normal mode, 3:Dynamic mode, reserved
-
-  hud_lead_info = 0
-  if hud_control.leadVisible:
-    hud_lead_info = 1 if values["ACC_ObjRelSpd"] > 0 else 2
-  values["HUD_LEAD_INFO"] = hud_lead_info  #1: in-path object detected(uncontrollable), 2: controllable long, 3: controllable long & lat, ... reserved
-
-  values["DriverAlert"] = 0   # 1: SCC Disengaged, 2: No SCC Engage condition, 3: SCC Disenganed when the vehicle stops
-
-  values["TARGET_DISTANCE"] = CS.out.vEgo * 1.0 + 4.0
-
-  soft_hold_info = 1 if CS.softHoldActive > 1 and enabled else 0
-
-  # 이거안하면 정지중 뒤로 밀리는 현상 발생하는듯.. (신호정지중에 뒤로 밀리는 경험함.. 시험해봐야)
-  if values["InfoDisplay"] != 5: #5: Front Car Departure Notice
-    values["InfoDisplay"] = 4 if stopping and CS.out.aEgo > -0.3 else 0  # 1: SCC Mode, 2: Convention Cruise Mode, 3: Object disappered at low speed, 4: Available to resume acceleration control, 5: Front vehicle departure notice, 6: Reserved, 7: Invalid
-
-  values["TakeOverReq"] = 0    # 1: Takeover request, 2: Not used, 3: Error indicator , 이것이 켜지면 가속을 안하는듯함.
-  #values["NEW_SIGNAL_4"] = 9 if hud_control.leadVisible else 0
-  # AccelLimitBandUpper, Lower
-  values["SysFailState"] = 0    # 1: Performance degredation, 2: system temporairy unavailble, 3: SCC Service required , 눈이 묻어 레이더오류시... 2가 됨. 이때 가속을 안함...
-
-  values["AccelLimitBandUpper"] = 0.0   # 이값이 1.26일때 가속을 안하는 증상이 보임..
-  values["AccelLimitBandLower"] = 0.0
-
-  values["ZEROS_7"] = 1
-
+  values.update(ACC_TAKEOVER_REQUEST=0, NEW_SIGNAL_1=0, ACC_ACCEL_BAND_HIGH=0.0, ACC_ACCEL_BAND_LOW=0.0, ZEROS_7=1)
   return packer.make_can_msg("SCC_CONTROL", CAN.ECAN, values)
+
 
 def create_acc_control(packer, CAN, enabled, accel_last, accel, stopping, gas_override, set_speed, hud_control, jerk_u, jerk_l, CS):
 
@@ -385,36 +343,26 @@ def create_acc_control(packer, CAN, enabled, accel_last, accel, stopping, gas_ov
     "ACC_ObjDist": 1,
     #"ObjValid": 0,
     #"OBJ_STATUS": 2,
-    "NSCCOper": 0,
-    "NSCCOnOff": 2,
-    "DriveMode": 0,
+    "NAV_CRUISE_STATE": 0,
+    "NAV_CRUISE_SETTING": 2,
+    "ACC_DRIVE_MODE": 0,
     #"SET_ME_3": 0x3,
-    "ACC_ObjLatPos": 0x64,
+    "ACC_LEAD_LATERAL": 0x64,
     "DISTANCE_SETTING": hud_control.leadDistanceBars, # + 5,
-    "InfoDisplay": 4 if stopping and CS.out.cruiseState.standstill else 0,
+    "ACC_DISPLAY_STATE": 4 if stopping and CS.out.cruiseState.standstill else 0,
   }
 
   return packer.make_can_msg("SCC_CONTROL", CAN.ECAN, values)
 
 
 def create_spas_messages(packer, CAN, frame, left_blink, right_blink):
-  ret = []
-
-  values = {
-  }
-  ret.append(packer.make_can_msg("SPAS1", CAN.ECAN, values))
-
-  blink = 0
-  if left_blink:
-    blink = 3
-  elif right_blink:
-    blink = 4
-  values = {
-    "BLINKER_CONTROL": blink,
-  }
-  ret.append(packer.make_can_msg("SPAS2", CAN.ECAN, values))
-
-  return ret
+  # KYD: send SPAS1 before SPAS2, with left taking precedence.
+  command = 3 if left_blink else 4 if right_blink else 0
+  bus = CAN.ECAN
+  return [
+    packer.make_can_msg("SPAS1", bus, {}),
+    packer.make_can_msg("SPAS2", bus, {"BLINKER_CONTROL": command}),
+  ]
 
 
 def create_fca_warning_light(CP, packer, CAN, frame):
@@ -434,70 +382,74 @@ def create_fca_warning_light(CP, packer, CAN, frame):
     ret.append(packer.make_can_msg("ADRV_0x160", CAN.ECAN, values))
   return ret
 
+# KYD: relay the camera TCS frame using the current ACC request.
 def create_tcs_messages(packer, CAN, CS):
-  ret = []
-  if CS.tcs_info_373 is not None:
-    values = copy.copy(CS.tcs_info_373)
-    values["DriverBraking"] = 0
-    values["DriverBrakingLowSens"] = 0
-    #values["NEW_SIGNAL_1"] = 0 # accel과 관련..  옆두부 꺼지는것과 관련? 확인필요
-    #values["ACC_REQ"] = 1 # 옆두부 꺼지는것과 관련? 확인필요.. 항상 켜지게함..
-    values["NEW_SIGNAL_1"] = 0 if values["ACC_REQ"] == 1 else 1 # 옆두부..
-    ret.append(packer.make_can_msg("TCS", CAN.CAM, values))
-  return ret
+  if CS.tcs_info_373 is None:
+    return []
+
+  values = copy.copy(CS.tcs_info_373)
+  values["DriverBraking"] = 0
+  values["DriverBrakingLowSens"] = 0
+  values["NEW_SIGNAL_1"] = 0 if values["ACC_REQ"] == 1 else 1
+  return [packer.make_can_msg("TCS", CAN.CAM, values)]
+
 
 def forward_button_message(packer, CAN, frame, CS, cruise_button, MainMode_ACC_trigger, LFA_trigger):
-  ret = []
-  if frame % 2 == 0:
-    if CS.cruise_buttons_msg is not None:
-      values = copy.copy(CS.cruise_buttons_msg)
-      cruise_button_driver = values["CRUISE_BUTTONS"]
-      if cruise_button_driver == 0:
-        values["CRUISE_BUTTONS"] = cruise_button
-      if MainMode_ACC_trigger > 0:
-        #values["ADAPTIVE_CRUISE_MAIN_BTN"] = 1
-        pass
-      elif LFA_trigger > 0:
-        values["LFA_BTN"] = 1
+  # KYD: retain driver input when forwarding the camera's button frame.
+  if frame % 2 != 0 or CS.cruise_buttons_msg is None:
+    return []
 
-      ret.append(packer.make_can_msg(CS.cruise_btns_msg_canfd, CAN.CAM, values))
-  return ret
+  values = copy.copy(CS.cruise_buttons_msg)
+  if values["CRUISE_BUTTONS"] == 0:
+    values["CRUISE_BUTTONS"] = cruise_button
+  if not MainMode_ACC_trigger > 0 and LFA_trigger > 0:
+    values["LDA_BTN"] = 1
 
-def _make_ccnc_values(values, CS, lat_active, frame, hud_control, lane_line = True, corner_radar = True):
+  return [packer.make_can_msg(CS.cruise_btns_msg_canfd, CAN.CAM, values)]
+
+
+def _make_ccnc_values(values, CS, lat_active, frame, hud_control, lane_line=True, corner_fields=None):
   if lane_line:
     curvature = round(CS.out.steeringAngleDeg / 3)
-    values["LANELINE_CURVATURE"] = (min(abs(curvature), 15) + (-1 if curvature < 0 else 0)) if lat_active else 0
-    values["LANELINE_CURVATURE_DIRECTION"] = 1 if curvature < 0 and lat_active else 0
+    values["LANE_CURVATURE_RAW"] = (min(abs(curvature), 15) + (-1 if curvature < 0 else 0)) if lat_active else 0
+    values["NEW_SIGNAL_20"] = 1 if curvature < 0 and lat_active else 0
 
     md = CS.MD
     if md is not None:
       desire = md.meta.desire.raw
-      if desire == 1: # # 좌회전
-        values['LANE_CHANGING'] = 1 # 왼쪽 화살표
-        values["LANELINE_CURVATURE"] = 15 # 커브 최대
-        values["LANELINE_CURVATURE_DIRECTION"] = 0 # 왼쪽으로
+      if desire == 1:
+        values['LANE_CHANGE_PHASE'] = 1
+        values["LANE_CURVATURE_RAW"] = 15
+        values["NEW_SIGNAL_20"] = 0
 
-      elif desire == 2: # 우회전
-        values['LANE_CHANGING'] = 2 # 오른쪽 화살표
-        values["LANELINE_CURVATURE"] = 15 # 차선커브 최대로
-        values["LANELINE_CURVATURE_DIRECTION"] = 1 # 오른쪽으로
+      elif desire == 2:
+        values['LANE_CHANGE_PHASE'] = 2
+        values["LANE_CURVATURE_RAW"] = 15
+        values["NEW_SIGNAL_20"] = 1
 
-      elif desire == 3: # 좌차선변경
-        values['LANE_CHANGING'] = 3 # 왼쪽 화살표 + 바닥
+      elif desire == 3:
+        values['LANE_CHANGE_PHASE'] = 3
 
-      elif desire == 4: # 우차선변경
-        values['LANE_CHANGING'] = 4 # 오른쪽 화살표 + 바닥
+      elif desire == 4:
+        values['LANE_CHANGE_PHASE'] = 4
 
-  if corner_radar:
-    if values['LF_DETECT'] >= 4 and values['LF_DETECT_DISTANCE'] != 0:  values['LF_DETECT'] = 1
-    if values['RF_DETECT'] >= 4 and values['RF_DETECT_DISTANCE'] != 0:  values['RF_DETECT'] = 1
-    if values['LR_DETECT'] >= 4 and values['LR_DETECT_DISTANCE'] != 0:  values['LR_DETECT'] = 1
-    if values['RR_DETECT'] >= 4 and values['RR_DETECT_DISTANCE'] != 0:  values['RR_DETECT'] = 1
+  # KYD: 0x1EA and 0x162 expose their corner fields with distinct DBC names.
+  if corner_fields is None:
+    corner_fields = (
+      ('FRONT_LEFT_OBJECT_STATE', 'FRONT_LEFT_OBJECT_RANGE'),
+      ('FRONT_RIGHT_OBJECT_STATE', 'FRONT_RIGHT_OBJECT_RANGE'),
+      ('REAR_LEFT_OBJECT_STATE', 'REAR_LEFT_OBJECT_RANGE'),
+      ('REAR_RIGHT_OBJECT_STATE', 'REAR_RIGHT_OBJECT_RANGE'),
+    )
+  if corner_fields:
+    for status_key, distance_key in corner_fields:
+      if values[status_key] >= 4 and values[distance_key] != 0:
+        values[status_key] = 1
 
     disp_dist = 30.0
     min_dist = 10.0
     max_interval = 100
-    t = 1.0   # 이 값만 바꾸면 전체 깜빡임 속도 조절됨 (0.6 빠름, 1.0 기본, 1.5 느림)
+    t = 1.0
     def apply_one(detect_key, dist_key):
       dist = values.get(dist_key, 0.0)
       if dist <= min_dist:
@@ -509,8 +461,8 @@ def _make_ccnc_values(values, CS, lat_active, frame, hud_control, lane_line = Tr
       values[detect_key] = 2 - blink
       values[dist_key] = min_dist
 
-    apply_one('LR_DETECT', 'LR_DETECT_DISTANCE')
-    apply_one('RR_DETECT', 'RR_DETECT_DISTANCE')
+    for status_key, distance_key in corner_fields[-2:]:
+      apply_one(status_key, distance_key)
 
 def ccnc_lane_color(packed, visible, departure, ready, ready_valid, frame):
   """Keep departure/centre-line priority; mirror fresh OEM readiness as green."""
@@ -524,6 +476,7 @@ def ccnc_lane_color(packed, visible, departure, ready, ready_valid, frame):
   return 6 if ready_valid and ready else color
 
 
+# KYD: forward CCNC display frames using their per-message schedules.
 def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, disp_angle, left_lane_warning, right_lane_warning, enable_corner_radar):
   ret = []
   md = CS.MD
@@ -541,26 +494,22 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, disp_angle
   if CP.flags & HyundaiFlags.CANFD_CAMERA_SCC.value:
     HDA_CntrlModSta = 0
     if CS.lfahda_cluster_info is not None:
-      HDA_CntrlModSta = CS.lfahda_cluster_info["HDA_CntrlModSta"]
+      HDA_CntrlModSta = CS.lfahda_cluster_info["HDA_CONTROL_MODE"]
 
     if frame % 2 == 0:
       if CS.adrv_info_160 is not None:
         values = copy.copy(CS.adrv_info_160)
-        #values["NEW_SIGNAL_1"] = 0 # steer_temp관련없음, 계기판에러
-        #values["SET_ME_9"] = 17 # steer_temp관련없음, 계기판에러
-        #values["SET_ME_2"] = 0   #커멘트해도 steer_temp에러남, 2값은 콤마에서 찾은거니...
-        #values["DATA102"] = 0  # steer_temp관련없음
         # values["SET_ME_2"] = 0x2
         # values["SET_ME_FF"] = 0xff
         # values["SET_ME_FC"] = 0xfc
         # values["SET_ME_9"] = 0x9
-        values["NEW_SIGNAL_7"] = 0
+        values["RAW_BIT_102_WIDTH_1"] = 0
         ret.append(packer.make_can_msg("ADRV_0x160", CAN.ECAN, values))
 
       if CS.cruise_buttons_msg is not None:
         values = copy.copy(CS.cruise_buttons_msg)
-        if CS.lfahda_cluster_info is not None and CS.lfahda_cluster_info["HDA_LFA_SymSta"] == 0 and 0 < frame % 200 < 12:
-          values["LFA_BTN"] = 1
+        if CS.lfahda_cluster_info is not None and CS.lfahda_cluster_info["LFA_ICON"] == 0 and 0 < frame % 200 < 12:
+          values["LDA_BTN"] = 1
 
         if CC.enabled and CS.MainMode_ACC:
           if CS.ACCMode in [0, 4] and 10 < frame % 200 < 22:
@@ -581,22 +530,19 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, disp_angle
         lat_enabled = CS.out.latEnabled
         nav_active = hud_control.guidanceLevel > 1
 
-        # hdpuse carrot
         hdp_use = int(Params().get("StockHudAssistDisplayMode"))
         hdp_active = False
         if hdp_use == 1:
             hdp_active = cruise_enabled and nav_active
         elif hdp_use == 2:
             hdp_active = cruise_enabled
-        # hdpuse carrot
 
         values = copy.copy(CS.adrv_info_161)
-        #print("adrv_info_161 = ", CS.adrv_info_161)
 
         values["SETSPEED"] = (6 if hdp_active else 3 if cruise_enabled else 1) if main_enabled else 0
         values["SETSPEED_HUD"] = (5 if hdp_active else 3 if cruise_enabled else 1) if main_enabled else 0
         set_speed_in_units = hud_control.setSpeed * (CV.MS_TO_KPH if CS.is_metric else CV.MS_TO_MPH)
-        values["vSetDis"] = int(set_speed_in_units + 0.5)
+        values["SETSPEED_SPEED"] = int(set_speed_in_units + 0.5)
 
         values["DISTANCE"] = 4 if hdp_active else hud_control.leadDistanceBars
         values["DISTANCE_LEAD"] = 2 if cruise_enabled and hud_control.leadVisible else 1 if main_enabled and hud_control.leadVisible else 0
@@ -616,13 +562,13 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, disp_angle
         values["LKA_ICON"] = 4 if lat_active else 3 if lat_enabled else 0
         values["FCA_ALT_ICON"] = 0
 
-        if values["ALERTS_2"] in [1, 2, 5, 6, 10, 21, 22]:  # 10,21,22: 운전자모니터 알람/경고, 6: enable lanechange alert
+        if values["ALERTS_2"] in [1, 2, 5, 6, 10, 21, 22]:
           values["ALERTS_2"] = 0
           values["DAW_ICON"] = 0
 
-        values["SOUNDS_1"] = 0  # 운전자모니터경고음.
-        values["SOUNDS_2"] = 0  # 2: STEER중지 경고후에도 사운드가 나옴.
-        values["SOUNDS_4"] = 0  # 차선변경알림? 에이 그냥0으로..
+        values["SOUNDS_1"] = 0
+        values["SOUNDS_2"] = 0
+        values["SOUNDS_4"] = 0
 
         if values["ALERTS_3"] in [3, 4, 13, 17, 19, 26, 7, 8, 9, 10]:
           values["ALERTS_3"] = 0
@@ -637,7 +583,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, disp_angle
         curvature = round(CS.out.steeringAngleDeg / 3)
 
         values["LANELINE_CURVATURE"] = (min(abs(curvature), 15) + (-1 if curvature < 0 else 0)) if lat_active else 0
-        values["LANELINE_CURVATURE_DIRECTION"] = 1 if curvature < 0 and lat_active else 0
+        values["LANE_CURVATURE_SIGN"] = 1 if curvature < 0 and lat_active else 0
 
         ready_valid = bool(CS.out.oemLaneChangeStateValid)
         values["LANELINE_LEFT"] = ccnc_lane_color(
@@ -658,7 +604,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, disp_angle
         values["LANE_LEFT"] = 1 if desire in (1, 3) else 0
         values["LANE_RIGHT"] = 1 if desire in (2, 4) else 0
 
-        ret.append(packer.make_can_msg("ADRV_0x161", CAN.ECAN, values))
+        ret.append(packer.make_can_msg("CCNC_0x161", CAN.ECAN, values))
 
       if CS.adrv_info_200 is not None:
         values = copy.copy(CS.adrv_info_200)
@@ -667,45 +613,32 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, disp_angle
 
       if CS.adrv_info_1ea is not None:
         values = copy.copy(CS.adrv_info_1ea)
-        #values["HDA_MODE1"] = 8
-        #values["HDA_MODE2"] = 1
+        #values["SET_ME_1C"] = 8
+        #values["ADRV_HDA_STATE"] = 1
         if lane_changing == 3:
-          values['LEFT_BLINK_HOLD'] = 1
+          values['LEFT_BLINKER_HOLD'] = 1
         elif lane_changing == 4:
-          values['RIGHT_BLINK_HOLD'] = 1
+          values['RIGHT_BLINKER_HOLD'] = 1
 
         _make_ccnc_values(values, CS, lat_active, frame, hud_control)
-	    # values['AUTOLANECHANGE_MSG'] =  1 # 주변 상황을 확인하세요
-	    # values['AUTOLANECHANGE_MSG'] =  2 # 작동 조건이 아닙니다
-	    # values['AUTOLANECHANGE_MSG'] =  3 # 주행 차로를 분석중입니다
-	    # values['AUTOLANECHANGE_MSG'] =  4 # 급커브 구간입니다
-	    # values['AUTOLANECHANGE_MSG'] =  5 # 주행 중인 차로의 폭이 좁습니다
-	    # values['AUTOLANECHANGE_MSG'] =  6 # 작동 구간이 아닙니다.
-	    # values['AUTOLANECHANGE_MSG'] =  7 # 비상등이 켜져있습니다
-	    # values['AUTOLANECHANGE_MSG'] =  8 # 주행속도가 낮습니다
-	    # values['AUTOLANECHANGE_MSG'] =  9 # 핸들을 잡으십시오
-	    # values['AUTOLANECHANGE_MSG'] = 10 # 작동 가능한 차로가 아닙니다
-	    # values['AUTOLANECHANGE_MSG'] = 11 # 핸들 조작이 감지되었습니다.
-	    # 얘는 우측 RPM 게이지에 크게 나옴
-	    # values['AUTOLANECHANGE_MSG'] = 12 # ok 버튼을 누르면 차로변경 보조기능이 켜집니다
-	    # values['AUTOLANECHANGE_MSG'] = 13 # 없음.
-	    # values['AUTOLANECHANGE_MSG'] = 14 # 없음.
-	    # values['AUTOLANECHANGE_MSG'] = 15 # 없음.
-        #values["CURRENT_LANE_NUMBER"]  차량이 현재 몇번째 차선에 있는 나타낸 표시 같음 약간의 시간차 있음. SET_ME_FF 대신 이거 같음
-        #values["TOTAL_LANE_COUNT"]  전체 레인 숫자 레인 갯수가 늘어나면 이것도 늘어남 추측이 맞는듯
 
         ret.append(packer.make_can_msg("ADRV_0x1ea", CAN.ECAN, values))
 
       if CS.adrv_info_162 is not None:
         values = copy.copy(CS.adrv_info_162)
         if hud_control.leadDistance > 0:
-          values["FF_DISTANCE"] = hud_control.leadDistance
-          #values["FF_DETECT"] = 11 if hud_control.leadRelSpeed > -0.1 else 12  # bicycle
-          #values["FF_DETECT"] = 5 if hud_control.leadRelSpeed > -0.1 else 6 # truck
+          values["LEAD_DISTANCE"] = hud_control.leadDistance
+          #values["LEAD_ICON_CODE"] = 11 if hud_control.leadRelSpeed > -0.1 else 12  # bicycle
+          #values["LEAD_ICON_CODE"] = 5 if hud_control.leadRelSpeed > -0.1 else 6 # truck
           ff_type = 3 if hud_control.leadRadar == 1 else 13
-          values["FF_DETECT"] = ff_type if hud_control.leadRelSpeed > -0.1 else ff_type + 1
+          values["LEAD_ICON_CODE"] = ff_type if hud_control.leadRelSpeed > -0.1 else ff_type + 1
           #values["FF_DETECT_LAT"] = - hud_control.leadDPath
-        _make_ccnc_values(values, CS, lat_active, frame, hud_control, lane_line = False, corner_radar= True)
+        _make_ccnc_values(values, CS, lat_active, frame, hud_control, lane_line=False, corner_fields=(
+      ('LEAD_LEFT', 'LEAD_LEFT_DISTANCE'),
+      ('LEAD_RIGHT', 'LEAD_RIGHT_DISTANCE'),
+      ('LEAD_LEFT_REAR_STATUS', 'LEAD_LEFT_REAR_DISTANCE'),
+      ('LEAD_RIGHT_REAR_STATUS', 'LEAD_RIGHT_REAR_DISTANCE'),
+        ))
 
         """
         values["FAULT_FCA"] = 0
@@ -737,34 +670,34 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, disp_angle
       if HDA_CntrlModSta == 0:
         if frame % 500 in [10,20,30]:
           values = {
-            'BYTE_1': 0,
-            'BYTE_2': 0,
-            'BYTE_3': 0x80,
-            'BYTE_4': 0x8A,
-            'BYTE_5': 0x32,
-            'BYTE_6': 0x30,
-            'BYTE_7': 0x01,
-            'BYTE_8': 0x00,
+            'RAW_BIT_7_WIDTH_8': 0,
+            'RAW_BIT_15_WIDTH_8': 0,
+            'RAW_BIT_23_WIDTH_8': 0x80,
+            'RAW_BIT_31_WIDTH_8': 0x8A,
+            'RAW_BIT_39_WIDTH_8': 0x32,
+            'RAW_BIT_47_WIDTH_8': 0x30,
+            'RAW_BIT_55_WIDTH_8': 0x01,
+            'RAW_BIT_63_WIDTH_8': 0x00,
           }
-          ret.append(packer.make_can_msg("NEW_MSG_4B9", CAN.CAM, values))
+          ret.append(packer.make_can_msg("FRAME_4B9", CAN.CAM, values))
         elif frame % 500 in [40,50,60]:
           values = {
-            'BYTE_1': 0xff,
-            'BYTE_2': 0xff,
-            'BYTE_3': 0xff,
-            'BYTE_4': 0xff,
-            'BYTE_5': 0xff,
-            'BYTE_6': 0xff,
-            'BYTE_7': 0xff,
-            'BYTE_8': 0xff,
+            'RAW_BIT_7_WIDTH_8': 0xff,
+            'RAW_BIT_15_WIDTH_8': 0xff,
+            'RAW_BIT_23_WIDTH_8': 0xff,
+            'RAW_BIT_31_WIDTH_8': 0xff,
+            'RAW_BIT_39_WIDTH_8': 0xff,
+            'RAW_BIT_47_WIDTH_8': 0xff,
+            'RAW_BIT_55_WIDTH_8': 0xff,
+            'RAW_BIT_63_WIDTH_8': 0xff,
           }
-          ret.append(packer.make_can_msg("NEW_MSG_4B9", CAN.CAM, values))
-      if False: #canfd_debug > 1 and frame % 20 == 0: # 아직 시험중..
+          ret.append(packer.make_can_msg("FRAME_4B9", CAN.CAM, values))
+      if False:
         if CS.hda_info_4a3 is not None:
           values = copy.copy(CS.hda_info_4a3)
-          values["LinkClass"] = 1
-          values["SPEED_LIMIT"] = 100
-          ret.append(packer.make_can_msg("HDA_INFO_4A3", CAN.CAM, values))
+          values["ROAD_LINK_CLASS"] = 1
+          values["ROAD_CONTEXT_LIMIT"] = 100
+          ret.append(packer.make_can_msg("ROAD_CONTEXT_4A3", CAN.CAM, values))
 
   return ret
 
@@ -780,8 +713,8 @@ def create_adrv_messages(CP, packer, CAN, frame):
     ret.extend(create_fca_warning_light(CP, packer, CAN, frame))
     if frame % 5 == 0:
       values = {
-        'HDA_MODE1': 0x8,
-        'HDA_MODE2': 0x1,
+        'SET_ME_1C': 0x8,
+        'ADRV_HDA_STATE': 0x1,
         #'SET_ME_1C': 0x1c,
         'SET_ME_FF': 0xff,
         #'SET_ME_TMP_F': 0xf,
@@ -794,8 +727,8 @@ def create_adrv_messages(CP, packer, CAN, frame):
       values = {
         'SET_ME_E1': 0xe1,
         #'SET_ME_3A': 0x3a,
-        'TauGapSet' : 1,
-        'NEW_SIGNAL_2': 3,
+        'ADRV_GAP_SETTING' : 1,
+        'RAW_BIT_35_WIDTH_2': 3,
       }
       ret.append(packer.make_can_msg("ADRV_0x200", CAN.ECAN, values))
 
@@ -814,7 +747,6 @@ def create_adrv_messages(CP, packer, CAN, frame):
 
   return ret
 
-## carrot
 def alt_cruise_buttons(packer, CP, CAN, buttons, cruise_btns_msg, cnt):
   cruise_btns_msg["CRUISE_BUTTONS"] = buttons
   cruise_btns_msg["COUNTER"] = (cruise_btns_msg["COUNTER"] + 1 + cnt) % 256

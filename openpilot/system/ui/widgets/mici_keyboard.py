@@ -365,6 +365,7 @@ class MiciKeyboard(Widget):
 
           # draw black circle behind selected key
           circle_alpha = int(self._selected_key_filter.x * 225)
+          # KYD: Support both the AGNOS updater's raylib 5 API and the raylib 6 API.
           if rl.RAYLIB_VERSION_MAJOR >= 6:
             rl.draw_circle_gradient(rl.Vector2(key_x + key.rect.width / 2, key_y + key.rect.height / 2),
                                     SELECTED_CHAR_FONT_SIZE, rl.Color(0, 0, 0, circle_alpha), rl.BLANK)

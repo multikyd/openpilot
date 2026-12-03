@@ -48,6 +48,7 @@ class KisaNavigationRecovery:
       cloudlog.event('kisa_navigation_restart_requested', pid=child.pid, exit_code=child.exitcode)
 
 
+# KYD: Wait for the companion dependency while allowing the other processes to start.
 class KisaAgentFlaskSetup:
   RETRY_SECONDS = 30
   INSTALL_TIMEOUT_SECONDS = 60
@@ -101,6 +102,7 @@ class KisaAgentFlaskSetup:
 
 
 def manager_init() -> None:
+  # KYD: Keep the current startup policy with boot logging disabled.
   #save_bootlog()
 
   build_metadata = get_build_metadata()
@@ -241,6 +243,7 @@ def manager_thread(kisa_flask: KisaAgentFlaskSetup) -> None:
     ignition_prev = ignition
 
     from openpilot.selfdrive.kisapilot.auto_crash_capture import capture_service
+    # KYD: Pass the onroad state to the local crash recorder.
     capture_service().set_onroad(started or not sm.all_checks(['deviceState']))
     not_run = waiting_for_flask if needs_kisa_flask and not kisa_flask.update() else ignore
     ensure_running(managed_processes.values(), started, params=params, CP=sm['carParams'], not_run=not_run)

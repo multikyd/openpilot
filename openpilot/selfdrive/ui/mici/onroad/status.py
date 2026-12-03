@@ -51,4 +51,5 @@ class StatusFade:
     return rl.Color(*np.round(rgba).astype(int).tolist())
 
 
+# KYD: Share the same status transition across compatible HUD widgets.
 status_fade = StatusFade()

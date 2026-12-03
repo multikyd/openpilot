@@ -17,8 +17,18 @@ class SteeringDiagnostics:
   POST_NS = 2_000_000_000
   COOLDOWN_NS = 5_000_000_000
   ADDRESSES = frozenset((0x50, 0xCB, 0xEA, 0x110, 0x12A))
-  MDPS_KEYS = ('COUNTER', 'LKA_ACTIVE', 'LFA2_ACTIVE', 'LKA_FAULT', 'LFA2_FAULT',
-               'STEERING_ANGLE', 'STEERING_ANGLE_2', 'STEERING_COL_TORQUE', 'STEERING_OUT_TORQUE')
+  # KYD: Convert DBC lookup names into the existing diagnostic payload keys.
+  MDPS_FIELDS = {
+    'COUNTER': 'COUNTER',
+    'LKA_ACTIVE': 'LANE_ASSIST_STATE',
+    'LFA2_ACTIVE': 'ANGLE_ASSIST_STATUS',
+    'LKA_FAULT': 'LANE_ASSIST_FAULT',
+    'LFA2_FAULT': 'ANGLE_ASSIST_FAULT',
+    'STEERING_ANGLE': 'MDPS_ANGLE_PRIMARY',
+    'STEERING_ANGLE_2': 'MDPS_ANGLE_SECONDARY',
+    'MDPS_StrTqSnsrVal': 'MDPS_StrTqSnsrVal',
+    'MDPS_OutTqVal': 'MDPS_OutTqVal',
+  }
 
   def __init__(self):
     self.history = deque(maxlen=64)
@@ -39,7 +49,7 @@ class SteeringDiagnostics:
       self.__init__()
     self.last_time_ns = now
     requested, applied, maximum, actual = map(_number, (requested_deg, applied_deg, maximum_deg, actual_deg))
-    mdps = {key: _number(mdps_original[key]) for key in self.MDPS_KEYS if key in mdps_original}
+    mdps = {key: _number(mdps_original[signal]) for key, signal in self.MDPS_FIELDS.items() if signal in mdps_original}
     faults = (bool(temporary_fault), bool(permanent_fault),
               bool(mdps.get('LKA_FAULT')), bool(mdps.get('LFA2_FAULT')))
     target_exceeds = bool(lat_active and requested is not None and maximum is not None and abs(requested) > maximum + .1)

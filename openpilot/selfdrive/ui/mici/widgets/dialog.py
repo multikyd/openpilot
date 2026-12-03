@@ -81,6 +81,7 @@ class BigConfirmationDialog(BigDialogBase):
   def _on_confirm(self):
     if self._exit_on_confirm:
       self.dismiss(self._confirm_callback)
+    # KYD: Allow a confirmation dialog to stay open without a callback.
     elif self._confirm_callback:
       self._confirm_callback()
 

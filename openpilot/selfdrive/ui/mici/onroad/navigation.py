@@ -1,3 +1,4 @@
+import itertools
 import numpy as np
 import raylib_nb as rl
 
@@ -36,7 +37,7 @@ class NavigationPanel(Widget):
     super().__init__()
     self._client = VisionIpcClient('mapsd', VisionStreamType.VISION_STREAM_MAP, True)
     self._last_connect = 0.0
-    self._frame_time = 0.0
+    self._frame_time: float | None = None
     self._texture = None
     self._eta_label = UnifiedLabel('', 34, FontWeight.BOLD, rl.WHITE, scroll=True)
     self._accent = rl.Color(155, 230, 185, 255)
@@ -52,11 +53,11 @@ class NavigationPanel(Widget):
       self._unload_texture()
       self._texture = rl.load_texture_from_image(rl.Image(None, SIZE, SIZE, 1, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8))
     frame = self._client.recv(timeout_ms=0)
-    if frame is not None:
+    if frame is not None and self._texture is not None:
       gray = np.frombuffer(frame.data, dtype=np.uint8, count=SIZE * SIZE)
       rl.update_texture(self._texture, MAP_COLORS[gray])
-      # Without a usable map, mapsd publishes black frames with a zero timestamp.
-      self._frame_time = rl.get_time() if self._client.timestamp_sof else 0.0
+      # KYD UI: Treat a zero source timestamp as missing, even just after UI startup.
+      self._frame_time = rl.get_time() if self._client.timestamp_sof else None
 
   @property
   def routing(self):
@@ -64,7 +65,7 @@ class NavigationPanel(Widget):
 
   @property
   def map_ready(self):
-    return self._texture is not None and 0 <= rl.get_time() - self._frame_time < STALE_SECONDS
+    return self._texture is not None and self._frame_time is not None and 0 <= rl.get_time() - self._frame_time < STALE_SECONDS
 
   def _draw_status(self, rect):
     """What the map is waiting on, in place of the map."""
@@ -90,7 +91,7 @@ class NavigationPanel(Widget):
       else:
         shape = [(-flip*9, 14), (-flip*9, -4), (-flip*2, -9), (flip*9, -9), (flip*3, -15), (flip*9, -9), (flip*3, -3)]
       points = [rl.Vector2(x + 31 + 1.4*px, y + 30 + 1.4*py) for px, py in shape]
-      for a, b in zip(points[:-1], points[1:], strict=True):
+      for a, b in itertools.pairwise(points):
         rl.draw_line_ex(a, b, 7, self._accent)
       for point in points:
         rl.draw_circle_v(point, 3.5, self._accent)
@@ -116,6 +117,7 @@ class NavigationPanel(Widget):
       self._eta_label.render(rl.Rectangle(x+9, y+rect.height-45, rect.width-18, 40))
 
   def _unload_texture(self):
+    self._frame_time = None
     if self._texture:
       rl.unload_texture(self._texture)
       self._texture = None

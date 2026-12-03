@@ -270,6 +270,7 @@ class MultipleButtonAction(ItemAction):
           self.callback(i)
 
 
+# KYD: Allow informational rows to omit an action.
 class ListItem(Widget):
   def __init__(self, title: str | Callable[[], str] = "", icon: str | None = None, description: str | Callable[[], str] | None = None,
                description_visible: bool = False, callback: Callable | None = None,
@@ -345,8 +346,8 @@ class ListItem(Widget):
       return
 
     # Don't draw items that are not in parent's viewport
-    if ((self._rect.y + self.rect.height) <= self._parent_rect.y or
-      self._rect.y >= (self._parent_rect.y + self._parent_rect.height)):
+    if self._parent_rect is not None and ((self._rect.y + self.rect.height) <= self._parent_rect.y or
+                                          self._rect.y >= (self._parent_rect.y + self._parent_rect.height)):
       return
 
     content_x = self._rect.x + ITEM_PADDING
@@ -355,7 +356,7 @@ class ListItem(Widget):
     # Only draw title and icon for items that have them
     if self.title:
       # Draw icon if present
-      if self.icon:
+      if self._icon_texture is not None:
         rl.draw_texture_ex(self._icon_texture, rl.Vector2(content_x, self._rect.y + (ITEM_BASE_HEIGHT - self._icon_texture.height) / 2), 0.0, 1.0, rl.WHITE)
         text_x += ICON_SIZE + ITEM_PADDING
 

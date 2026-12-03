@@ -143,18 +143,19 @@ static void hyundai_rx_hook(const CANPacket_t *msg) {
   // ACC steering wheel buttons
   if (msg_matches(msg, 0x3EFU, 0U)) {
     hyundai_cruise_buttons_alt = true;
-    int cruise_button = (msg->data[7] >> 4) & 0x07U;
+    uint8_t cruise_button = (msg->data[7] >> 4) & 0x07U;
     bool main_button = GET_BIT(msg, 58U);
     hyundai_common_cruise_buttons_check(cruise_button, main_button);
   } else if (msg_matches(msg, 0x4F1U, 0U) && !hyundai_cruise_buttons_alt) {
-    int cruise_button = msg->data[0] & 0x7U;
+    uint8_t cruise_button = msg->data[0] & 0x7U;
     bool main_button = GET_BIT(msg, 3U);
     hyundai_common_cruise_buttons_check(cruise_button, main_button);
   }
 
   // gas press, different for EV, hybrid, and ICE models
   if (msg_matches(msg, 0x371U, 0U) && safety_setup.hyundai_ev_gas_signal) {
-    safety.gas_pressed = (((msg->data[4] & 0x7FU) << 1) | (msg->data[3] >> 7)) != 0U;
+    // Accel_Pedal_Pos: bit 7 of byte 3 and bits 0-6 of byte 4
+    safety.gas_pressed = ((msg->data[3] >> 7) | (msg->data[4] & 0x7FU)) != 0U;
   } else if (msg_matches(msg, 0x371U, 0U) && safety_setup.hyundai_hybrid_gas_signal) {
     safety.gas_pressed = msg->data[7] != 0U;
   } else if (safety_setup.hyundai_fcev_gas_signal && msg_matches(msg, 0x91U, 0U)) {
@@ -199,7 +200,6 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
   if (msg->addr == 0x421U) {
     int cruise_engaged = (GET_BYTES_LE(msg, 0, 4) >> 13) & 0x3U;
     if (cruise_engaged) {
-      if(!safety.controls_allowed) print("auto engage controls_allowed....\n");
       safety.controls_allowed = true;
     }
     int desired_accel_raw = (((msg->data[4] & 0x7U) << 8) | msg->data[3]) - 1023U;

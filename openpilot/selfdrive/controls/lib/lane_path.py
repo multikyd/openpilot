@@ -1,4 +1,3 @@
-import math
 import time
 import numpy as np
 from openpilot.cereal import log
@@ -16,59 +15,22 @@ CAMERA_OFFSET = 0.04 #0.08
 PATH_OFFSET = CAMERA_OFFSET - 0.04
 LANE_CAMERA_PROFILES = {'left': .00, 'left_open': .01, 'middle': .01, 'right': .04, 'single': .03, 'unknown': .01}
 
-MIN_LANE_DISTANCE = 2.6
-MAX_LANE_DISTANCE = 3.7
-MAX_LANE_CENTERING_AWAY = 1.85
-KEEP_MIN_DISTANCE_FROM_LANE = 1.35
-KEEP_MIN_DISTANCE_FROM_EDGELANE = 1.15
-
-def clamp(num, min_value, max_value):
-  # weird broken case, do something reasonable
-  if min_value > num > max_value:
-    return (min_value + max_value) * 0.5
-  # ok, basic min/max below
-  if num < min_value:
-    return min_value
-  if num > max_value:
-    return max_value
-  return num
-
-def sigmoid(x, scale=1, offset=0):
-  return (1 / (1 + math.exp(x*scale))) + offset
-
-def lerp(start, end, t):
-  t = clamp(t, 0.0, 1.0)
-  return (start * (1.0 - t)) + (end * t)
-
-def max_abs(a, b):
-  return a if abs(a) > abs(b) else b
 
 class LanePlanner:
   def __init__(self):
     self.params = Params()
 
-    self.ll_t = np.zeros((TRAJECTORY_SIZE,))
-    self.ll_x = np.zeros((TRAJECTORY_SIZE,))
-    self.lll_y = np.zeros((TRAJECTORY_SIZE,))
-    self.rll_y = np.zeros((TRAJECTORY_SIZE,))
-    self.le_y = np.zeros((TRAJECTORY_SIZE,))
-    self.re_y = np.zeros((TRAJECTORY_SIZE,))
-    #self.lane_width_estimate = FirstOrderFilter(3.2, 9.95, DT_MDL)
-    self.lane_width_estimate = FirstOrderFilter(3.2, 3.0, DT_MDL)
-    self.lane_width = 3.2
-    self.lane_width_last = self.lane_width
+    # Each model channel keeps its own buffer while the next frame is unavailable.
+    self.ll_t, self.ll_x, self.lll_y, self.rll_y, self.le_y, self.re_y = (
+      np.zeros(TRAJECTORY_SIZE) for _ in range(6)
+    )
+    initial_width = 3.2
+    self.lane_width = self.lane_width_last = initial_width
+    self.lane_width_estimate = FirstOrderFilter(initial_width, 3.0, DT_MDL)
     self.lane_change_multiplier = 1
-    #self.lane_width_updated_count = 0
-
-    self.lll_prob = 0.
-    self.rll_prob = 0.
-    self.d_prob = 0.
-
-    self.lll_std = 0.
-    self.rll_std = 0.
-
-    self.l_lane_change_prob = 0.
-    self.r_lane_change_prob = 0.
+    self.lll_prob = self.rll_prob = self.d_prob = 0.
+    self.lll_std = self.rll_std = 0.
+    self.l_lane_change_prob = self.r_lane_change_prob = 0.
 
     self.debugText = ""
     self.lane_width_left = 0.0
@@ -135,67 +97,7 @@ class LanePlanner:
       self.adjustCurveOffset = self.adjustLaneOffset #self.params.get("AdjustCurveOffset")
       self.lane_center_offset = self.params.get("LaneCenterOffset", return_default=True)
 
-    if not self.lanefull_mode and (self.left_edge_offset != 0.0 or self.right_edge_offset != 0.0): # legacy model-mode adjustment
-      left_edge_prob = np.clip(1.0 - md.roadEdgeStds[0], 0.0, 1.0)
-      left_nearside_prob = md.laneLineProbs[0]
-      left_close_prob = md.laneLineProbs[1]
-      right_close_prob = md.laneLineProbs[2]
-      right_nearside_prob = md.laneLineProbs[3]
-      right_edge_prob = np.clip(1.0 - md.roadEdgeStds[1], 0.0, 1.0)
-
-      self.right_lane_to_right_edge_width = abs(self.rll_y[0] - md.roadEdges[1].y[0])
-      self.left_lane_to_left_edge_width = abs(self.lll_y[0] - md.roadEdges[0].y[0])
-      lane_to_edge_threshold = 2.6
-
-      self.timer2 += DT_MDL
-      if self.timer2 > 1.0:
-        self.timer2 = 0.0
-        if right_nearside_prob < 0.2 and left_nearside_prob < 0.2:
-          if self.road_edge_offset != 0.0:
-            if self.road_edge_offset > 0.0:
-              self.road_edge_offset -= max(0.01, round((self.road_edge_offset/5), 2))
-              if self.road_edge_offset < 0.0:
-                self.road_edge_offset = 0.0
-            elif self.road_edge_offset < 0.0:
-              self.road_edge_offset += max(0.01, round((self.road_edge_offset/5), 2))
-              if self.road_edge_offset > 0.0:
-                self.road_edge_offset = 0.0
-        elif right_edge_prob > 0.3 and right_nearside_prob < 0.3 and right_close_prob > 0.4 and left_nearside_prob >= right_nearside_prob and self.right_lane_to_right_edge_width < lane_to_edge_threshold:
-          if self.right_edge_offset != 0.0 and self.road_edge_offset != self.right_edge_offset:
-            if self.road_edge_offset < self.right_edge_offset:
-              self.road_edge_offset += max(0.01, round((self.right_edge_offset/5), 2))
-              if self.road_edge_offset > self.right_edge_offset:
-                self.road_edge_offset = self.right_edge_offset
-            elif self.road_edge_offset > self.right_edge_offset:
-              self.road_edge_offset -= max(0.01, round((self.right_edge_offset/5), 2))
-              if self.road_edge_offset < self.right_edge_offset:
-                self.road_edge_offset = self.right_edge_offset
-        elif left_edge_prob > 0.3 and left_nearside_prob < 0.3 and left_close_prob > 0.4 and right_nearside_prob >= left_nearside_prob and self.left_lane_to_left_edge_width < lane_to_edge_threshold:
-          if self.left_edge_offset != 0.0 and self.road_edge_offset != self.left_edge_offset:
-            if self.road_edge_offset < self.left_edge_offset:
-              self.road_edge_offset += max(0.01, round((self.left_edge_offset/5), 2))
-              if self.road_edge_offset > self.left_edge_offset:
-                self.road_edge_offset = self.left_edge_offset
-            elif self.road_edge_offset > self.left_edge_offset:
-              self.road_edge_offset -= max(0.01, round((self.left_edge_offset/5), 2))
-              if self.road_edge_offset < self.left_edge_offset:
-                self.road_edge_offset = self.left_edge_offset
-        else:
-          if self.road_edge_offset != 0.0:
-            if self.road_edge_offset > 0.0:
-              self.road_edge_offset -= max(0.01, round((self.road_edge_offset/5), 2))
-              if self.road_edge_offset < 0.0:
-                self.road_edge_offset = 0.0
-            elif self.road_edge_offset < 0.0:
-              self.road_edge_offset += max(0.01, round((self.road_edge_offset/5), 2))
-              if self.road_edge_offset > 0.0:
-                self.road_edge_offset = 0.0
-        self.path_offset2 = self.road_edge_offset
-    else:
-      self.road_edge_offset = 0.0
-      self.path_offset2 = self.road_edge_offset
-
-    self.total_camera_offset = self.camera_offset + self.road_edge_offset
+    self._refresh_edge_calibration(md)
 
     lane_lines = md.laneLines
     edges = md.roadEdges
@@ -207,27 +109,62 @@ class LanePlanner:
                                      edges[0].y[0], edges[1].y[0], lane_lines[1].y[0], lane_lines[2].y[0])
 
     if len(lane_lines) >= 4 and len(lane_lines[0].t) == TRAJECTORY_SIZE:
-      self.ll_t = (np.array(lane_lines[1].t) + np.array(lane_lines[2].t))/2
-      # left and right ll x is the same
-      self.ll_x = lane_lines[1].x
-      self.lll_y = np.array(lane_lines[1].y) + self.total_camera_offset
-      self.rll_y = np.array(lane_lines[2].y) + self.total_camera_offset
-      self.lll_prob = md.laneLineProbs[1]
-      self.rll_prob = md.laneLineProbs[2]
-      self.lll_std = md.laneLineStds[1]
-      self.rll_std = md.laneLineStds[2]
+      inner_left, inner_right = lane_lines[1], lane_lines[2]
+      self.ll_t = (np.array(inner_left.t) + np.array(inner_right.t)) / 2
+      self.ll_x = inner_left.x
+      offset = self.total_camera_offset
+      self.lll_y, self.rll_y = (np.array(line.y) + offset for line in (inner_left, inner_right))
+      self.lll_prob, self.rll_prob = md.laneLineProbs[1], md.laneLineProbs[2]
+      self.lll_std, self.rll_std = md.laneLineStds[1], md.laneLineStds[2]
 
     if len(edges[0].t) == TRAJECTORY_SIZE:
-      self.le_y = np.array(edges[0].y) + md.roadEdgeStds[0] * 0.4
-      self.re_y = np.array(edges[1].y) - md.roadEdgeStds[1] * 0.4
+      self.le_y, self.re_y = (
+        np.array(edge.y) + sign * md.roadEdgeStds[index] * 0.4
+        for index, (edge, sign) in enumerate(((edges[0], 1), (edges[1], -1)))
+      )
     else:
-      self.le_y = self.lll_y
-      self.re_y = self.rll_y
+      self.le_y, self.re_y = self.lll_y, self.rll_y
 
-    desire_state = md.meta.desireState
-    if len(desire_state):
-      self.l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]
-      self.r_lane_change_prob = desire_state[log.Desire.laneChangeRight]
+    intent = md.meta.desireState
+    if len(intent):
+      self.l_lane_change_prob, self.r_lane_change_prob = (
+        intent[log.Desire.laneChangeLeft], intent[log.Desire.laneChangeRight])
+
+  def _refresh_edge_calibration(self, model):
+    # KYD: retain the manual road-edge adjustment in model mode.
+    if self.lanefull_mode or (self.left_edge_offset == 0.0 and self.right_edge_offset == 0.0):
+      self.road_edge_offset = 0.0
+    else:
+      self._step_edge_offset(model)
+    self.path_offset2 = self.road_edge_offset
+    self.total_camera_offset = self.camera_offset + self.road_edge_offset
+
+  def _step_edge_offset(self, model):
+    p = model.laneLineProbs
+    edge_quality = tuple(np.clip(1.0 - model.roadEdgeStds[index], 0.0, 1.0) for index in (0, 1))
+    self.right_lane_to_right_edge_width = abs(self.rll_y[0] - model.roadEdges[1].y[0])
+    self.left_lane_to_left_edge_width = abs(self.lll_y[0] - model.roadEdges[0].y[0])
+    self.timer2 += DT_MDL
+    if self.timer2 <= 1.0:
+      return
+    self.timer2 = 0.0
+    remaining = self.road_edge_offset
+    target = 0.0
+    if not (p[0] < .2 and p[3] < .2):
+      for quality, outer, inner, opposite, width, offset in (
+        (edge_quality[1], p[3], p[2], p[0], self.right_lane_to_right_edge_width, self.right_edge_offset),
+        (edge_quality[0], p[0], p[1], p[3], self.left_lane_to_left_edge_width, self.left_edge_offset),
+      ):
+        if quality > .3 and outer < .3 and inner > .4 and opposite >= outer and width < 2.6:
+          if offset == 0.0:
+            return
+          target = offset
+          break
+    if remaining == target:
+      return
+    step_source = remaining if target == 0.0 else target
+    step = max(.01, round(step_source / 5, 2))
+    self.road_edge_offset = min(remaining + step, target) if remaining < target else max(remaining - step, target)
 
   def _get_lane_center_offset(self, CS, laneline_active):
     # Positive y is right. Keep this preference separate from camera calibration.
@@ -332,118 +269,52 @@ class LanePlanner:
     self.effective_camera_offset = self.total_camera_offset+self.lane_position_offset/(2.+max(0., self.d_prob))
     return self.lane_position_offset
 
-  def get_d_path(self, CS, v_ego, path_t, path_xyz, curve_speed):
-    #if v_ego > 0.1:
-    #  self.lane_width_updated_count = max(0, self.lane_width_updated_count - 1)
-    # Reduce reliance on lanelines that are too far apart or
-    # will be in a few seconds
-    l_prob, r_prob = self.lll_prob, self.rll_prob
-    width_pts = self.rll_y - self.lll_y
-    prob_mods = []
-    for t_check in (0.0, 1.5, 3.0):
-      width_at_t = np.interp(t_check * (v_ego + 7), self.ll_x, width_pts)
-      #prob_mods.append(np.interp(width_at_t, [4.0, 5.0], [1.0, 0.0]))
-      prob_mods.append(np.interp(width_at_t, [4.5, 6.0], [1.0, 0.0]))
-    mod = min(prob_mods)
-    l_prob *= mod
-    r_prob *= mod
+  def _lane_centerline(self, speed):
+    # KYD: keep the cached width unless both inner lines have enough confidence.
+    separation = self.rll_y - self.lll_y
+    lookahead = np.array((0.0, 1.5, 3.0)) * (speed + 7)
+    forecast_width = np.interp(lookahead, self.ll_x, separation)
+    width_quality = min(np.interp(forecast_width, (4.5, 6.0), (1.0, 0.0)))
+    precision = np.interp((self.lll_std, self.rll_std), (.15, .3), (1.0, 0.0))
+    self.l_prob, self.r_prob = (
+      (raw * width_quality) * quality
+      for raw, quality in zip((self.lll_prob, self.rll_prob), precision, strict=True)
+    )
+    update_width = self.l_prob > .5 and self.r_prob > .5 and self.lane_change_multiplier > .5
+    sample = abs(separation[0]) if update_width else self.lane_width_last
+    self.lane_width_estimate.update(sample)
+    self.lane_width = self.lane_width_estimate.x
+    if update_width:
+      self.lane_width_last = self.lane_width
+    self.d_prob = 1.0 if update_width else max(self.l_prob, self.r_prob)
 
-    # Reduce reliance on uncertain lanelines
-    l_std_mod = np.interp(self.lll_std, [.15, .3], [1.0, 0.0])
-    r_std_mod = np.interp(self.rll_std, [.15, .3], [1.0, 0.0])
-    l_prob *= l_std_mod
-    r_prob *= r_std_mod
+    # Keep the separate inward projections to preserve numerical rounding.
+    half_width = min(4.0, self.lane_width) / 2.0
+    return ((self.lll_y + half_width) + (self.rll_y - half_width)) / 2.0
 
-    self.l_prob, self.r_prob = l_prob, r_prob
+  def _update_road_bias(self, speed, curve_speed):
+    # KYD: filter the signed curve and neighbor-lane adjustments before path blending.
+    for width, smoother in ((self.lane_width_left, self.lane_width_left_filtered),
+                            (self.lane_width_right, self.lane_width_right_filtered)):
+      if width > 0:
+        smoother.update(width)
+    left, right = self.lane_width_left_filtered.x, self.lane_width_right_filtered.x
+    neighbors_symmetric = (left > 2.2 and right > 2.2) or (left < 2.0 and right < 2.0)
+    neighbor_shift = 0.0
+    if not self.lanefull_mode and not neighbors_symmetric:
+      preference = self.adjustLaneOffset if left > right else -self.adjustLaneOffset
+      neighbor_shift = np.interp(self.lane_width, (2.5, 2.9), (0.0, preference))
+    bend_shift = np.interp(abs(curve_speed), (50, 200), (self.adjustCurveOffset, 0.0)) * np.sign(curve_speed)
+    combined = bend_shift + neighbor_shift if bend_shift * neighbor_shift < 0 else max(bend_shift, neighbor_shift, key=abs)
+    shift = np.clip(combined + 0.0, -.4, .4)
+    self.d_prob *= self.lane_change_multiplier
+    if not self.lane_change_multiplier < .5:
+      self.lane_offset_filtered.update(np.interp(self.d_prob, (0, .3), (0, shift)))
+    self.d_prob *= np.interp(speed * 3.6, (5., 10.), (0.0, 1.0))
 
-    # Find current lanewidth
-    current_lane_width = abs(self.rll_y[0] - self.lll_y[0])
-
-    both_lane_available = False
-    #speed_lane_width = np.interp(v_ego*3.6, [0., 60.], [2.8, 3.5])
-    if l_prob > 0.5 and r_prob > 0.5 and self.lane_change_multiplier > 0.5:
-      both_lane_available = True
-      #self.lane_width_updated_count = max_updated_count
-      self.lane_width_estimate.update(current_lane_width)
-      self.lane_width_last = self.lane_width_estimate.x
-    #elif self.lane_width_updated_count <= 0 and v_ego > 0.1:   # 양쪽차선이 없을때.... 일정시간후(10초)부터 speed차선폭 적용함.
-    #  self.lane_width_estimate.update(speed_lane_width)
-    else:
-      self.lane_width_estimate.update(self.lane_width_last)
-
-    self.lane_width =  self.lane_width_estimate.x
-    clipped_lane_width = min(4.0, self.lane_width)
-    path_from_left_lane = self.lll_y + clipped_lane_width / 2.0
-    path_from_right_lane = self.rll_y - clipped_lane_width / 2.0
-
-    # 가장 차선이 진한쪽으로 골라서..
-    self.d_prob = max(l_prob, r_prob) if not both_lane_available else 1.0
-
-    # 좌/우의 차선폭을 필터링.
-    if self.lane_width_left > 0:
-      self.lane_width_left_filtered.update(self.lane_width_left)
-      #self.lane_width_left_filtered.x = self.lane_width_left #바로적용
-    if self.lane_width_right > 0:
-      self.lane_width_right_filtered.update(self.lane_width_right)
-      #self.lane_width_right_filtered.x = self.lane_width_right #바로적용
-
-    ADJUST_OFFSET_LIMIT = 0.4 #max(self.adjustLaneOffset, self.adjustCurveOffset)
-    offset_curve = 0.0
-    ## curve offset
-    offset_curve = np.interp(abs(curve_speed), [50, 200], [self.adjustCurveOffset, 0.0]) * np.sign(curve_speed)
-
-    offset_lane = 0.0
-    if self.lane_width_left_filtered.x > 2.2 and self.lane_width_right_filtered.x > 2.2: #양쪽에 차로가 여유 있는경우
-      offset_lane = 0.0
-    elif self.lane_width_left_filtered.x < 2.0 and self.lane_width_right_filtered.x < 2.0: #양쪽에 차로가 여유 없는경우
-      offset_lane = 0.0
-    elif self.lane_width_left_filtered.x > self.lane_width_right_filtered.x:
-      offset_lane = np.interp(self.lane_width, [2.5, 2.9], [0.0, self.adjustLaneOffset]) # 차선이 좁으면 안함..
-    else:
-      offset_lane = np.interp(self.lane_width, [2.5, 2.9], [0.0, -self.adjustLaneOffset]) # 차선이 좁으면 안함..
-
-    if self.lanefull_mode:
-      offset_lane = 0.0
-
-    #select lane path
-    lane_path_y = (path_from_left_lane + path_from_right_lane) / 2.
-
-    use_laneless_center_adjust = False
-    if use_laneless_center_adjust:
-      ## 0.5초 앞의 중심을 보도록함.
-      lane_path_y_center = np.interp(0.5, path_t, lane_path_y)
-      path_xyz_y_center = np.interp(0.5, path_t, path_xyz[:,1])
-      #lane_path_y_center = lane_path_y[0]
-      #path_xyz_y_center = path_xyz[:,1][0]
-      diff_center = (lane_path_y_center - path_xyz_y_center) if not self.lanefull_mode else 0.0
-    else:
-      diff_center = 0.0
-    #print("center = {:.2f}={:.2f}-{:.2f}, lanefull={}".format(diff_center, lane_path_y_center, path_xyz_y_center, self.lanefull_mode))
-    #diff_center = lane_path_y[5] - path_xyz[:,1][5] if not self.lanefull_mode else 0.0
-    if offset_curve * offset_lane < 0:
-      offset_total = np.clip(offset_curve + offset_lane + diff_center, - ADJUST_OFFSET_LIMIT, ADJUST_OFFSET_LIMIT)
-    else:
-      offset_total = np.clip(max(offset_curve, offset_lane, key=abs) + diff_center, - ADJUST_OFFSET_LIMIT, ADJUST_OFFSET_LIMIT)
-
-    ## self.d_prob = 0 if lane_changing
-    self.d_prob *= self.lane_change_multiplier  ## 차선변경중에는 꺼버림.
-    if self.lane_change_multiplier < 0.5:
-      #self.lane_offset_filtered.x = 0.0
-      pass
-    else:
-      self.lane_offset_filtered.update(np.interp(self.d_prob, [0, 0.3], [0, offset_total]))
-
-    ## laneless at lowspeed
-    self.d_prob *= np.interp(v_ego*3.6, [5., 10.], [0.0, 1.0])
-
-    #self.debugText = "OFFSET({:.2f}={:.2f}+{:.2f}+{:.2f}),Vc:{:.2f},dp:{:.1f},lf:{},lrw={:.1f}|{:.1f}|{:.1f}".format(
-    #  self.lane_offset_filtered.x,
-    #  diff_center, offset_lane, offset_curve,
-    #  curve_speed,
-    #  self.d_prob, self.lanefull_mode,
-    #  self.lane_width_left_filtered.x, self.lane_width, self.lane_width_right_filtered.x)
-
-    original_model_y = path_xyz[:,1].copy()
+  def _blend_lane_reference(self, CS, path_t, lateral, centerline):
+    # KYD: blend the lane path only after confirmation and retain a bounded release from it.
+    original_model_y = lateral.copy()
     laneline_active = False
     next_lane_weight = 0.0
     # Preserve an established lane path through only a brief, mild confidence
@@ -460,25 +331,34 @@ class LanePlanner:
       laneline_active = True
       safe_idxs = np.isfinite(self.ll_t)
       if safe_idxs[0]:
-        lane_path_y_interp = np.interp(path_t, self.ll_t[safe_idxs], lane_path_y[safe_idxs])
+        aligned_center = np.interp(path_t, self.ll_t[safe_idxs], centerline[safe_idxs])
         # After the existing confirmation, acquire the lane path over 0.5 s.
         # Loss of confidence or leaving lane mode still releases it immediately.
         next_lane_weight = min(self.d_prob, self.lane_path_weight + DT_MDL / 0.5)
-        path_xyz[:,1] = next_lane_weight * lane_path_y_interp + (1.0 - next_lane_weight) * path_xyz[:,1]
+        lateral[:] = next_lane_weight * aligned_center + (1.0 - next_lane_weight) * lateral
     release_allowed = (self.lane_position_ready and self.narrow_right_ready and
                        self.lane_change_multiplier>.5 and not CS.leftBlinker and
                        not CS.rightBlinker and not getattr(CS,'steeringPressed',False))
     if laneline_active:
-      self.lane_release_delta = path_xyz[:,1]-original_model_y
+      self.lane_release_delta = lateral - original_model_y
       self.lane_release_remaining = .35
     elif release_allowed and self.lane_release_remaining>0.:
       self.lane_release_remaining = max(0.,self.lane_release_remaining-DT_MDL)
-      path_xyz[:,1] += np.clip(self.lane_release_delta,-.15,.15)*(self.lane_release_remaining/.35)
+      lateral[:] += np.clip(self.lane_release_delta, -.15, .15) * (self.lane_release_remaining / .35)
     else:
       self.lane_release_remaining = 0.
     self.lane_path_weight = next_lane_weight
+    return laneline_active
 
+  def get_d_path(self, CS, v_ego, path_t, path_xyz, curve_speed):
+    centerline = self._lane_centerline(v_ego)
+    self._update_road_bias(v_ego, curve_speed)
+    laneline_active = self._blend_lane_reference(CS, path_t, path_xyz[:, 1], centerline)
+    self._apply_path_offsets(CS, path_xyz, laneline_active)
+    return path_xyz, laneline_active
 
+  def _apply_path_offsets(self, CS, path_xyz, laneline_active):
+    # KYD: apply calibration and road-boundary guards after lane/model blending.
     reference_model = self.narrow_road_model
     reference_stamp = getattr(reference_model, 'timestampEof', 0)*1e-9
     self.single_lane_reference.update(
@@ -533,42 +413,21 @@ class LanePlanner:
     path_xyz[:,1] += center_shift
     self.offset_total = self.lane_offset_filtered.x + lane_center_offset + position_offset + self.narrow_right_shift + self.boundary_shift + center_shift
 
-    return path_xyz, laneline_active
 
   def calculate_plan_yaw_and_yaw_rate(self, path_xyz):
-    if path_xyz.shape[0] < 3:
-        # 너무 짧으면 직진 가정
-        N = path_xyz.shape[0]
-        return np.zeros(N), np.zeros(N)
+    points = path_xyz[:, :2]
+    count = len(points)
+    if count < 3 or np.allclose(points, points[0]):
+      return np.zeros(count), np.zeros(count)
 
-    # x, y 추출
-    x = path_xyz[:, 0]
-    y = path_xyz[:, 1]
-
-    # 모두 동일한 점인지 확인
-    if np.allclose(x, x[0]) and np.allclose(y, y[0]):
-        return np.zeros(len(x)), np.zeros(len(x))
-
-    # 안전한 diff 계산
-    dx = np.diff(x)
-    dy = np.diff(y)
-    mask = (dx == 0) & (dy == 0)
-    dx[mask] = 1e-4
-    dy[mask] = 0.0
-
-    yaw = np.arctan2(dy, dx)
-    yaw = np.append(yaw, yaw[-1])  # N-1 → N
-    yaw = np.unwrap(yaw)
-
-    dx_full = np.clip(np.diff(x), 1e-4, None)
-    yaw_rate = np.diff(yaw) / dx_full
-    yaw_rate = np.append(yaw_rate, yaw_rate[-1])
-    yaw_rate = np.append(yaw_rate, 0.0)
-
-    # NaN/Inf 방어
-    if np.any(np.isnan(yaw_rate)) or np.any(np.isinf(yaw_rate)):
-        yaw_rate = np.zeros_like(yaw_rate)
-    if np.any(np.isnan(yaw)) or np.any(np.isinf(yaw)):
-        yaw = np.zeros_like(yaw)
-
-    return yaw, yaw_rate
+    longitudinal_step, lateral_step = np.diff(points, axis=0).T
+    repeated_point = (longitudinal_step == 0) & (lateral_step == 0)
+    safe_dx, safe_dy = longitudinal_step.copy(), lateral_step.copy()
+    safe_dx[repeated_point], safe_dy[repeated_point] = 1e-4, 0.0
+    segment_headings = np.arctan2(safe_dy, safe_dx)
+    headings = np.unwrap(np.pad(segment_headings, (0, 1), mode='edge'))
+    slope = np.diff(headings) / np.clip(longitudinal_step, 1e-4, None)
+    # KYD: the legacy reference repeats its last rate then adds a terminal zero.
+    rates = np.concatenate((slope, [slope[-1], 0.0]))
+    return (headings if np.isfinite(headings).all() else np.zeros_like(headings),
+            rates if np.isfinite(rates).all() else np.zeros_like(rates))

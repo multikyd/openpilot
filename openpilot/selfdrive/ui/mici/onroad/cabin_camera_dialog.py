@@ -149,6 +149,7 @@ class BaseCabinCameraDialog(Widget):
               alignment_vertical=TextAlignmentVertical.BOTTOM,
               color=rl.Color(255, 255, 255, int(255 * 0.9)))
 
+  # KYD: Reuse the eye and glasses textures after the first load.
   def _load_eye_textures(self):
     """Lazy load eye textures"""
     if self._eye_fill_texture is None:

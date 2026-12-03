@@ -2,12 +2,47 @@
 import json
 import socket
 import threading
+import time
 
 from openpilot.selfdrive.kisapilot.nav_source import NaviSourceMux as NaviSourceMux
 
 DISCOVERY_PORTS = (7705, 17705, 17706)
 READ_TIMEOUT = 10.0
 MAX_LINE = 2 * 1024 * 1024
+
+
+def receive_datagrams(port, label, on_disconnect=None, *, broadcast=False):
+  # KYD: Keep the legacy app sockets on their existing ports and retry cadence.
+  while True:
+    try:
+      with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as channel:
+        if broadcast:
+          channel.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        channel.settimeout(10)
+        channel.bind(("" if broadcast else "0.0.0.0", port))
+        print(f"#########{label}: UDP thread started...")
+        while True:
+          try:
+            data, sender = channel.recvfrom(4096)
+            if not data:
+              raise ConnectionError("No data received")
+          except TimeoutError:
+            if on_disconnect is not None:
+              on_disconnect()
+            time.sleep(1)
+            continue
+          except Exception as error:
+            print(f"{label}: error...: {error}")
+            if on_disconnect is not None:
+              on_disconnect()
+            break
+          yield data, sender
+        time.sleep(1)
+    except Exception as error:
+      if on_disconnect is not None:
+        on_disconnect()
+      print(f"Network error, retrying...: {error}")
+      time.sleep(2)
 
 
 class NaviTcpServer:

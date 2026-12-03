@@ -39,21 +39,21 @@ BU_: XXX CAMERA FRONT_RADAR ADRV APRK
 BO_ 80 LKAS: 16 XXX
  SG_ CHECKSUM : 0|16@1+ (1,0) [0|65535] "" XXX
  SG_ COUNTER : 16|8@1+ (1,0) [0|255] "" XXX
- SG_ LKA_MODE : 24|3@1+ (1,0) [0|7] "" XXX
- SG_ LKA_ACTIVE : 27|2@1+ (1,0) [0|255] "" XXX
- SG_ LKA_WARNING : 32|1@1+ (1,0) [0|1] "" XXX
- SG_ LKA_ICON : 38|2@1+ (1,0) [0|255] "" XXX
- SG_ FCA_SYSWARN : 40|1@0+ (1,0) [0|1] "" XXX
- SG_ TORQUE_REQUEST : 41|11@1+ (1,-1024) [0|4095] "" XXX
- SG_ STEER_REQ : 52|1@1+ (1,0) [0|1] "" XXX
+ SG_ LKA_OptUsmSta : 24|3@1+ (1,0) [0|7] "" XXX
+ SG_ LANE_ASSIST_STATE : 27|2@1+ (1,0) [0|255] "" XXX
+ SG_ LANE_WARNING : 32|1@1+ (1,0) [0|1] "" XXX
+ SG_ LANE_ASSIST_INDICATOR : 38|2@1+ (1,0) [0|255] "" XXX
+ SG_ COLLISION_WARNING : 40|1@0+ (1,0) [0|1] "" XXX
+ SG_ StrTqReqVal : 41|11@1+ (1,-1024) [0|4095] "" XXX
+ SG_ STEER_REQUESTED : 52|1@1+ (1,0) [0|1] "" XXX
  SG_ LFA_BUTTON : 56|1@1+ (1,0) [0|255] "" XXX
- SG_ VALUE63 : 63|4@0+ (1,0) [0|15] "" XXX
- SG_ VALUE64 : 64|8@1+ (1,0) [0|255] "" XXX
- SG_ NEW_SIGNAL_1 : 75|4@0+ (1,0) [0|15] "" XXX
- SG_ LKAS_ANGLE_ACTIVE : 77|2@0+ (1,0) [0|3] "" XXX
- SG_ HAS_LANE_SAFETY : 80|1@0+ (1,0) [0|1] "" XXX
- SG_ LKAS_ANGLE_CMD : 82|14@1- (-0.1,0) [0|511] "" XXX
- SG_ LKAS_ANGLE_MAX_TORQUE : 96|8@1+ (1,0) [0|255] "" XXX
+ SG_ LKA_SysWrn : 63|4@0+ (1,0) [0|15] "" XXX
+ SG_ Damping_Gain : 64|8@1+ (1,0) [0|255] "" XXX
+ SG_ RAW_BIT_75_WIDTH_4 : 75|4@0+ (1,0) [0|15] "" XXX
+ SG_ ANGLE_CONTROL_STATE : 77|2@0+ (1,0) [0|3] "" XXX
+ SG_ LANE_SAFETY_MENU : 80|1@0+ (1,0) [0|1] "" XXX
+ SG_ STEER_ANGLE_REQUEST : 82|14@1- (-0.1,0) [0|511] "" XXX
+ SG_ ANGLE_TORQUE_LIMIT : 96|8@1+ (1,0) [0|255] "" XXX
  SG_ VALUE104 : 104|8@1+ (1,0) [0|255] "" XXX
 
 BO_ 81 ADRV_0x51: 32 ADRV
@@ -226,10 +226,12 @@ BO_ 702 CAM_0x2be: 32 CAMERA
 
 CM_ BO_ 676 "Contains signals with detailed lane line information. Used by ADAS ECU on HDA 2 vehicles to operate LFA.";
 
-CM_ SG_ 80 HAS_LANE_SAFETY "If 0, hides LKAS 'Lane Safety' menu from vehicle settings";
+CM_ SG_ 80 LANE_SAFETY_MENU "If 0, hides LKAS 'Lane Safety' menu from vehicle settings";
 CM_ SG_ 676 LEFT_LANE_LINE "Left lane line confidence";
 CM_ SG_ 676 RIGHT_LANE_LINE "Right lane line confidence";
-VAL_ 80 LKA_ICON 0 "hidden" 1 "grey" 2 "green" 3 "flashing green" ;
-VAL_ 80 LKA_MODE 1 "warning only" 2 "assist" 6 "off" ;
+VAL_ 80 LANE_ASSIST_INDICATOR 0 "hidden" 1 "grey" 2 "green" 3 "flashing green" ;
+VAL_ 80 LKA_OptUsmSta 1 "warning only" 2 "assist" 6 "off" ;
 VAL_ 676 LEFT_LANE_LINE 0 "Not Detected" 1 "Low Confidence" 2 "Medium Confidence" 3 "High Confidence";
 VAL_ 676 RIGHT_LANE_LINE 0 "Not Detected" 1 "Low Confidence" 2 "Medium Confidence" 3 "High Confidence";
+
+CM_ "KYD: Preserve the local LKAS field layouts used by CAN FD platforms while keeping the shared frame names.";

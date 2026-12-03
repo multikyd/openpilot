@@ -19,7 +19,7 @@ from opendbc.car.fw_versions import ObdCallback
 from opendbc.car.car_helpers import get_car, interfaces
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
-from openpilot.selfdrive.car.cruise import KisaCruiseHelper
+from openpilot.selfdrive.car.cruise import VCruiseHelper
 
 REPLAY = "REPLAY" in os.environ
 
@@ -147,7 +147,7 @@ class Car:
     self.params.put("CarParamsCache", cp_bytes)
     self.params.put("CarParamsPersistent", cp_bytes)
 
-    self.v_cruise_helper = KisaCruiseHelper(self.CP)
+    self.v_cruise_helper = VCruiseHelper(self.CP, kyd_params=self.params)
 
     self.is_metric = self.params.get_bool("IsMetric")
 
@@ -180,22 +180,8 @@ class Car:
       self.can_log_mono_time = messaging.log_from_bytes(can_strs[0]).logMonoTime
 
     RD: structs.RadarDataT | None = self.RI.update_with_ego_motion(CS.vEgo, CS.aEgo, rcv_time, can_list)
-    self.v_cruise_helper.update_v_cruise(CS, self.sm, self.is_metric)
-
-    if self.v_cruise_helper._paddle_decel_active:
-      v_cruise_kph = v_cruise_cluster_kph = 0
-    else:
-      v_cruise_kph = self.v_cruise_helper.v_cruise_kph
-      v_cruise_cluster_kph = self.v_cruise_helper.v_cruise_cluster_kph
-    CS.vCruise = float(v_cruise_kph)
-    CS.vCruiseCluster = float(v_cruise_cluster_kph)
-    CS.softHoldActive = self.v_cruise_helper._soft_hold_active
-    CS.activateCruise = self.v_cruise_helper._activate_cruise
-    CS.latEnabled = self.v_cruise_helper._lat_enabled
-    CS.useLaneLineSpeed = self.v_cruise_helper.useLaneLineSpeedApply
-    CS.kisaCruise = 1 if self.v_cruise_helper.kisa_cruise_active else 0
-    CS.cruiseGap = self.v_cruise_helper.cruiseGap if self.sm['longitudinalPlan'].enableSpeedTF >= 0 else int(self.sm['longitudinalPlan'].personality + 1)
-    CS.gasTok = self.v_cruise_helper.gas_tok
+    self.v_cruise_helper.update_kyd_cruise(CS, self.sm, self.is_metric)
+    self.v_cruise_helper.publish_kyd_state(CS, self.sm["longitudinalPlan"])
 
     self.CI.CS.softHoldActive = CS.softHoldActive
     return CS, RD

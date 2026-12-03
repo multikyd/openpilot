@@ -60,8 +60,8 @@ class TurnIntent(Widget):
     self._turn_intent_alpha_filter = FirstOrderFilter(0, 0.05, 1 / gui_app.target_fps)
     self._turn_intent_rotation_filter = FirstOrderFilter(0, 0.1, 1 / gui_app.target_fps)
 
-    self._txt_turn_intent_left: rl.Texture = gui_app.texture('icons_mici/turn_intent_left.png', 50, 20)
-    self._txt_turn_intent_right: rl.Texture = gui_app.texture('icons_mici/turn_intent_left.png', 50, 20, flip_x=True)
+    self._txt_turn_intent_left: rl.Texture = gui_app.texture('icons/arrow-right.png', 20, 20, flip_x=True)
+    self._txt_turn_intent_right: rl.Texture = gui_app.texture('icons/arrow-right.png', 20, 20)
 
   def _render(self, _):
     if self._turn_intent_alpha_filter.x > 1e-2:
@@ -133,8 +133,6 @@ class HudRenderer(Widget):
     self._torque_bar = TorqueBar()
 
     self._txt_wheel: rl.Texture = gui_app.texture('icons_mici/wheel.png', 50, 50)
-    self._txt_wheel_critical: rl.Texture = gui_app.texture('icons_mici/wheel_critical.png', 50, 50)
-    self._txt_exclamation_point: rl.Texture = gui_app.texture('icons_mici/exclamation_point.png', 9, 44)
     self._txt_chestnut: rl.Texture = gui_app.texture('icons_mici/chestnut.png', 60, 44)
     self._txt_chestnut_green: rl.Texture = gui_app.texture('icons_mici/chestnut_green.png', 60, 44)
     self._txt_chestnut_orange: rl.Texture = gui_app.texture('icons_mici/chestnut_orange.png', 75, 44)
@@ -217,6 +215,10 @@ class HudRenderer(Widget):
 
     if self.is_cruise_set:
       self._draw_set_speed(rect)
+    else:
+      # KYD UI: Release the speed overlay when the current set speed disappears.
+      self.setspeed_changed = False
+      self._set_speed_alpha_filter.x = 0.
 
     self._draw_model_source(rect)
 
@@ -249,7 +251,12 @@ class HudRenderer(Widget):
           text = "Impact saved"
         if not ui_state.is_metric and ('next ' in text or 'target ' in text):
           prefix, speed = text.rsplit(' ', 1)
-          text = f"{prefix} {round(float(speed) * KM_TO_MILE)}"
+          # KYD UI: Invalid speed text should still leave the HUD usable.
+          try:
+            speed_kph = float(speed)
+          except ValueError:
+            speed_kph = math.nan
+          text = f"{prefix} {round(speed_kph * KM_TO_MILE)}" if math.isfinite(speed_kph) else "Impact saved"
         size = 22
         width = measure_text_cached(self._font_bold, text, size).x
         rl.draw_rectangle_rounded(rl.Rectangle(rect.x+108, rect.y+188, 288, 46), .2, 8, rl.Color(0, 0, 0, 220))
@@ -338,7 +345,7 @@ class HudRenderer(Widget):
 
   # KYD UI: Anchor the steering indicator in the lower-left notice position.
   def _draw_steering_wheel(self, rect: rl.Rectangle) -> None:
-    wheel_txt = self._txt_wheel_critical if self._show_wheel_critical else self._txt_wheel
+    wheel_txt = self._txt_wheel
 
     if self._show_wheel_critical:
       self._wheel_alpha_filter.update(255)
@@ -368,16 +375,15 @@ class HudRenderer(Widget):
     dest_rect = rl.Rectangle(pos_x, pos_y, wheel_txt.width, wheel_txt.height)
     origin = rl.Vector2(wheel_txt.width / 2, wheel_txt.height / 2)
 
-    # color and draw
-    color = rl.Color(255, 255, 255, int(self._wheel_alpha_filter.x))
+    # KYD UI: use the shared wheel texture and retain the separate critical warning mark.
+    wheel_rgb = (255, 115, 0) if self._show_wheel_critical else (255, 255, 255)
+    color = rl.Color(*wheel_rgb, int(self._wheel_alpha_filter.x))
     rl.draw_texture_pro(wheel_txt, src_rect, dest_rect, origin, rotation, color)
 
     if self._show_wheel_critical:
-      # Draw exclamation point icon
-      EXCLAMATION_POINT_SPACING = 10
-      exclamation_pos_x = pos_x - self._txt_exclamation_point.width / 2 + wheel_txt.width / 2 + EXCLAMATION_POINT_SPACING
-      exclamation_pos_y = pos_y - self._txt_exclamation_point.height / 2
-      rl.draw_texture_ex(self._txt_exclamation_point, rl.Vector2(exclamation_pos_x, exclamation_pos_y), 0.0, 1.0, rl.WHITE)
+      mark_x = pos_x + wheel_txt.width // 2 + 10
+      rl.draw_rectangle_rounded(rl.Rectangle(mark_x - 4, pos_y - 22, 8, 30), 1.0, 8, rl.WHITE)
+      rl.draw_circle(mark_x, pos_y + 17, 4, rl.WHITE)
 
   # KYD UI: Use KYD cruise settings for the temporary set-speed overlay.
   def _draw_set_speed(self, rect: rl.Rectangle) -> None:

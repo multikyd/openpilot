@@ -207,6 +207,7 @@ def _worker(inbox, outbox, path):
       pass
 
 
+# KYD: Track the lead vehicle with optional inference in a separate worker.
 class BrakeVehicleModel:
   def __init__(self):
     variant = os.getenv('LEAD_BRAKE_VARIANT', 'auto')

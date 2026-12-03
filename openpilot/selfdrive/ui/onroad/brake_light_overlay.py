@@ -13,6 +13,7 @@ from openpilot.selfdrive.ui.onroad.brake_vehicle_model import BrakeVehicleModel,
 from openpilot.selfdrive.ui.onroad.brake_lights import AdaptiveLamps, VehicleOutline, copy_nv12_roi, nv12_crop, project_search
 
 
+# KYD: Track a radar lead in the displayed camera and publish brake-light observations.
 class BrakeLightOverlay:
   def __init__(self):
     self.enabled = os.environ.get("LEAD_BRAKE_LIGHTS_UI", "1") != "0"

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import sys
 import os
 import re
 import datetime
@@ -70,6 +71,7 @@ def run(cmd: list[str], cwd: str | None = None) -> str:
   return subprocess.check_output(cmd, cwd=cwd, stderr=subprocess.STDOUT, encoding='utf8')
 
 
+# KYD: Run the checkout's LFS wrapper through Bash when the script is present.
 def run_lfs(action: str, cwd: str) -> str:
   script = os.path.join(cwd, "tools", "lfs.sh")
   if os.path.isfile(script):
@@ -424,7 +426,7 @@ def main() -> None:
 
   if params.get_bool("DisableUpdates"):
     cloudlog.warning("updates are disabled by the DisableUpdates param")
-    exit(0)
+    sys.exit(0)
 
   with open(LOCK_FILE, 'w') as ov_lock_fd:
     try:

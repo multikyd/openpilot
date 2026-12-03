@@ -685,20 +685,22 @@ class RadarD:
     return is_corner_track_id(t.identifier, self.stable_corner_ids)
 
   def _matching_front_track(self, corner: Track, front_tracks: dict[int, Track]) -> Track | None:
-    matches = []
-    for t in front_tracks.values():
-      if not t.measured or t.cnt <= 2:
+    # KYD: select the earliest confirmed track when two front matches have the same error.
+    best_track = None
+    best_error = math.inf
+    for front in front_tracks.values():
+      if not front.measured or front.cnt <= 2:
         continue
-      if abs(t.dRel - corner.dRel) > CORNER_FRONT_MATCH_DREL:
+      distance_error = abs(front.dRel - corner.dRel)
+      if distance_error > CORNER_FRONT_MATCH_DREL:
         continue
-      if abs(t.vRel - corner.vRel) > CORNER_FRONT_MATCH_VREL:
+      speed_error = abs(front.vRel - corner.vRel)
+      if speed_error > CORNER_FRONT_MATCH_VREL:
         continue
-      matches.append(t)
-
-    if not matches:
-      return None
-
-    return min(matches, key=lambda t: abs(t.dRel - corner.dRel) + abs(t.vRel - corner.vRel))
+      error = distance_error + speed_error
+      if best_track is None or error < best_error:
+        best_track, best_error = front, error
+    return best_track
 
   def _corner_in_lane_ok(self, t: Track, stopped: bool = False, matched_front: bool = False) -> bool:
     if not self.lane_line_available:
