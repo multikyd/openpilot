@@ -1,9 +1,9 @@
-"""Limit only the first acceleration drop of an unconstrained bump approach."""
+"""Rate-limit an unconstrained bump approach until the crossing needs full braking."""
 import math
 
 
 class BumpBrakeEntry:
-  JERK = 1.5  # m/s^3, downward acceleration change during entry only
+  JERK = 1.5  # m/s^3, maximum downward acceleration change
 
   def __init__(self):
     self.reset()
@@ -51,6 +51,6 @@ class BumpBrakeEntry:
       return desired
     baseline = min(previous, self.output)
     self.output = max(desired, baseline-self.JERK*dt)
-    if self.output <= desired+1e-6:
-      self.done = True
+    # Catching the current request does not end the approach. The speed
+    # profile can ask for more braking on the next update.
     return self.output

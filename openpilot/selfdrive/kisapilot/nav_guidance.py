@@ -264,21 +264,15 @@ class NavigationGuidance:
     return max(target_kph, min(250, allowed_mps * 3.6))
 
   def calculate_bump_speed(self, left_dist, target, speed=None, now=None, channel='main'):
-    # Reach the crossing speed closer to the bump, using a moderately stronger
-    # approach than cameras. Keep a short settling margin before the location.
-    safe_time = min(self.autoNaviSpeedBumpTime, 1.5)
+    settle_time = min(self.autoNaviSpeedBumpTime, 1.5)
     decel = min(self.autoNaviSpeedDecelRate * 1.25, 2.0)
-    # The final target is latched at admission. Account for command/actuator
-    # response before locating that admission point, only for bump control.
-    response = getattr(self, 'bump_response_time', .8)
-    response_dist = max(0., speed)/3.6*response if speed is not None else 0.
-    approach_limit = self.calculate_current_speed(max(0., left_dist-response_dist), target, safe_time, decel)
     if speed is None:
-      return approach_limit
+      return self.calculate_current_speed(left_dist, target, settle_time, decel)
     if not hasattr(self, 'bump_approach'):
       self.bump_approach = BumpApproach()
-    return self.bump_approach.update(time.monotonic() if now is None else now,
-                                     left_dist, target, speed, approach_limit, channel)
+    return self.bump_approach.update(time.monotonic() if now is None else now, left_dist, target, speed,
+                                     decel, settle_time, getattr(self, 'bump_response_time', .8), channel,
+                                     cruise_speed=getattr(self, '_bump_cruise_speed', None))
 
   def _update_tbt(self):
     no_maneuver = ("invalid", "", -1)
@@ -352,12 +346,15 @@ class NavigationGuidance:
     bump = self._live_plus_bump(now, v_ego)
     if bump is None:
       return 250.
-    target = bump['target']
-    if self.bump_display is not None and abs(bump['distance']-self.bump_display['distance']) < 15:
+    target, distance = bump['target'], bump['distance']
+    if (self.bump_display is not None and self.bump_display.get('source', 'navigation') == 'navigation' and
+        abs(distance - self.bump_display['distance']) < 15):
       learned = self.bump_display['target']
       if math.isfinite(learned) and learned > 0:
         target = learned
-    return self.calculate_bump_speed(max(0., bump['distance']), target, v_ego*3.6, now, 'plus')
+        if self.bump_display.get('position_corrected'):
+          distance = self.bump_display['distance']
+    return self.calculate_bump_speed(max(0., distance), target, v_ego*3.6, now, 'plus')
 
   def _ui_bump_notice(self, now, v_ego):
     # Display the nearest notice; speed control separately compares all caps.
@@ -368,7 +365,14 @@ class NavigationGuidance:
         candidates.append((target, max(0., distance)))
     bump = self._live_plus_bump(now, v_ego)
     if bump is not None and bump['distance'] > 0:
-      candidates.append((bump['target'], bump['distance']))
+      same_bump = (self.bump_display is not None and self.bump_display.get('source', 'navigation') == 'navigation' and
+                   abs(bump['distance'] - self.bump_display['distance']) < 15.)
+      if not same_bump:
+        candidates.append((bump['target'], bump['distance']))
+    if getattr(self, 'xSpdType', -1) == 22 and self.xSpdDist > 0 and not getattr(self, '_nav_bump_passed', False):
+      same_main_bump = self.bump_display is not None and abs(self.xSpdDist - self.bump_display['distance']) < 15
+      if not same_main_bump:
+        candidates.append((self.xSpdLimit, self.xSpdDist))
     if not candidates:
       return 0, 0
     target, distance = min(candidates, key=lambda item: item[1])
@@ -750,6 +754,7 @@ class NavigationGuidance:
 
     bump_now = time.monotonic()
     self._update_signal_display(sm, gps_service, CS, bump_now)
+    self._bump_cruise_speed = CS.vCruise if CS is not None and sm.valid['carState'] else None
     learning_enabled = self.params.get("BumpLearningEnabled", return_default=True)
     if CS is not None and sm.valid['carState']:
       gps = sm[gps_service]
@@ -782,11 +787,12 @@ class NavigationGuidance:
                            sm['carControl'].enabled and sm.valid['radarState'] and sm.alive['radarState'] and
                            0 <= bump_now-sm.recv_time['radarState'] < .5 and not following and
                            not CS.brakePressed and not button_changed and abs(CS.steeringAngleDeg) < 30 and
-                           self.nRoadLimitSpeed > 0 and v_ego_kph <= self.nRoadLimitSpeed and
+                           self.nRoadLimitSpeed > self.autoNaviSpeedBumpSpeed and
                            not (self.xTurnInfo >= 0 and -10 < self.xDistToTurn < 80) and
                            not (self.xSpdType not in [-1, 22] and 0 < self.xSpdDist < 150))
       self.bump_display = self.bump_memory.tick(bump_now, v_ego_kph, nav_bump, manual, eligible,
-                                               CS.gasPressed, override_eligible, CS.brakePressed)
+                                               CS.gasPressed, override_eligible, CS.brakePressed,
+                                               self.nRoadLimitSpeed, self.bump_passage.candidate is not None)
       for event in self.bump_memory.override_events:
         cloudlog.event('bump_pedal_override_learning', **event)
       self.bump_memory.override_events.clear()
@@ -813,8 +819,13 @@ class NavigationGuidance:
 
     # A secondary bump can drive passage detection without replacing the main
     # camera's nav_distance/nav_bump_passed state.
-    passage_distance = (nav_distance if nav_distance is not None else plus_distance if plus_distance is not None
-                        else self.bump_display['distance'] if self.bump_display else None)
+    map_passage_distance = nav_distance if nav_distance is not None else plus_distance
+    passage_distance = map_passage_distance
+    if self.bump_display is not None:
+      learned_distance = self.bump_display['distance']
+      matching = self.bump_display.get('source') == 'navigation' and self.bump_display.get('position_corrected')
+      if passage_distance is None or (matching and abs(passage_distance - learned_distance) < 15):
+        passage_distance = learned_distance
     pitch = None
     control = sm['carControl']
     if (CS is not None and sm.valid['carControl'] and sm.alive['carControl'] and
@@ -826,7 +837,7 @@ class NavigationGuidance:
     self.bump_passage.update(bump_now, v_ego_kph, passage_distance, self.bump_memory.position,
                              self.bump_memory.samples, self.bump_memory.sensor_last,
                              enabled=CS is not None and sm.valid['carState'] and abs(CS.steeringAngleDeg) < 30.,
-                             pitch=pitch)
+                             pitch=pitch, map_distance=map_passage_distance)
     if self.bump_passage.release_event is not None:
       cloudlog.event('bump_front_release', **self.bump_passage.release_event)
     nav_bump_passed = False
@@ -856,8 +867,13 @@ class NavigationGuidance:
       if self.xSpdType == 22 and self.bump_display is not None and abs(self.xSpdDist-self.bump_display['distance']) < 15:
         self.xSpdLimit = self.bump_display['target']
       if self.xSpdType == 22:
+        approach_distance = self.xSpdDist
+        if (self.bump_display is not None and self.bump_display.get('source') == 'navigation' and
+            self.bump_display.get('position_corrected') and
+            abs(approach_distance - self.bump_display['distance']) < 15):
+          approach_distance = self.bump_display['distance']
         sdi_speed = min(sdi_speed, self.calculate_bump_speed(
-          self.xSpdDist, self.xSpdLimit, v_ego_kph, bump_now, 'main'))
+          max(0., approach_distance), self.xSpdLimit, v_ego_kph, bump_now, 'main'))
       else:
         sdi_speed = min(sdi_speed, self.calculate_current_speed(
           self.xSpdDist, self.xSpdLimit, self.autoNaviSpeedCtrlEnd, self.autoNaviSpeedDecelRate))
@@ -1064,6 +1080,8 @@ class NavigationGuidance:
     msg.kisaNavigation.szPosRoadName = self.szPosRoadName + self.debugText
     msg.kisaNavigation.szTBTMainText = self.szTBTMainText
     msg.kisaNavigation.desiredSpeed = int(desired_speed)
+    # Keep the continuous approach ceiling separate from the integer HUD speed.
+    msg.kisaNavigation.bumpSpeedCap = float(desired_speed) if source == "bump" else 0.0
     msg.kisaNavigation.desiredSource = source
     msg.kisaNavigation.commandIndex = int(self.command_index)
     msg.kisaNavigation.commandName = self.command_name
@@ -1082,6 +1100,7 @@ class NavigationGuidance:
     coords_str = ";".join([f"{x:.2f},{y:.2f},{d:.2f}" for (x, y), d in zip(coords, distances, strict=False)])
     msg.kisaNavigation.naviPaths = coords_str
 
+    self._nav_bump_passed = nav_bump_passed
     ui_bump_target, ui_bump_distance = self._ui_bump_notice(bump_now, v_ego)
     msg.kisaNavigation.bumpTarget = ui_bump_target
     msg.kisaNavigation.bumpDistance = ui_bump_distance

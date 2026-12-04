@@ -54,6 +54,7 @@ struct KisaNavigation @0x81c2f05a394cf4af {
   roadLimitSpeedValid @40 :Bool;
   naviConnected @41 :Bool; # recent navigation-app packet, not a phone heartbeat
   naviSource @42 :Text; # selected route/TBT provider: tmap or naver-map
+  bumpSpeedCap @43 :Float32; # continuous bump speed ceiling in km/h
 }
 
 struct SignalDisplay {

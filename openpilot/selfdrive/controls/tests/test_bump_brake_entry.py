@@ -23,7 +23,21 @@ class TestBumpBrakeEntry(unittest.TestCase):
       self.assertGreaterEqual(a-prev,-1.5*.05-1e-9)
       prev=a
     self.assertAlmostEqual(a,-2.)
-    self.assertTrue(self.h.done)
+    self.assertTrue(self.h.running)
+
+  def test_a_following_increase_in_braking_is_still_ramped(self):
+    first = self.tick(distance=125., desired=-.025)
+    self.assertAlmostEqual(first,-.025)
+    second = self.tick(100.05,distance=124.,desired=-.09,previous=first,measured=first)
+    self.assertAlmostEqual(second,-.09)
+    third = self.tick(100.1,distance=123.,desired=-1.3,previous=second,measured=second)
+    self.assertAlmostEqual(third,second-self.h.JERK*.05)
+
+  def test_brake_pedal_ends_softening_for_this_approach(self):
+    first = self.tick()
+    unsoftened = self.tick(100.05, distance=99., previous=first, measured=first, active=True, enabled=False)
+    self.assertEqual(unsoftened,-2.)
+    self.assertEqual(self.tick(100.1,distance=98.,previous=first,measured=first),-2.)
 
   def test_late_bump_keeps_full_braking_immediately(self):
     self.assertEqual(self.tick(distance=20.),-2.)
@@ -74,10 +88,14 @@ class TestBumpBrakeEntry(unittest.TestCase):
 
   def test_planner_lead_and_stop_caps_remain_after_entry(self):
     p=Path(__file__).resolve().parents[1]/'lib/longitudinal_planner.py'
-    s=p.read_text(encoding='utf-8');ast.parse(s)
-    self.assertLess(s.index('output_a_target = self.bump_brake_entry.update('),s.index('gap_cap = self.lead_gap_reserve.update('))
-    self.assertLess(s.index('output_a_target = self.bump_brake_entry.update('),s.index('stop_cap = self.normal_stop_gap.update('))
-    self.assertIn('self.mpc.source == log.LongitudinalPlan.LongitudinalPlanSource.cruise',s)
+    tree = ast.parse(p.read_text(encoding='utf-8'))
+    planner = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'LongitudinalPlanner')
+    update = next(n for n in planner.body if isinstance(n, ast.FunctionDef) and n.name == 'update')
+    text = ast.unparse(update)
+    self.assertLess(text.index('self._apply_bump_entry('), text.index('self.lead_gap_reserve.update('))
+    self.assertLess(text.index('self._apply_bump_entry('), text.index('self.normal_stop_gap.update('))
+    entry = next(n for n in planner.body if isinstance(n, ast.FunctionDef) and n.name == '_apply_bump_entry')
+    self.assertIn('self.mpc.source == log.LongitudinalPlan.LongitudinalPlanSource.cruise', ast.unparse(entry))
 
 
 if __name__=='__main__':unittest.main()

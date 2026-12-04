@@ -33,6 +33,27 @@ class TestBumpOverrideReview(unittest.TestCase):
     self.assertEqual(self.record['override_adjustment']['speed'], 40)
     self.assertEqual(self.record['target'], 40)
 
+  def test_later_faster_passes_raise_previous_35_target_to_40(self):
+    for stamp in (1000., 1100., 1200.):
+      self.passage(stamp, speed=36.)
+    self.assertEqual(self.record['target'],35.)
+    for stamp in (1300., 1400., 1500.):
+      self.passage(stamp, speed=40.)
+    self.assertEqual(self.record['target'],40.)
+
+  def test_above_road_limit_crossing_does_not_learn(self):
+    for index in range(115):
+      now = 100.+index*.05
+      distance = 30.-(now-100.)*40./3.6
+      lat, lon = offset(37.,127.,0.,-distance)
+      self.memory.gps(now,lat,lon,0.,1.)
+      self.memory.sensor_last = now
+      self.memory.samples.append((now,1.))
+      self.memory.tick(now,40.,distance if distance>0 else None,manual=True,gas_pressed=True,
+                       override_eligible=True,road_limit=35.)
+    self.assertFalse(self.record.get('override_passes'))
+    self.assertEqual(self.record['target'],30.)
+
   def test_same_encounter_and_brief_pedal_do_not_count(self):
     self.passage(1000.)
     self.passage(1010.)

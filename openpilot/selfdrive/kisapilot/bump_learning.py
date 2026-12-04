@@ -140,6 +140,7 @@ class BumpMemory:
     self.cooldowns[id(record)] = event['time']
     if self.pending is not None and self.pending['record'] is record:
       self.pending['crossing'], self.pending['speed'] = event['impact_time'], event['speed']
+      self.pending['sensor_crossing'] = True
     if not position_accurate:
       return False
     record.setdefault('map_lat', record['lat']);record.setdefault('map_lon', record['lon'])
@@ -170,6 +171,7 @@ class BumpMemory:
     movement = math.hypot(*relative(record['lat'], record['lon'], 0., point))
     weight = min(1., 2./max(movement, .001))
     record['lat'] += weight*(lat-record['lat']);record['lon'] += weight*(lon-record['lon'])
+    record['position_corrected'] = True
     return True
 
   def _notify(self, now, text):
@@ -187,13 +189,15 @@ class BumpMemory:
     history = [p for p in history if isinstance(p, dict) and
                all(isinstance(p.get(k), (int, float)) and math.isfinite(p[k]) for k in ('time', 'speed', 'peak')) and
                0 <= stamp-p['time'] <= 90*86400 and 10 <= p['speed'] <= 80 and 0 <= p['peak'] < SMOOTH_PEAK][-7:]
+    # Earlier 35 km/h passes must not block a later group of 40 km/h passes.
+    history = [p for p in history if p['speed'] >= record['target'] + 5.]
     if peak >= SMOOTH_PEAK:
       record.pop('override_passes', None)
       history = []
       self.dirty = True
     reason = ('context_excluded' if not eligible else 'impact_not_smooth' if peak >= SMOOTH_PEAK else
               'not_faster_than_target' if speed < record['target']+5 else
-              'same_encounter' if history and stamp-history[-1]['time'] < 300 else '')
+              'same_encounter' if history and stamp-history[-1]['time'] < 60 else '')
     if not reason:
       history.append(dict(time=stamp, speed=round(speed, 1), peak=round(peak, 3)))
       record['override_passes'] = history
@@ -257,7 +261,7 @@ class BumpMemory:
     self._override_candidate(record, peak, speed, override_seconds, override_eligible, now)
 
   def tick(self, now, speed, nav_distance=None, manual=False, eligible=False,
-           gas_pressed=False, override_eligible=False, brake_pressed=False):
+           gas_pressed=False, override_eligible=False, brake_pressed=False, road_limit=None, passage_active=False):
     if brake_pressed:
       self.override_brake_until = now + 30.
     override_eligible = override_eligible and now >= self.override_brake_until
@@ -314,7 +318,7 @@ class BumpMemory:
       p['eligible'] &= eligible
       p['valid'] &= fresh_sensor
       p['override_eligible'] &= override_eligible
-      if gas_pressed and p['crossing'] is None and 0 <= d <= 35:
+      if gas_pressed and -5 <= d <= 35 and (p['crossing'] is None or now - p['crossing'] <= .5):
         p['override_seconds'] += max(0., min(.1, now-p['last_tick']))
       p['last_tick'] = now
       if abs(cross) > 8 or not direction_matches(heading, p['record']['heading']) or now-p['start'] > 25:
@@ -322,7 +326,8 @@ class BumpMemory:
       else:
         if d <= 0 and p['crossing'] is None:
           p['crossing'], p['speed'] = now, speed
-        if p['crossing'] is not None and now-p['crossing'] >= 1.2 and d < -5:
+        waiting_for_sensor = passage_active and not p.get('sensor_crossing') and now - p['start'] < 10.
+        if p['crossing'] is not None and now-p['crossing'] >= 1.2 and d < -5 and not waiting_for_sensor:
           window = [(t, a) for t, a in self.samples if p['crossing']-.8 <= t <= p['crossing']+1.2]
           # Reject long holes, low rate and truncated recordings; never infer smoothness from silence.
           coverage = (len(window) >= 15 and window[-1][0]-window[0][0] >= 1.5 and
@@ -330,11 +335,19 @@ class BumpMemory:
           if p['valid'] and coverage:
             self.finish_pass(p['record'], max(a for _, a in window), sum(a >= ROUGH_PEAK for _, a in window),
                              len(window), p['speed'], p['manual'], p['eligible'], now,
-                             p['override_seconds'], p['override_eligible'])
+                             p['override_seconds'], p['override_eligible'] and
+                             (road_limit is None or 0 < p['speed'] <= road_limit))
           self.cooldowns[id(p['record'])] = now
           self.pending = None
+    # Keep the corrected point briefly if navigation clears its original map anchor.
+    continued = False
+    if nearest is None and not known and self.pending is not None and passage_active:
+      pending_record = self.pending['record']
+      continued = bool(pending_record.get('position_corrected') and abs(cross) <= 3. and -5. <= d <= 15.)
+      if continued:
+        nearest, nearest_d = pending_record, d
     if nearest is not None and nearest['confirmed'] and nearest_d >= -8:
-      live_match = known and abs(nearest_d-nav_distance)<=15
+      live_match = continued or (known and abs(nearest_d-nav_distance)<=15)
       suspended = nearest.get('clear_passes',0)>=2
       if suspended and not live_match:
         return None
@@ -351,6 +364,7 @@ class BumpMemory:
       return dict(target=target, distance=nearest_d,
                   source='navigation' if live_match else 'physical_memory',
                   record_lat=nearest['lat'],record_lon=nearest['lon'],
+                  position_corrected=bool(nearest.get('position_corrected', False)),
                   physical_passes=nearest.get('physical_passes',0),
                   clear_passes=nearest.get('clear_passes',0))
     self._announced = None
@@ -369,10 +383,11 @@ class BumpPassage:
     self.event = None
     self.release_event = None
 
-  def _distance_at(self, stamp):
+  def _motion_at(self, stamp):
     for a, b in zip(self.motion, list(self.motion)[1:]):
       if a[0] <= stamp <= b[0]:
-        return a[1]+(b[1]-a[1])*(stamp-a[0])/max(.001, b[0]-a[0])
+        fraction = (stamp-a[0])/max(.001, b[0]-a[0])
+        return tuple(x + (y-x)*fraction for x, y in zip(a[1:], b[1:]))
     return None
 
   def matches(self, now, point):
@@ -383,10 +398,14 @@ class BumpPassage:
       return False
     if self.odometer-p['odometer'] > 30.:
       return False
-    north, east = relative(point[0], point[1], point[2], dict(lat=p['lat'], lon=p['lon']))
-    return direction_matches(point[2], p['heading']) and math.hypot(north, east) < 6.
+    if not direction_matches(point[2], p['heading']):
+      return False
+    anchors = [(p['lat'], p['lon'])]
+    if p.get('map_point') is not None:
+      anchors.append(p['map_point'])
+    return any(math.hypot(*relative(*point, dict(lat=lat, lon=lon))) < 6. for lat, lon in anchors)
 
-  def update(self, now, speed, distance, position, samples, sensor_last, enabled=True, pitch=None):
+  def update(self, now, speed, distance, position, samples, sensor_last, enabled=True, pitch=None, map_distance=None):
     self.event = None
     self.release_event = None
     valid = (enabled and math.isfinite(now) and math.isfinite(speed) and 8. <= speed <= 40. and
@@ -399,36 +418,42 @@ class BumpPassage:
       self.motion.clear()
       return False
     self.odometer += speed/3.6*dt
-    self.motion.append((now, self.odometer))
+    self.motion.append((now, self.odometer, speed))
     _, lat, lon, heading = position
     lat, lon = offset(lat, lon, heading, speed/3.6*(now-position[0]))
-    if distance is None or not math.isfinite(distance) or not -3. < distance < 100.:
-      self.candidate = None
-      return False
-    point = (*offset(lat, lon, heading, distance), heading)
     c = self.candidate
+    live_distance = distance is not None and math.isfinite(distance) and -16. < distance < 100.
+    if not live_distance:
+      if c is None or now-c['start'] > 6.:
+        self.candidate = None
+        return False
+      # Navigation may drop to zero between the front and rear axle pulses.
+      distance = c['distance'] - (self.odometer-c['distance_odometer'])
+    point = (*offset(lat, lon, heading, distance), heading)
     if c is not None:
       along, cross = relative(point[0], point[1], heading, dict(lat=c['lat'], lon=c['lon']))
-      # A jump forward can be the next closely spaced bump, not old map jitter.
-      jump = distance-c['distance']+speed/3.6*dt > 4.
-      if jump or math.hypot(along, cross) > 6. or not direction_matches(heading, c['heading']):
+      jump = live_distance and distance-c['distance']+(self.odometer-c['distance_odometer']) > 4.
+      if jump or live_distance and math.hypot(along, cross) > 6. or not direction_matches(heading, c['heading']):
         self.candidate = self.passed = self.released = None
         c = None
       else:
-        c['distance'] = distance
+        c['distance'], c['distance_odometer'] = distance, self.odometer
     if self._matches(now, point, self.passed):
       return True
     if self.passed is not None:
       self.passed = None
     if self.released is not None and not self._matches(now, point, self.released):
       self.released = None
-    if not 0 < distance <= 12.:
+    if distance < -16. or (c is None and not 0 < distance <= 12.) or (c is not None and now-c['start'] > 6.):
       self.candidate = None
       return False
-    if c is None or now-c['start'] > 6.:
+    if c is None:
       c = dict(lat=point[0], lon=point[1], heading=heading, distance=distance,
-               start=now, cursor=sensor_last, bursts=[], high=None, last_activity=now)
+               start=now, cursor=sensor_last, bursts=[], high=None, last_activity=now,
+               distance_odometer=self.odometer, map_point=None)
       self.candidate = c
+    if live_distance and map_distance is not None and math.isfinite(map_distance) and abs(map_distance-distance) <= 15.:
+      c['map_point'] = offset(lat, lon, heading, map_distance)
     fresh = [(t, a) for t, a in samples if c['cursor'] < t <= now]
     if fresh and (fresh[0][0]-c['cursor'] > .1 or any(b[0]-a[0] > .1 for a, b in zip(fresh, fresh[1:]))):
       self.candidate = None
@@ -471,17 +496,15 @@ class BumpPassage:
                   max(p[3] for p in history)-min(p[3] for p in history) <= .5 and
                   len(vertical) >= 2 and vertical[-1][0]-vertical[0][0] >= .01)
     if (bursts or front_lift) and self.released is None:
-      self.released = dict(lat=c['lat'], lon=c['lon'], heading=heading, time=now, odometer=self.odometer)
+      self.released = dict(lat=c['lat'], lon=c['lon'], heading=heading, time=now,
+                           odometer=self.odometer, map_point=c['map_point'])
       self.release_event = dict(reason='vertical_impact' if bursts else 'front_lift',
                                 speed=speed, remaining=distance,
                                 pitch_rise=history[-1][1]-history[0][1] if front_lift else 0.,
                                 vertical_peak=max((a for _, a in vertical), default=0.))
-    timed = [(burst, self._distance_at(burst['peak_time'])) for burst in bursts]
-    pair = None
-    for front, a in timed:
-      for rear, b in timed:
-        if a is not None and b is not None and .15 < rear['peak_time']-front['peak_time'] < 2. and 2.4 <= b-a <= 3.8:
-          pair = front, rear, a, b
+    timed = [(burst, self._motion_at(burst['peak_time'])) for burst in bursts]
+    pair = next(((front, rear, a[0], b[0]) for front, a in timed for rear, b in timed
+                 if a is not None and b is not None and .15 < rear['peak_time']-front['peak_time'] < 2. and 2.4 <= b[0]-a[0] <= 3.8), None)
     if pair is None:
       return self.matches(now, point)
     front, rear, front_d, rear_d = pair
@@ -491,8 +514,10 @@ class BumpPassage:
     impact_time = (front['peak_time']+rear['peak_time'])/2.
     observed_d = (front_d+rear_d)/2.
     observed_lat, observed_lon = offset(lat, lon, heading, observed_d-self.odometer)
-    self.passed = dict(lat=c['lat'], lon=c['lon'], heading=heading, time=now, odometer=self.odometer)
+    self.passed = dict(lat=c['lat'], lon=c['lon'], heading=heading, time=now, odometer=self.odometer,
+                       map_point=c['map_point'])
+    _, crossing_speed = self._motion_at(impact_time)
     self.event = dict(**self.passed, observed_lat=observed_lat, observed_lon=observed_lon,
-                      impact_time=impact_time, speed=speed, remaining=distance,
+                      impact_time=impact_time, speed=crossing_speed, remaining=distance,
                       axle_distance=rear_d-front_d, quiet_seconds=now-c['last_activity'])
     return True

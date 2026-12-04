@@ -94,6 +94,13 @@ class TestSecondaryBump(unittest.TestCase):
     self.assertEqual(h._plus_bump_speed(100.,10.),35.)
     h.bump_display={'target':20.,'distance':100.}
     self.assertEqual(h._plus_bump_speed(100.,10.),30.)
+  def test_main_notice_is_available_without_learning(self):
+    h=instance()
+    h.nSdiType=22;h.nSdiPlusType=-1;h.nSdiDist=40;h._update_sdi()
+    self.assertEqual(h._ui_bump_notice(100.,10.),(30,40))
+    h._nav_bump_passed=True
+    self.assertEqual(h._ui_bump_notice(100.,10.),(0,0))
+
   def test_main_bump_still_uses_existing_target(self):
     h=instance();h.nSdiType=22;h.nSdiPlusType=-1;h.nSdiDist=10;h._update_sdi()
     self.assertEqual(caps(h)[0],(30.,'bump'))
@@ -113,15 +120,25 @@ class TestSecondaryBump(unittest.TestCase):
       self.assertLess(h.calculate_bump_speed(margin+.01,target)-target,.02)
       speeds=[h.calculate_bump_speed(d,target) for d in range(151)]
       self.assertTrue(all(a<=b for a,b in zip(speeds,speeds[1:])))
-  def test_response_allowance_applies_final_target_before_uncompensated_trigger(self):
+  def test_response_allowance_starts_progressive_cap_before_uncompensated_trigger(self):
     h=instance();h.bump_response_time=.8
     # At 60 km/h, 95 m is still outside the old 82 m admission point.
     self.assertGreater(h.calculate_current_speed(95.,30.,1.5,1.5),60.)
-    self.assertEqual(h.calculate_bump_speed(95.,30.,60.,100.,'main'),30.)
-    self.assertEqual(h.calculate_bump_speed(93.,30.,55.,100.1,'main'),30.)
+    early_cap = h.calculate_bump_speed(95.,30.,60.,100.,'main')
+    self.assertAlmostEqual(early_cap,60.)
+    self.assertTrue(30. < h.calculate_bump_speed(93.,30.,55.,100.1,'main') < early_cap)
     # Camera speed calculations are not advanced by bump response allowance.
     self.assertAlmostEqual(h.calculate_current_speed(95.,30.,2.,1.2),
                            math.sqrt((30./3.6)**2+2.*1.2*(95.-30./3.6*2.))*3.6)
+
+  def test_secondary_bump_uses_corrected_position_for_control_and_display(self):
+    h = instance()
+    h.nSdiPlusDist = 45.
+    h.bump_display = {'source':'navigation','target':35.,'distance':37.,'position_corrected':True}
+    h.calculate_bump_speed = MagicMock(return_value=40.)
+    self.assertEqual(h._plus_bump_speed(100.,10.),40.)
+    h.calculate_bump_speed.assert_called_once_with(37.,35.,36.,100.,'plus')
+    self.assertEqual(h._ui_bump_notice(100.,10.),(35,37))
 
   def test_sensor_passage_releases_secondary_without_dropping_camera(self):
     h=instance()
@@ -135,11 +152,9 @@ class TestSecondaryBump(unittest.TestCase):
     h.nSdiSpeedLimit=20;h.nSdiDist=5;h._update_sdi()
     self.assertEqual(caps(h)[0],(20.2,'cam'))
   def test_secondary_passage_input_does_not_replace_primary_nav_distance(self):
-    nodes=[]
-    for n in ast.walk(UPDATE):
-      if isinstance(n,ast.Assign) and isinstance(n.targets[0],ast.Name) and n.targets[0].id in ('nav_distance','passage_distance'):
-        nodes.append(n)
-    nodes.sort(key=lambda n:n.lineno)
+    names = ('nav_distance', 'map_passage_distance', 'passage_distance')
+    nodes = [n for n in UPDATE.body if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
+             and n.targets[0].id in names]
     env=dict(self=instance(),plus_distance=16.)
     exec(compile(ast.Module(body=nodes,type_ignores=[]),str(PATH),'exec'),env)
     self.assertIsNone(env['nav_distance']);self.assertEqual(env['passage_distance'],16.)

@@ -497,7 +497,12 @@ class KisaLongitudinalPolicy:
       atc_active = self.guidanceLevel > 1 and 0 < self.xDistToTurn < 100
       self.atcType = navigation.atcType
 
-      v_cruise_kph = min(v_cruise_kph, navigation.desiredSpeed)
+      navigation_speed = navigation.desiredSpeed
+      if getattr(navigation, 'desiredSource', '') == 'bump':
+        bump_ceiling = getattr(navigation, 'bumpSpeedCap', 0.0)
+        if bump_ceiling > 0.0 and abs(bump_ceiling - navigation_speed) <= 1.0001:
+          navigation_speed = bump_ceiling
+      v_cruise_kph = min(v_cruise_kph, navigation_speed)
 
     return v_cruise_kph, atc_active
 
