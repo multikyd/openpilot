@@ -628,11 +628,6 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, disp_angle
         values = copy.copy(CS.adrv_info_162)
         if hud_control.leadDistance > 0:
           values["LEAD_DISTANCE"] = hud_control.leadDistance
-          #values["LEAD_ICON_CODE"] = 11 if hud_control.leadRelSpeed > -0.1 else 12  # bicycle
-          #values["LEAD_ICON_CODE"] = 5 if hud_control.leadRelSpeed > -0.1 else 6 # truck
-          ff_type = 3 if hud_control.leadRadar == 1 else 13
-          values["LEAD_ICON_CODE"] = ff_type if hud_control.leadRelSpeed > -0.1 else ff_type + 1
-          #values["FF_DETECT_LAT"] = - hud_control.leadDPath
         _make_ccnc_values(values, CS, lat_active, frame, hud_control, lane_line=False, corner_fields=(
       ('LEAD_LEFT', 'LEAD_LEFT_DISTANCE'),
       ('LEAD_RIGHT', 'LEAD_RIGHT_DISTANCE'),
