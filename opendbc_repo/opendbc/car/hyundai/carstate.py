@@ -699,17 +699,17 @@ class CarState(CarStateBase):
     return previous
 
   def _read_paddle_button(self, cp):
-    # KYD: paddle inputs can arrive on the cruise-button or gear frame.
+    # KYD: The cruise-button and gear frames use different DBC signal names.
     if self.cruise_btns_msg_canfd == "CRUISE_BUTTONS":
       paddle_signals = cp.vl["CRUISE_BUTTONS"]
+      left, right = paddle_signals["LEFT_PADDLE"], paddle_signals["RIGHT_PADDLE"]
     elif self.gear_msg_canfd == "GEAR":
       paddle_signals = cp.vl["GEAR"]
+      left, right = paddle_signals["PADDLE_LEFT_PRESSED"], paddle_signals["PADDLE_RIGHT_PRESSED"]
     else:
       return self.paddle_button_prev
 
-    if paddle_signals["PADDLE_LEFT_PRESSED"] == 1:
-      return 1
-    return 2 if paddle_signals["PADDLE_RIGHT_PRESSED"] == 1 else 0
+    return 1 if left == 1 else 2 if right == 1 else 0
 
   def get_can_parsers_canfd(self, CP):
     dbc_name = DBC[CP.carFingerprint][Bus.pt]

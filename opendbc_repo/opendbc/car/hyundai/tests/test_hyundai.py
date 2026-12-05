@@ -1,6 +1,8 @@
 import unittest
 
+from opendbc.can import CANPacker, CANParser
 from opendbc.car import gen_empty_fingerprint
+from opendbc.car.hyundai.carstate import CarState
 from opendbc.car.structs import CarParams
 from opendbc.car.fw_versions import build_fw_dict
 from opendbc.car.hyundai.interface import CarInterface
@@ -49,6 +51,27 @@ CAN_FEATURE_FLAGS = (HyundaiFlags.CLUSTER_GEARS | HyundaiFlags.TCU_GEARS | Hyund
 
 def cars_with(flags):
   return {c for c in CAR if c.config.flags & flags}
+
+
+class TestHyundaiPaddles(unittest.TestCase):
+  def test_canfd_paddles_decode_from_each_supported_frame(self):
+    dbc = "hyundai_canfd_generated"
+    packer = CANPacker(dbc)
+    state = CarState.__new__(CarState)
+    state.gear_msg_canfd = "GEAR"
+
+    cases = (
+      ("CRUISE_BUTTONS", "CRUISE_BUTTONS", "LEFT_PADDLE", "RIGHT_PADDLE"),
+      ("GEAR", "CRUISE_BUTTONS_ALT", "PADDLE_LEFT_PRESSED", "PADDLE_RIGHT_PRESSED"),
+    )
+    for message, cruise_message, left_signal, right_signal in cases:
+      with self.subTest(message=message):
+        parser = CANParser(dbc, [(message, 0)], 0)
+        state.cruise_btns_msg_canfd = cruise_message
+        self.assertEqual(state._read_paddle_button(parser), 0)
+        for timestamp, (values, button) in enumerate((({left_signal: 1}, 1), ({right_signal: 1}, 2), ({}, 0)), start=1):
+          parser.update([timestamp, [packer.make_can_msg(message, 0, values)]])
+          self.assertEqual(state._read_paddle_button(parser), button)
 
 
 class TestHyundaiFingerprint(unittest.TestCase):
