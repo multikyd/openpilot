@@ -10,7 +10,7 @@ os.environ.setdefault('AM_POWER_LIMIT', '100')
 from tinygrad.device import Buffer, Device
 from tinygrad.dtype import DType, dtypes
 from tinygrad.engine.jit import CapturedJit
-from tinygrad.engine.realize import compile_linear, lower_and_compile
+from tinygrad.codegen.compile import compile_linear, lower_and_compile
 from tinygrad.tensor import Tensor
 from tinygrad.helpers import round_up
 from tinygrad.uop.ops import UOp
@@ -39,13 +39,12 @@ from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value, get_curvature_from_plan
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
-from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
+from openpilot.selfdrive.modeld.constants import LAT_SMOOTH_SECONDS, ModelConstants, Plan
 from openpilot.selfdrive.modeld.pipeline_timing import PipelineTiming
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR, chestnut_present, chestnut_compiled, modeld_pkl_path, load_oob, wait_for_chestnut
 
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
 
-LAT_SMOOTH_SECONDS = 0.0
 LONG_SMOOTH_SECONDS = 0.3
 MIN_LAT_CONTROL_SPEED = 0.3
 BIG_MODEL_TIMEOUT = 60
@@ -168,9 +167,10 @@ def input_view(buffer: Buffer, shape: tuple[int, ...], dtype: DType, offset: int
   return Tensor(UOp.from_buffer(view, dtype)).reshape(shape)
 
 
-# KYD: Use the copy compiler and CapturedJit signature from the bundled tinygrad version.
+# KYD: Bind the bundled Tinygrad JIT to the copy's persistent input and output buffers.
 def compile_copy(tensor: Tensor) -> Callable[[], Tensor]:
-  jit = CapturedJit(tensor, compile_linear(tensor.schedule_linear()), [], [])
+  linear, externs = tensor.linear_with_externs()
+  jit = CapturedJit(tensor, compile_linear(linear), externs, [], [], {})
   return lambda: jit([], {})
 
 
