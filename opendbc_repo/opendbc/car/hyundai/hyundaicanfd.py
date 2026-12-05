@@ -628,6 +628,9 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, disp_angle
         values = copy.copy(CS.adrv_info_162)
         if hud_control.leadDistance > 0:
           values["LEAD_DISTANCE"] = hud_control.leadDistance
+          # LEAD is the former CCNC 0x162 FF_DETECT field.
+          lead_icon = 3 if hud_control.leadRadar == 1 else 13
+          values["LEAD"] = lead_icon if hud_control.leadRelSpeed > -0.1 else lead_icon + 1
         _make_ccnc_values(values, CS, lat_active, frame, hud_control, lane_line=False, corner_fields=(
       ('LEAD_LEFT', 'LEAD_LEFT_DISTANCE'),
       ('LEAD_RIGHT', 'LEAD_RIGHT_DISTANCE'),
