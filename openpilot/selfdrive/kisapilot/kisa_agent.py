@@ -1305,63 +1305,17 @@ def get_file_content():
 
 @app.route('/execute_fingerprint', methods=['GET'])
 def execute_fingerprint():
-    realdata_path = '/data/media/0/realdata'
-    
-    if not os.path.exists(realdata_path) or not os.path.isdir(realdata_path):
-        return jsonify({"error": "Drive log directory (/data/media/0/realdata) not found."}), 404
-
-    all_segments = [d for d in os.listdir(realdata_path) if os.path.isdir(os.path.join(realdata_path, d))]
-    if not all_segments:
-        return jsonify({"error": "No drive logs found. Please enable the drive log toggle and drive for about 10 minutes."}), 404
-    
-    latest_segment_folder = sorted(all_segments)[-1]
-    qlog_path = os.path.join(realdata_path, latest_segment_folder, 'qlog.zst')
-    
-    if not os.path.exists(qlog_path):
-        return jsonify({"error": f"qlog.zst not found in the latest drive log: {qlog_path}"}), 404
-
-    script_path = '/data/openpilot/openpilot/selfdrive/debug/fingerprint_from_route.py'
-    command = ['python', script_path, qlog_path]
-    
-    print(f"Executing command: {' '.join(command)}")
-
+    # KYD: current CarParams first, then the current tools/scripts log reader.
+    from pathlib import Path
+    from openpilot.selfdrive.kisapilot.agent_fingerprint import get_fingerprint
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=True)
-        full_output = result.stdout
-        
-        lines = full_output.splitlines()
-        
-        start_index = -1
-        for i, line in enumerate(lines):
-            if "FW fingerprint:" in line:
-                start_index = i + 1
-                break
-        
-        if start_index == -1:
-            return jsonify({"error": "Could not find 'FW fingerprint:' in the script output.", "output": full_output}), 500
-
-        end_index = -1
-        for i, line in enumerate(lines[start_index:], start=start_index):
-            if "VIN:" in line:
-                end_index = i
-                break
-
-        if end_index == -1:
-            extracted_lines = lines[start_index:]
-        else:
-            extracted_lines = lines[start_index:end_index]
-        
-        final_result = "\n".join([line for line in extracted_lines if line.strip()])
-
-        return jsonify({"fingerprint": final_result})
-
-    except subprocess.CalledProcessError as e:
-        error_message = f"Script execution failed (Exit Code: {e.returncode}):\n{e.stderr}"
-        print(error_message)
-        return jsonify({"error": error_message}), 500
-    except Exception as e:
-        print(f"An unexpected error occurred: {e}")
-        return jsonify({"error": str(e)}), 500
+        result, source = get_fingerprint(params, Path(__file__).resolve().parents[3],
+                                         '/data/media/0/realdata')
+        return jsonify({"fingerprint": result, "source": source})
+    except subprocess.TimeoutExpired:
+        return jsonify({"error": "로그 분석 시간이 초과됐습니다. 잠시 후 다시 확인해 주세요."}), 504
+    except (OSError, ValueError) as error:
+        return jsonify({"error": str(error)}), 422
 
 
 @app.route("/cmd/terminal_start", methods=["POST"])
