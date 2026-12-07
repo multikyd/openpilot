@@ -38,11 +38,19 @@ class TestModelNarrowRoadGuard(unittest.TestCase):
 
   def test_confirm_then_build_bounded_right_command(self):
     values = self.tick(140)
-    self.assertTrue(all(v == 0. for v in values[:19]))
+    self.assertTrue(all(v == 0. for v in values[:7]))
     self.assertGreater(values[-1], 0.)
     self.assertLessEqual(max(values)*self.cs.vEgo**2, .15)
-    self.assertLessEqual(self.guard.bias.shift, .12)
+    self.assertLessEqual(self.guard.bias.shift, .25)
     self.assertLessEqual(max(np.diff(values))*self.cs.vEgo**2, .15*.05+1e-8)
+
+  def test_faded_right_line_uses_consistent_edge(self):
+    self.model.laneLineProbs[2] = .28
+    self.model.laneLineStds[2] = .5
+    self.assertGreater(self.tick(150)[-1], 0.)
+    self.assertLessEqual(self.guard.bias.shift, .25)
+    self.model.roadEdges[1].y[:] = 1.1
+    self.assertEqual(self.tick(), [0.])
 
   def test_capnp_builder_and_reader_follow_the_same_path(self):
     from openpilot.cereal import log
@@ -70,8 +78,8 @@ class TestModelNarrowRoadGuard(unittest.TestCase):
         self.setUp()
         self.tick(80)
         if case == 'wide':
-          self.model.laneLines[1].y[:] = -1.8
-          self.model.laneLines[2].y[:] = 1.8
+          self.model.laneLines[1].y[:] = -2.2
+          self.model.laneLines[2].y[:] = 2.2
         else:
           self.model.meta.laneWidthRight = 3.
           self.model.laneLineProbs[3] = .8

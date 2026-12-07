@@ -66,7 +66,7 @@ class ModelNarrowRoadGuard:
       self.reset()
       dt = .05
     self.stamp = stamp
-    single_shift = self.single_lane.update(model, cs, curvature, stamp, now, enabled=enabled)
+    single_shift = self.single_lane.update(model, cs, curvature, stamp, now, enabled=enabled, model_mode=True)
     if self.single_lane.supported:
       self.bias.shift = single_shift
       self.bias.confirm = self.single_lane.confirm
@@ -90,7 +90,7 @@ class ModelNarrowRoadGuard:
       right = self.samples(model.laneLines[2], stations)
       path_y = self.samples(model.position, stations)
       width = right-left
-      if np.any(width <= 2.5) or np.any(width >= 3.5) or np.ptp(width) > .4:
+      if np.any(width <= 2.5) or np.any(width >= 4.2) or np.ptp(width) > .4:
         raise ValueError('not a narrow corridor')
       if probs[3] >= .3 or (space >= 2.6 and probs[3] >= .15):
         raise ValueError('neighbor to the right')
@@ -100,6 +100,16 @@ class ModelNarrowRoadGuard:
       if not math.isfinite(edge_std) or not 0. <= edge_std < .6:
         raise ValueError('untrusted road edge')
       edge = self.samples(model.roadEdges[1], stations)-.4*edge_std
+      # KYD: a stable edge can bound the right side when the painted line fades.
+      edge_supported = (edge_std < .6 and (probs[2] >= .25 or stds[2] >= .45) and probs[1] > .55 and stds[1] < .6 and
+                        space < 2.2 and probs[3] < .15 and
+                        np.all(edge-left > 2.5) and np.all(edge-left < 4.2) and
+                        np.max(np.abs(edge-right)) < 1.6)
+      if edge_supported and (probs[2] < .75 or stds[2] >= .45):
+        # A faint line inside a reliable edge must not turn into a false curb.
+        # Keep the inferred lane no wider than 3.4 m.
+        right = np.minimum(edge, left+3.4)
+        width = right-left
       bound = np.minimum(right, edge)
       room = max(0., float(np.min(bound-1.25-.3*stds[2]-path_y)))
       if room <= 0.:
@@ -108,23 +118,24 @@ class ModelNarrowRoadGuard:
       jumping = self.geometry is not None and np.max(np.abs(geometry-self.geometry)) > .18+dt
       reliable = (probs[1] > .3 and probs[2] > .4 and stds[1] < .6 and stds[2] < .45 and
                   (stds[1] < .45 or (probs[2] > .65 and stds[2] < .25)))
+      reliable = reliable or edge_supported
       if reliable and not jumping:
-        context = space < 2.2 and probs[3] < .15 and float(np.median(width)) < 3.3
+        context = space < 2.2 and probs[3] < .15 and float(np.median(width)) < 4.2
         self.bias.confirm = min(1.5, self.bias.confirm+dt) if context else max(0., self.bias.confirm-dt)
         target_shift = 0.
-        if self.bias.confirm >= 1.:
+        if self.bias.confirm >= .4:
           near = stations <= 5.
           error = float(np.median((left[near]+right[near])*.5+.04-path_y[near]))
           curve_fade = float(np.interp(abs(curvature), [.00375, .0125], [1., 0.]))
-          width_fade = float(np.interp(float(np.min(width)), [2.5, 2.7, 3.1, 3.5], [0., 1., 1., 0.]))
-          target_shift = min(.12, max(0., error))*curve_fade*width_fade
-        rate = .025 if target_shift > self.bias.shift else .03
+          width_fade = float(np.interp(float(np.min(width)), [2.5, 2.7, 3.8, 4.2], [0., 1., 1., 0.]))
+          target_shift = min(.25, max(0., error))*curve_fade*width_fade
+        rate = .04
         self.bias.shift += float(np.clip(target_shift-self.bias.shift, -rate*dt, rate*dt))
         self.reliable_stamp, self.geometry = stamp, geometry
       else:
-        # Bridge 0.35 s of bumps/probability dips, then release at 3 cm/s.
+        # Bridge 0.35 s of bumps/probability dips, then release at 6 cm/s.
         if self.reliable_stamp is None or stamp-self.reliable_stamp > .35:
-          self.bias.shift = max(0., self.bias.shift-.03*dt)
+          self.bias.shift = max(0., self.bias.shift-.06*dt)
           self.bias.confirm = 0.
           self.geometry = None
       self.bias.shift = min(self.bias.shift, room)

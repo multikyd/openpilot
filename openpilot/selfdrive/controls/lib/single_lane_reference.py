@@ -10,6 +10,7 @@ class SingleLaneReference:
   def reset(self):
     self.stamp = self.yellow_stamp = self.width_stamp = self.context_stamp = self.left_stamp = None
     self.width = None
+    self.right_paint_stamp = None
     self.confirm = self.shift = self.room = 0.
     self.supported = False
     self.reason = 'off'
@@ -24,7 +25,7 @@ class SingleLaneReference:
       raise ValueError('invalid local geometry')
     return np.interp(stations, x, y)
 
-  def update(self, model, cs, curvature, stamp, now, *, enabled, path=None):
+  def update(self, model, cs, curvature, stamp, now, *, enabled, path=None, model_mode=False):
     dt = .05
     try:
       if (not enabled or not all(math.isfinite(v) for v in (stamp, now, curvature, cs.vEgo)) or
@@ -47,7 +48,7 @@ class SingleLaneReference:
       if (len(probs) != 4 or len(stds) != 4 or
           not all(math.isfinite(v) for v in (*probs, *stds, space, edge_std)) or
           any(not 0. <= p <= 1. for p in probs) or any(s < 0. for s in stds) or
-          space < 0. or space >= 1.8 or probs[3] >= .15):
+          space < 0. or space >= (2.5 if model_mode else 1.8) or probs[3] >= .15):
         raise ValueError('right neighbor or invalid confidence')
       stations = np.linspace(0., max(6., min(12., cs.vEgo+2.)), 9)
       left = self.samples(model.laneLines[1], stations)
@@ -56,7 +57,7 @@ class SingleLaneReference:
       edge = self.samples(model.roadEdges[1], stations)
       if not np.all(np.isfinite(predicted)) or abs(predicted[0]) > .8:
         raise ValueError('invalid path')
-      strong_left = probs[1] >= .65 and stds[1] < .3
+      strong_left = probs[1] >= (.6 if model_mode else .65) and stds[1] < .3
       if strong_left:
         self.left_stamp = stamp
       recent_left = self.left_stamp is not None and 0. <= stamp-self.left_stamp <= .75
@@ -73,18 +74,30 @@ class SingleLaneReference:
       # A painted, moderately confident right line may maintain a previously
       # verified width when the independent road edge and left line agree.
       painted_right = 10 <= getattr(cs, 'rightLaneLine', 0) < 30
+      if painted_right:
+        self.right_paint_stamp = stamp
+      if model_mode and self.right_paint_stamp is not None:
+        painted_right = painted_right or 0. <= stamp-self.right_paint_stamp <= 2.
       recent_width = self.width_stamp is not None and 0. <= stamp-self.width_stamp <= 5.
       maintained_right = (recent_width and recent_yellow and strong_left and painted_right and
-                          probs[2] >= .25 and stds[2] < .4 and 0. <= edge_std < .6 and
+                          probs[2] >= .25 and stds[2] < .4 and 0. <= edge_std < (1.2 if model_mode else .6) and
                           np.max(np.abs(near_width-self.width)) < .2)
-      strong_right = strong_right or maintained_right
+      # KYD: yellow centre line plus an independent edge can corroborate
+      # faded paint without needing an earlier high-confidence right line.
+      edge_supported_right = (model_mode and yellow and strong_left and painted_right and
+                              probs[2] >= .25 and stds[2] < .4 and edge_std < 1.2 and
+                              np.max(np.abs(edge-right)) < 2.8 and
+                              np.all((near_width > 2.5) & (near_width < 3.5)))
+      strong_right = strong_right or maintained_right or edge_supported_right
       if (strong_left and strong_right and np.all((near_width > 2.2) & (near_width < 3.5)) and np.ptp(near_width) < .4):
         self.width = float(np.median(near_width))
         self.width_stamp = stamp
       recent_width = self.width_stamp is not None and 0. <= stamp-self.width_stamp <= 5.
-      if not (strong_left and recent_yellow and recent_width and 0. <= edge_std < .8):
+      if not (strong_left and recent_yellow and recent_width and 0. <= edge_std < (1.2 if model_mode and recent_width else .8)):
         raise ValueError('missing centre line, recent width or right edge')
-      if np.any(left >= -.3) or np.any(edge-left < 2.2) or np.any(edge-left > 4.8):
+      corridor_right = np.minimum(right, edge) if model_mode and strong_right else edge
+      left_too_close = left[0] >= -.3 if model_mode else np.any(left >= -.3)
+      if left_too_close or np.any(corridor_right-left < 2.2) or np.any(corridor_right-left > 4.8):
         raise ValueError('invalid corridor')
       # Anchor a brief right-line dropout to the recent confirmed width, never to an untrusted line.
       reference_right = right if strong_right else left+self.width
@@ -92,9 +105,10 @@ class SingleLaneReference:
       margin = 1.20 + .25*(stds[2] if strong_right else .3)
       room = self.room = max(0., float(np.min(bound-margin-predicted)))
       centre = (left+reference_right)*.5
-      self.stations, self.target_y, self.bound_margin = stations, centre+.06, bound-margin
+      offset = .12 if model_mode else .06
+      self.stations, self.target_y, self.bound_margin = stations, centre+offset, bound-margin
       near = stations <= 5.
-      error = min(float(centre[0]+.06), float(np.median(centre[near]+.06-predicted[near])))
+      error = min(float(centre[0]+offset), float(np.median(centre[near]+offset-predicted[near])))
       self.context_stamp = stamp
       self.confirm = min(1., self.confirm+dt)
       target = min(.25, max(0., error), room) if self.confirm >= .3 else 0.

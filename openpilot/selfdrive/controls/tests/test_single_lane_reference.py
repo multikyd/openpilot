@@ -29,6 +29,19 @@ class TestSingleLaneReference(unittest.TestCase):
       values.append(self.ref.update(self.m,self.c,0.,self.t,self.t,enabled=True,**kwargs))
     return values
 
+  def test_model_mode_keeps_faded_right_line_inside_painted_corridor(self):
+    self.m.laneLineProbs[2] = .35
+    self.m.laneLineStds[2] = .3
+    self.m.roadEdges[1].y[:] = 4.
+    self.m.roadEdgeStds[1] = 1.
+    self.m.meta.laneWidthRight = 2.
+    values = self.tick(60, model_mode=True)
+    self.assertGreater(values[-1], 0.)
+    self.c.rightLaneLine = 2
+    self.assertGreater(self.tick(15, model_mode=True)[-1], 0.)
+    self.c.rightBlindspot = True
+    self.assertEqual(self.tick(model_mode=True)[-1], 0.)
+
   def test_opposing_lane_is_not_same_direction_neighbor(self):
     values=self.tick(160)
     self.assertTrue(self.ref.supported)

@@ -2,6 +2,7 @@ import math
 
 from openpilot.cereal import log
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
+from openpilot.selfdrive.controls.lib.stopping_steering import StoppingSteering
 
 # TODO This is speed dependent
 STEER_ANGLE_SATURATION_THRESHOLD = 2.5  # Degrees
@@ -11,6 +12,7 @@ class LatControlAngle(LatControl):
   def __init__(self, CP, CI, dt):
     super().__init__(CP, CI, dt)
     self.sat_check_min_speed = 5.
+    self.stopping_steering = StoppingSteering()
     self.use_steer_limited_by_safety = CP.brand == "tesla"
 
   def update(self, active, CS, VM, params, steer_limited_by_safety, desired_curvature, curvature_limited, lat_delay):
@@ -23,6 +25,11 @@ class LatControlAngle(LatControl):
       angle_log.active = True
       angle_steers_des = math.degrees(VM.get_steer_from_curvature(-desired_curvature, CS.vEgo, params.roll))
       angle_steers_des += params.angleOffsetDeg
+
+    angle_steers_des = self.stopping_steering.update(
+      angle_steers_des, CS.steeringAngleDeg, CS.vEgo, CS.aEgo,
+      enabled=active, driver=CS.steeringPressed, gas=CS.gasPressed,
+      blinker=CS.leftBlinker or CS.rightBlinker)
 
     if self.use_steer_limited_by_safety:
       # these cars' carcontrollers calculate max lateral accel and jerk, so we can rely on carOutput for saturation

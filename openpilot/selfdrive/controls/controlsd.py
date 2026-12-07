@@ -233,6 +233,7 @@ class Controls:
     self.model_narrow_road_guard.single_lane.update(
       model_v2, CS, model_v2.action.desiredCurvature,
       self.sm.logMonoTime['modelV2']*1e-9, position_now,
+      model_mode=not self.lanefull_mode_enabled,
       enabled=(CC.latActive and not self.sm['kisaNavigation'].naviHighway and
                self.sm.all_checks(['modelV2', 'carState']) and
                0. <= position_now-self.sm.logMonoTime['carState']*1e-9 <= .1))
