@@ -86,6 +86,30 @@ class TestBumpBrakeEntry(unittest.TestCase):
     self.assertAlmostEqual(speed,target)
     self.assertGreater(distance,3.)
 
+  def test_closer_bump_adds_braking_with_bounded_onset(self):
+    common = dict(speed=50./3.6, desired=-.5, previous=-.5, measured=-.5, response_delay=.5)
+    self.assertEqual(self.tick(distance=85., **common), -.5)
+    for i in range(1, 30):
+      previous = common['previous']
+      accel = self.tick(100.+i*.05, distance=30.-i*.4, **common)
+      self.assertLess(accel, previous)
+      self.assertGreaterEqual(accel, previous-self.h.JERK*.05-1e-9)
+      common['previous'] = accel
+      if accel == -2.:
+        break
+    self.assertEqual(accel, -2.)
+
+  def test_extra_braking_respects_planner_floor_and_disengagement(self):
+    common = dict(distance=20., speed=50./3.6, desired=-.5, previous=-.8,
+                  measured=-.5, response_delay=.5, max_decel=.8)
+    self.assertEqual(self.tick(**common), -.8)
+    self.assertEqual(self.tick(100.05, enabled=False, **common), -.5)
+    self.assertEqual(self.tick(100.10, **common), -.5)
+    self.assertEqual(self.tick(100.15, active=False, **common), -.5)
+
+  def test_extra_braking_does_not_reduce_a_stronger_planner_request(self):
+    self.assertEqual(self.tick(distance=15., speed=50./3.6, desired=-2.5, response_delay=.5), -2.5)
+
   def test_planner_lead_and_stop_caps_remain_after_entry(self):
     p=Path(__file__).resolve().parents[1]/'lib/longitudinal_planner.py'
     tree = ast.parse(p.read_text(encoding='utf-8'))

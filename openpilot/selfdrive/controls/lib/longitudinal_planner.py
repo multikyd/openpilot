@@ -382,7 +382,7 @@ class LongitudinalPlanner:
     cs = sm['carState']
     nav = sm['kisaNavigation']
     output_a_target, output_v_target_now, output_j_target = self._apply_bump_entry(
-      sm, now, fresh, cs, nav, reset_state, force_slow_decel, accel_limits_turns[0],
+      sm, now, fresh, cs, nav, reset_state, force_slow_decel, accel_limits_turns[0], action_t,
       output_a_target, output_v_target_now)
     # Lead-gap, stopping and brake-light caps below always take priority.
     gap_cap = self.lead_gap_reserve.update(
@@ -428,12 +428,17 @@ class LongitudinalPlanner:
     self.output_j_target_now = output_j_target
 
   def _apply_bump_entry(self, sm, now, fresh, cs, nav, reset_state, force_slow_decel,
-                        braking_limit, output_a_target, output_v_target_now):
+                        braking_limit, action_t, output_a_target, output_v_target_now):
     # KYD: keep acceleration, target speed, and jerk in sync during bump entry.
     bump_active = nav.desiredSource == 'bump'
     before_bump_entry = output_a_target
+    distance = nav.bumpControlDistance
+    target = nav.bumpControlTarget * CV.KPH_TO_MS
+    observation_age = now - sm.logMonoTime['kisaNavigation'] * 1e-9
+    if 0. <= observation_age <= .3:
+      distance -= cs.vEgo * observation_age
     output_a_target = self.bump_brake_entry.update(
-      now, nav.bumpDistance, min(nav.bumpTarget, nav.desiredSpeed)*CV.KPH_TO_MS,
+      now, distance, target,
       cs.vEgo, output_a_target, self.output_a_target, cs.aEgo,
       active=bump_active,
       enabled=(self.CP.openpilotLongitudinalControl and self.mpc.mode == 'acc' and
@@ -442,16 +447,21 @@ class LongitudinalPlanner:
                not (cs.gasPressed or cs.brakePressed) and
                not (sm['radarState'].leadOne.present or sm['radarState'].leadTwo.present) and
                sm.all_checks(['carState', 'radarState', 'modelV2', 'kisaNavigation', 'carControl']) and
-               sm['carControl'].longActive and 0. <= now-sm.logMonoTime['kisaNavigation']*1e-9 <= .3),
-      max_decel=-braking_limit)
+               sm['carControl'].longActive and 0. <= observation_age <= .3 and
+               nav.bumpControlTarget <= nav.bumpSpeedCap),
+      max_decel=-braking_limit, response_delay=max(.15, min(action_t, 1.)))
     output_j_target = self.j_desired_trajectory[0]
     if output_a_target > before_bump_entry+1e-6:
       # Keep the PID speed reference consistent with the softened acceleration.
       output_v_target_now = max(output_v_target_now, max(0., cs.vEgo+min(0., output_a_target)*self.dt))
       output_j_target = (output_a_target-self.output_a_target)/self.dt
-    bump_entry_limited = output_a_target > before_bump_entry+1e-6
+    elif output_a_target < before_bump_entry-1e-6:
+      speed_ref = max(target, cs.vEgo + action_t * output_a_target)
+      output_v_target_now = min(output_v_target_now, speed_ref)
+      output_j_target = (output_a_target-self.output_a_target)/self.dt
+    bump_entry_limited = abs(output_a_target-before_bump_entry) > 1e-6
     if bump_entry_limited != self._bump_entry_limited:
-      cloudlog.event('bump_brake_entry', active=bump_entry_limited, distance=int(nav.bumpDistance),
+      cloudlog.event('bump_brake_entry', active=bump_entry_limited, distance=float(distance),
                      speed=float(cs.vEgo), requested_accel=float(before_bump_entry),
                      applied_accel=float(output_a_target))
       self._bump_entry_limited = bump_entry_limited

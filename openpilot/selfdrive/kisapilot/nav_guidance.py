@@ -340,12 +340,13 @@ class NavigationGuidance:
         return None
     return dict(target=self.autoNaviSpeedBumpSpeed, distance=distance)
 
-  def _plus_bump_speed(self, now, v_ego):
+  def _plus_bump_speed(self, now, v_ego, *, with_geometry=False):
+    unavailable = (250., 0., 0.) if with_geometry else 250.
     if self.autoNaviSpeedCtrlMode < 2 or self.roadcate <= 1:
-      return 250.
+      return unavailable
     bump = self._live_plus_bump(now, v_ego)
     if bump is None:
-      return 250.
+      return unavailable
     target, distance = bump['target'], bump['distance']
     if (self.bump_display is not None and self.bump_display.get('source', 'navigation') == 'navigation' and
         abs(distance - self.bump_display['distance']) < 15):
@@ -354,7 +355,8 @@ class NavigationGuidance:
         target = learned
         if self.bump_display.get('position_corrected'):
           distance = self.bump_display['distance']
-    return self.calculate_bump_speed(max(0., distance), target, v_ego*3.6, now, 'plus')
+    speed_cap = self.calculate_bump_speed(max(0., distance), target, v_ego*3.6, now, 'plus')
+    return (speed_cap, distance, target) if with_geometry else speed_cap
 
   def _ui_bump_notice(self, now, v_ego):
     # Display the nearest notice; speed control separately compares all caps.
@@ -861,6 +863,7 @@ class NavigationGuidance:
                                                      self.bump_display['target'], v_ego_kph, bump_now, 'learned')
 
     sdi_speed = 250
+    bump_control_distance = bump_control_target = 0.
     hda_active = False
 
     if (self.xSpdDist > 0 or self.xSpdType in [100, 101]) and self.guidance_level > 0 and not nav_bump_passed:
@@ -874,6 +877,7 @@ class NavigationGuidance:
           approach_distance = self.bump_display['distance']
         sdi_speed = min(sdi_speed, self.calculate_bump_speed(
           max(0., approach_distance), self.xSpdLimit, v_ego_kph, bump_now, 'main'))
+        bump_control_distance, bump_control_target = approach_distance, self.xSpdLimit
       else:
         sdi_speed = min(sdi_speed, self.calculate_current_speed(
           self.xSpdDist, self.xSpdLimit, self.autoNaviSpeedCtrlEnd, self.autoNaviSpeedDecelRate))
@@ -928,11 +932,14 @@ class NavigationGuidance:
 
     sdi_source = "hda" if hda_active else "bump" if self.xSpdType == 22 else "section" if self.xSpdType == 4 else "police" if self.xSpdType == 100 else "waze" if self.xSpdType == 101 else "cam"
     # Re-evaluate after passage detection so a just-crossed bump releases in this cycle.
-    plus_bump_speed = self._plus_bump_speed(bump_now, v_ego)
+    plus_bump_speed, plus_distance, plus_target = self._plus_bump_speed(bump_now, v_ego, with_geometry=True)
     if plus_bump_speed < sdi_speed:
       sdi_speed, sdi_source = plus_bump_speed, "bump"
+      bump_control_distance, bump_control_target = plus_distance, plus_target
     if learned_bump_speed < sdi_speed:
       sdi_speed, sdi_source = learned_bump_speed, "bump"
+      bump_control_distance = self.bump_display['distance']
+      bump_control_target = self.bump_display['target']
     speed_n_sources = [
       (atc_desired, "atc"),
       (atc_desired_next, "atc2"),
@@ -1082,6 +1089,10 @@ class NavigationGuidance:
     msg.kisaNavigation.desiredSpeed = int(desired_speed)
     # Keep the continuous approach ceiling separate from the integer HUD speed.
     msg.kisaNavigation.bumpSpeedCap = float(desired_speed) if source == "bump" else 0.0
+    # KYD: braking geometry belongs to the cap winner, regardless of the HUD notice.
+    if source == "bump":
+      msg.kisaNavigation.bumpControlDistance = float(bump_control_distance)
+      msg.kisaNavigation.bumpControlTarget = float(bump_control_target)
     msg.kisaNavigation.desiredSource = source
     msg.kisaNavigation.commandIndex = int(self.command_index)
     msg.kisaNavigation.commandName = self.command_name

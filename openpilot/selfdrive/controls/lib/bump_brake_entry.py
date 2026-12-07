@@ -1,4 +1,4 @@
-"""Rate-limit an unconstrained bump approach until the crossing needs full braking."""
+"""Shape bump braking and compensate for the remaining approach distance."""
 import math
 
 
@@ -9,16 +9,17 @@ class BumpBrakeEntry:
     self.reset()
 
   def reset(self):
-    self.seen = self.running = self.done = False
+    self.seen = self.running = self.done = self.blocked = False
     self.output = 0.
     self.last_time = self.last_distance = None
 
-  def update(self, now, distance, target, speed, desired, previous, measured, *, active, enabled, max_decel=2.):
+  def update(self, now, distance, target, speed, desired, previous, measured, *, active, enabled,
+             max_decel=2., response_delay=0.):
     if not active:
       self.reset()
       return desired
-    if not all(math.isfinite(v) for v in (now, distance, target, speed, desired, previous, measured, max_decel)):
-      self.done = True
+    if not all(math.isfinite(v) for v in (now, distance, target, speed, desired, previous, measured, max_decel, response_delay)):
+      self.done = self.blocked = True
       return desired
     dt = .05 if self.last_time is None else now-self.last_time
     new_bump = self.last_distance is not None and distance-self.last_distance > 20.
@@ -26,13 +27,30 @@ class BumpBrakeEntry:
       self.reset()
       dt = .05
     if not .001 <= dt <= .25:
-      self.done = True
+      self.done = self.blocked = True
     self.last_time, self.last_distance = now, distance
     if not self.seen:
       self.seen = True
       self.output = min(previous, measured)
-    if not enabled or distance <= 0. or target <= 0. or speed <= target+.3:
-      self.done = True
+    if not enabled or distance <= 0. or target <= 0.:
+      self.done = self.blocked = True
+    if self.blocked or speed <= target+.3:
+      return desired
+
+    # KYD: project measured motion during the actuator delay, then calculate
+    # the acceleration needed to reach the crossing speed in the remaining room.
+    if response_delay > 0. and max_decel > 0.:
+      projected_speed = max(0., speed + measured * response_delay)
+      delay_distance = .5 * (speed + projected_speed) * response_delay
+      room = max(1., distance - delay_distance - 2.)
+      required = (target**2 - projected_speed**2) / (2. * room)
+      if required < -1.2 and required < desired:
+        self.done = True
+        # Bound only the extra braking, leaving a stronger planner request intact.
+        weight = min(1., (-required - 1.2) / .4)
+        requested = desired + weight * (required - desired)
+        extra = max(requested, -min(2., max_decel), previous - self.JERK * dt)
+        return min(desired, extra)
     if self.done:
       return desired
     if not self.running:
