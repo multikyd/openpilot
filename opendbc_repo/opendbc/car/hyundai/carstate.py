@@ -1,8 +1,11 @@
+import ast
 from collections import deque
 import copy
+from datetime import datetime
 import math
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
 import numpy as np
-import ast
 
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs, DT_CTRL
@@ -13,9 +16,6 @@ from opendbc.car.interfaces import CarStateBase
 
 from opendbc.car.structs import car
 from openpilot.common.params import Params
-
-from datetime import datetime
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -124,7 +124,7 @@ class CarState(CarStateBase):
     self.params = CarControllerParams(CP)
 
     self.main_enabled = True if Params().get("StartupEngagementMode") == 2 else False
-    self.gear_shifter = GearShifter.drive # Gear_init for Nexo ?? unknown 21.02.23.LSW
+    self.gear_shifter = GearShifter.drive
     self.i_pedel_stop = False
 
     self.totalDistance = 0.0
@@ -141,10 +141,8 @@ class CarState(CarStateBase):
     self.rf_distance = 0
     self.lr_distance = 0
     self.rr_distance = 0
-    #self.lf_lateral = 0
-    #self.rf_lateral = 0
 
-    self._set_kyd_frame_presence(ast.literal_eval(Params().get("FingerPrints")))
+    self._set_kyd_frame_presence(ast.literal_eval(Params().get("DetectedCanFingerprint")))
     self._vehicle_clock = _VehicleClock()
 
   def _set_kyd_frame_presence(self, fingerprints):
@@ -198,7 +196,7 @@ class CarState(CarStateBase):
     return fd_message, ("LVR12", "CF_Lvr_Gear")
 
   # KYD: decode tire pressures for the vehicle display.
-  def get_tpms(self, unit, fl, fr, rl, rr):
+  def _decode_tire_pressures(self, unit, fl, fr, rl, rr):
     factor = 0.72519 if unit == 1 else 0.1 if unit == 2 else 1 # 0:psi, 1:kpa, 2:bar
     tpms = car.CarState.TPMS.new_message()
     tpms.unit = unit
@@ -250,7 +248,6 @@ class CarState(CarStateBase):
       if not self.is_metric and self.CP.carFingerprint not in (CAR.KIA_SORENTO,):
         self.cluster_speed = math.floor(self.cluster_speed * CV.KPH_TO_MPH + CV.KPH_TO_MPH)
 
-    #ret.vEgoCluster = self.cluster_speed * speed_conv
 
     ret.steeringAngleDeg = cp.vl["SAS11"]["SAS_Angle"]
     ret.steeringRateDeg = cp.vl["SAS11"]["SAS_Speed"]
@@ -265,7 +262,7 @@ class CarState(CarStateBase):
     # cruise state
     if self.CP.openpilotLongitudinalControl:
       # These are not used for engage/disengage since openpilot keeps track of state using the buttons
-      ret.cruiseState.available = self.main_enabled #cp.vl["TCS13"]["ACCEnable"] == 0
+      ret.cruiseState.available = self.main_enabled
       ret.cruiseState.enabled = cp.vl["TCS13"]["ACC_REQ"] == 1
       ret.cruiseState.standstill = False
       ret.cruiseState.nonAdaptive = False
@@ -283,13 +280,7 @@ class CarState(CarStateBase):
       ret.pcmCruiseGap = cp_cruise.vl["SCC11"]["TauGapSet"]
 
     if not self.CP.flags & HyundaiFlags.CC_ONLY_CAR:
-      ret.brakePressed = cp.vl["TCS13"]["DriverOverride"] == 2  # 2 includes regen braking by user on HEV/EV
-      ret.brakeHoldActive = cp.vl["TCS15"]["AVH_LAMP"] == 2  # 0 OFF, 1 ERROR, 2 ACTIVE, 3 READY
-      ret.parkingBrake = cp.vl["TCS13"]["PBRAKE_ACT"] == 1
-      ret.espDisabled = cp.vl["TCS11"]["TCS_PAS"] == 1
-      ret.espActive = cp.vl["TCS11"]["ABS_ACT"] == 1
-      ret.accFaulted = cp.vl["TCS13"]["ACCEnable"] != 0  # 0 ACC CONTROL ENABLED, 1-3 ACC CONTROL DISABLED
-      ret.brakeLights = bool(cp.vl["TCS13"]["BrakeLight"] or ret.brakePressed)
+      self._read_classic_brake_status(ret, cp)
 
     if self.CP.flags & (HyundaiFlags.HYBRID | HyundaiFlags.EV | HyundaiFlags.FCEV):
       if self.CP.flags & HyundaiFlags.FCEV:
@@ -319,24 +310,7 @@ class CarState(CarStateBase):
     if not self.CP.carFingerprint in (CAR.HYUNDAI_NEXO):
       ret.gearShifter = self.parse_gear_shifter(self.shifter_values.get(gear))
     else:
-      gear = cp.vl["ELECT_GEAR"]["Elect_Gear_Shifter"]
-      gear_disp = cp.vl["ELECT_GEAR"]
-
-      gear_shifter = GearShifter.unknown
-
-      if gear == 1546:  # Thank you for Neokii  # fix PolorBear 22.06.05
-        gear_shifter = GearShifter.drive
-      elif gear == 2314:
-        gear_shifter = GearShifter.neutral
-      elif gear == 2569:
-        gear_shifter = GearShifter.park
-      elif gear == 2566:
-        gear_shifter = GearShifter.reverse
-
-      if gear_shifter != GearShifter.unknown and self.gear_shifter != gear_shifter:
-        self.gear_shifter = gear_shifter
-
-      ret.gearShifter = self.gear_shifter
+      ret.gearShifter = self._read_nexo_gear(cp)
 
     if not self.CP.flags & HyundaiFlags.CC_ONLY_CAR and (not self.CP.openpilotLongitudinalControl or self.CP.flags & HyundaiFlags.CAMERA_SCC):
       aeb_src = "FCA11" if self.CP.flags & HyundaiFlags.USE_FCA.value else "SCC12"
@@ -363,7 +337,7 @@ class CarState(CarStateBase):
 
 
     if not self.CP.flags & HyundaiFlags.CC_ONLY_CAR:
-      ret.tpms = self.get_tpms(
+      ret.tpms = self._decode_tire_pressures(
         cp.vl["TPMS11"]["UNIT"],
         cp.vl["TPMS11"]["PRESSURE_FL"],
         cp.vl["TPMS11"]["PRESSURE_FR"],
@@ -371,39 +345,70 @@ class CarState(CarStateBase):
         cp.vl["TPMS11"]["PRESSURE_RR"],
       )
 
-    self.scc11 = cp_cruise.vl["SCC11"] if self.SCC11 else None
-    self.scc12 = cp_cruise.vl["SCC12"] if self.SCC12 else None
-    self.scc13 = cp_cruise.vl["SCC13"] if self.SCC13 else None
-    self.scc14 = cp_cruise.vl["SCC14"] if self.SCC14 else None
-    self.fca11 = can_parsers[self.FCA11_bus].vl["FCA11"] if self.FCA11 else None
-    cluSpeed = cp.vl["CLU11"]["CF_Clu_Vanz"]
-    decimal = cp.vl["CLU11"]["CF_Clu_VanzDecimal"]
-    if 0. < decimal < 0.5:
-      cluSpeed += decimal
-
-    ret.vEgoCluster = cluSpeed * speed_conv
-    vEgoClu, aEgoClu = self.update_clu_speed_kf(ret.vEgoCluster)
-    ret.vCluRatio = (ret.vEgo / vEgoClu) if (vEgoClu > 3. and ret.vEgo > 3.) else 1.0
-
-    if self.CP.extFlags & HyundaiExtFlags.NAVI_CLUSTER.value:
-      speedLimit = cp.vl["Navi_HU"]["SpeedLim_Nav_Clu"]
-      speedLimitCam = cp.vl["Navi_HU"]["SpeedLim_Nav_Cam"]
-      ret.speedLimit = speedLimit if speedLimit < 255 and speedLimitCam == 1 else 0
-      speed_limit_cam = speedLimitCam == 1
-    else:
-      ret.speedLimit = 0
-      ret.speedLimitDistance = 0
-      speed_limit_cam = False
-
-    self.update_speed_limit(ret, speed_limit_cam)
+    self._capture_classic_cruise_frames(cp_cruise, can_parsers)
+    self._update_classic_cluster_speed(ret, cp.vl["CLU11"], speed_conv)
+    self._update_classic_camera_limit(ret, cp)
 
     if prev_main_buttons == 0 and self.main_buttons[-1] != 0:
       self.main_enabled = not self.main_enabled
 
     return ret
 
+  def _read_classic_brake_status(self, ret, parser):
+    # KYD: Decode pedal override, hold and stability fields from the captured TCS frames.
+    brake = parser.vl["TCS13"]
+    stability = parser.vl["TCS11"]
+    ret.brakePressed = brake["DriverOverride"] == 2  # 2 includes regen braking by user on HEV/EV
+    ret.brakeHoldActive = parser.vl["TCS15"]["AVH_LAMP"] == 2  # 0 OFF, 1 ERROR, 2 ACTIVE, 3 READY
+    ret.parkingBrake = brake["PBRAKE_ACT"] == 1
+    ret.espDisabled, ret.espActive = stability["TCS_PAS"] == 1, stability["ABS_ACT"] == 1
+    ret.accFaulted = brake["ACCEnable"] != 0  # 0 ACC CONTROL ENABLED, 1-3 ACC CONTROL DISABLED
+    ret.brakeLights = bool(brake["BrakeLight"] or ret.brakePressed)
+
+  def _read_nexo_gear(self, parser):
+    # KYD: Retain the last decoded NEXO gear when the selector reports an unknown code.
+    selector_codes = {
+      1546: GearShifter.drive,
+      2314: GearShifter.neutral,
+      2569: GearShifter.park,
+      2566: GearShifter.reverse,
+    }
+    raw_gear = parser.vl["ELECT_GEAR"]["Elect_Gear_Shifter"]
+    next_gear = selector_codes.get(raw_gear, GearShifter.unknown)
+    if next_gear != GearShifter.unknown and next_gear != self.gear_shifter:
+      self.gear_shifter = next_gear
+    return self.gear_shifter
+
+  def _capture_classic_cruise_frames(self, cruise_parser, parsers):
+    # KYD: retain only the OEM frames detected on this platform.
+    for name, present in (("SCC11", self.SCC11), ("SCC12", self.SCC12),
+                          ("SCC13", self.SCC13), ("SCC14", self.SCC14)):
+      setattr(self, name.lower(), cruise_parser.vl[name] if present else None)
+    self.fca11 = parsers[self.FCA11_bus].vl["FCA11"] if self.FCA11 else None
+
+  def _update_classic_cluster_speed(self, ret, cluster, speed_conversion):
+    # KYD: Include the fractional cluster speed when it falls in the valid range.
+    whole_speed = cluster["CF_Clu_Vanz"]
+    fraction = cluster["CF_Clu_VanzDecimal"]
+    cluster_speed = whole_speed + fraction if 0. < fraction < 0.5 else whole_speed
+    ret.vEgoCluster = cluster_speed * speed_conversion
+    filtered_speed, _ = self.update_clu_speed_kf(ret.vEgoCluster)
+    ret.vCluRatio = ret.vEgo / filtered_speed if filtered_speed > 3. and ret.vEgo > 3. else 1.0
+
+  def _update_classic_camera_limit(self, ret, parser):
+    is_camera_limit = False
+    if self.CP.extFlags & HyundaiExtFlags.NAVI_CLUSTER.value:
+      nav = parser.vl["Navi_HU"]
+      reported_limit = nav["SpeedLim_Nav_Clu"]
+      is_camera_limit = nav["SpeedLim_Nav_Cam"] == 1
+      ret.speedLimit = reported_limit if reported_limit < 255 and is_camera_limit else 0
+    else:
+      ret.speedLimit = 0
+      ret.speedLimitDistance = 0
+    self._advance_camera_limit_distance(ret, is_camera_limit)
+
   # KYD: track the remaining distance for the camera speed limit.
-  def update_speed_limit(self, ret, speed_limit_cam):
+  def _advance_camera_limit_distance(self, ret, speed_limit_cam):
     self.totalDistance += ret.vEgo * DT_CTRL
     camera_limit_active = ret.speedLimit > 0 and not ret.gasPressed and speed_limit_cam
     limit_end = self.totalDistance
@@ -440,7 +445,7 @@ class CarState(CarStateBase):
     ret.gearShifter = self.parse_gear_shifter(self.shifter_values.get(gear))
 
     if self.TIRE_MONITOR_3A0:
-      ret.tpms = self.get_tpms(
+      ret.tpms = self._decode_tire_pressures(
         cp.vl["TIRE_MONITOR_3A0"]["TIRE_PRESSURE_UNIT"],
         cp.vl["TIRE_MONITOR_3A0"]["TIRE_PRESSURE_FRONT_LEFT"],
         cp.vl["TIRE_MONITOR_3A0"]["TIRE_PRESSURE_FRONT_RIGHT"],
@@ -462,7 +467,6 @@ class CarState(CarStateBase):
 
     ret.steeringRateDeg = cp.vl["STEERING_SENSORS"]["STEERING_RATE"]
 
-    #ret.steeringAngleDeg = cp.vl["STEERING_SENSORS"]["STEERING_ANGLE"] * -1
     if self.CP.steerControlType == structs.CarParams.SteerControlType.angle:
       ret.steeringAngleDeg = cp.vl["MDPS"]["MDPS_ANGLE_SECONDARY"] * -1
     else:
@@ -472,7 +476,6 @@ class CarState(CarStateBase):
     ret.steeringTorqueEps = cp.vl["MDPS"]["MDPS_OutTqVal"]
     ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > self.params.STEER_THRESHOLD, 5)
     ret.steerFaultTemporary = cp.vl["MDPS"]["LANE_ASSIST_FAULT"] != 0 or cp.vl["MDPS"]["ANGLE_ASSIST_FAULT"] != 0
-    #ret.steerFaultTemporary = False
 
     self.mdps_info = copy.copy(cp.vl["MDPS"])
     if self.HOD_FD_01_100ms:
@@ -495,7 +498,7 @@ class CarState(CarStateBase):
     if cp.vl[self.cruise_btns_msg_canfd]["CRUISE_BUTTONS"] in [Buttons.RES_ACCEL, Buttons.SET_DECEL] and self.CP.openpilotLongitudinalControl:
       self.main_enabled = True
     # CAN FD cars enable on main button press, set available if no TCS faults preventing engagement
-    ret.cruiseState.available = self.main_enabled #cp.vl["TCS"]["ACCEnable"] == 0
+    ret.cruiseState.available = self.main_enabled
     if self.CP.flags & HyundaiFlags.CANFD_CAMERA_SCC.value:
       self.MainMode_ACC = cp_cam.vl["SCC_CONTROL"]["MainMode_ACC"] == 1
       self.ACCMode = cp_cam.vl["SCC_CONTROL"]["ACCMode"]
@@ -581,14 +584,7 @@ class CarState(CarStateBase):
       self.adrv_info_345 = cp_cam.vl["ADRV_0x345"] if self.ADRV_0x345 else None
       self.adrv_info_1da = cp_cam.vl["ADRV_0x1da"] if self.ADRV_0x1DA else None
 
-      self.hda_info_4a3 = cp.vl["ROAD_CONTEXT_4A3"] if self.ROAD_CONTEXT_4A3 else None
-      if self.hda_info_4a3 is not None:
-        speedLimit = self.hda_info_4a3["ROAD_CONTEXT_LIMIT"]
-        if not self.is_metric:
-          speedLimit *= CV.MPH_TO_KPH
-        ret.speedLimit = speedLimit if speedLimit < 255 else 0
-        if int(self.hda_info_4a3["MAP_ORIGIN_CODE"]) == 2:
-          speed_limit_cam = True
+      speed_limit_cam = self._read_fd_road_context(ret, cp, speed_limit_cam)
 
       self.clu_spd_lim_info = cp.vl["FR_CMR_02_100ms"] if self.CLU_SPD_LIM_INFO else None
       if self.clu_spd_lim_info is not None:
@@ -611,7 +607,7 @@ class CarState(CarStateBase):
       if lane_info is not None:
         left_lane_prob = lane_info["BYTE3"]
         right_lane_prob = lane_info["BYTE4"]
-        left_lane_type = lane_info["LEFT_MARKING_TYPE"] # 0: dashed, 1: solid, 2: undecided, 3: road edge, 4: DLM Inner Solid, 5: DLM InnerDashed, 6:DLM Inner Undecided, 7: Botts Dots, 8: Barrier
+        left_lane_type = lane_info["LEFT_MARKING_TYPE"]
         right_lane_type = lane_info["RIGHT_MARKING_TYPE"]
         left_lane_color = lane_info["LEFT_MARKING_COLOR"]
         right_lane_color = lane_info["RIGHT_MARKING_COLOR"]
@@ -642,13 +638,13 @@ class CarState(CarStateBase):
       self.msg_0x362 = cp_cam.vl["CAM_0x362"]
       self.msg_0x2a4 = cp_cam.vl["CAM_0x2a4"]
 
-    speed_conv = CV.KPH_TO_MS # if self.is_metric else CV.MPH_TO_MS
+    speed_conv = CV.KPH_TO_MS
     cluSpeed = cp.vl["CRUISE_BUTTONS_ALT"]["BYTE8"]
     ret.vEgoCluster = cluSpeed  * speed_conv
     vEgoClu, aEgoClu = self.update_clu_speed_kf(ret.vEgoCluster)
     ret.vCluRatio = (ret.vEgo / vEgoClu) if (vEgoClu > 3. and ret.vEgo > 3.) else 1.0
 
-    self.update_speed_limit(ret, speed_limit_cam)
+    self._advance_camera_limit_distance(ret, speed_limit_cam)
 
     paddle_button = self._read_paddle_button(cp)
 
@@ -676,6 +672,18 @@ class CarState(CarStateBase):
         self.cruise_buttons.extend(cp.vl_all["CLU11"]["CF_Clu_CruiseSwState"])
       self.main_buttons.extend(cp.vl_all["CLU11"]["CF_Clu_CruiseSwMain"])
     return previous
+
+  def _read_fd_road_context(self, ret, parser, camera_limit):
+    context = parser.vl["ROAD_CONTEXT_4A3"] if self.ROAD_CONTEXT_4A3 else None
+    self.hda_info_4a3 = context
+    if context is None:
+      return camera_limit
+
+    # KYD: Convert the captured limit before checking the dashboard's invalid value.
+    raw_limit = context["ROAD_CONTEXT_LIMIT"]
+    limit_kph = raw_limit if self.is_metric else raw_limit * CV.MPH_TO_KPH
+    ret.speedLimit = limit_kph if limit_kph < 255 else 0
+    return True if int(context["MAP_ORIGIN_CODE"]) == 2 else camera_limit
 
   def _read_fd_cruise_switches(self, ret, cp):
     # KYD: retain both the decoded switch history and the original frame for forwarding.

@@ -3,8 +3,6 @@ import numpy as np
 from openpilot.cereal import log
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
-# from openpilot.common.swaglog import cloudlog
-# from openpilot.common.logger import sLogger
 from openpilot.common.params import Params
 from openpilot.selfdrive.controls.lib.single_lane_reference import SingleLaneReference
 from openpilot.selfdrive.controls.lib.narrow_road_bias import NarrowRoadBias, LaneBoundaryGuard, LaneCenterRecovery
@@ -32,12 +30,10 @@ class LanePlanner:
     self.lll_std = self.rll_std = 0.
     self.l_lane_change_prob = self.r_lane_change_prob = 0.
 
-    self.debugText = ""
-    self.lane_width_left = 0.0
-    self.lane_width_right = 0.0
-    self.lane_width_left_filtered = FirstOrderFilter(1.0, 1.0, DT_MDL)
-    self.lane_width_right_filtered = FirstOrderFilter(1.0, 1.0, DT_MDL)
-    self.lane_offset_filtered = FirstOrderFilter(0.0, 2.0, DT_MDL)
+    # KYD: Keep independent width filters for the left and right neighboring lanes.
+    self.lane_width_left = self.lane_width_right = 0.0
+    self._neighbor_width_filters = tuple(FirstOrderFilter(1.0, 1.0, DT_MDL) for _ in range(2))
+    self._road_bias_filter = FirstOrderFilter(0.0, 2.0, DT_MDL)
     self.lane_center_offset_filtered = FirstOrderFilter(0.0, 0.8, DT_MDL)
     self.lane_center_offset = self.params.get("LaneCenterOffset", return_default=True)
     self.lane_center_curvature = 0.0
@@ -63,6 +59,7 @@ class LanePlanner:
     self.narrow_right_shift = 0.
     self.narrow_road_curvature = 0.
 
+    self.debugText = ""
     self.lanefull_mode = False
     self.lane_confidence_misses = 0
     self.d_prob_count = 0
@@ -81,7 +78,7 @@ class LanePlanner:
     self.left_edge_offset = self.params.get("LeftEdgeOffset", return_default=True)
     self.right_edge_offset = self.params.get("RightEdgeOffset", return_default=True)
 
-    self.adjustLaneOffset = self.params.get("AdjustLaneOffset")
+    self.adjustLaneOffset = self.params.get("LaneCurveBiasM")
     self.adjustCurveOffset = self.adjustLaneOffset #self.params.get("AdjustCurveOffset")
     # Actuator preview belongs in the curvature command, not the lane geometry.
 
@@ -93,7 +90,7 @@ class LanePlanner:
       self.timer = 0.0
       self.camera_offset = self.params.get("CameraLateralOffsetM", return_default=True)
       self.path_offset = self.camera_offset - 0.04
-      self.adjustLaneOffset = self.params.get("AdjustLaneOffset")
+      self.adjustLaneOffset = self.params.get("LaneCurveBiasM")
       self.adjustCurveOffset = self.adjustLaneOffset #self.params.get("AdjustCurveOffset")
       self.lane_center_offset = self.params.get("LaneCenterOffset", return_default=True)
 
@@ -294,11 +291,11 @@ class LanePlanner:
 
   def _update_road_bias(self, speed, curve_speed):
     # KYD: filter the signed curve and neighbor-lane adjustments before path blending.
-    for width, smoother in ((self.lane_width_left, self.lane_width_left_filtered),
-                            (self.lane_width_right, self.lane_width_right_filtered)):
+    widths = (self.lane_width_left, self.lane_width_right)
+    for smoother, width in zip(self._neighbor_width_filters, widths, strict=True):
       if width > 0:
         smoother.update(width)
-    left, right = self.lane_width_left_filtered.x, self.lane_width_right_filtered.x
+    left, right = (smoother.x for smoother in self._neighbor_width_filters)
     neighbors_symmetric = (left > 2.2 and right > 2.2) or (left < 2.0 and right < 2.0)
     neighbor_shift = 0.0
     if not self.lanefull_mode and not neighbors_symmetric:
@@ -309,7 +306,7 @@ class LanePlanner:
     shift = np.clip(combined + 0.0, -.4, .4)
     self.d_prob *= self.lane_change_multiplier
     if not self.lane_change_multiplier < .5:
-      self.lane_offset_filtered.update(np.interp(self.d_prob, (0, .3), (0, shift)))
+      self._road_bias_filter.update(np.interp(self.d_prob, (0, .3), (0, shift)))
     self.d_prob *= np.interp(speed * 3.6, (5., 10.), (0.0, 1.0))
 
   def _blend_lane_reference(self, CS, path_t, lateral, centerline):
@@ -367,7 +364,7 @@ class LanePlanner:
     lane_center_offset = self._get_lane_center_offset(CS, laneline_active)
     position_offset = self._get_lane_position_offset(CS, laneline_active)
     calibration_offset = 2.0 * (self.path_offset + self.path_offset2)
-    base_offset = self.lane_offset_filtered.x + calibration_offset + lane_center_offset
+    base_offset = self._road_bias_filter.x + calibration_offset + lane_center_offset
     geometry = self.lane_position_geometry
     if geometry is not None and np.all(np.isfinite(geometry)) and laneline_active:
       _, _, std_left, std_right, edge_left, edge_right, lane_left, lane_right = geometry
@@ -411,7 +408,7 @@ class LanePlanner:
                  self.lane_position_geometry[0]>.3 and self.lane_position_geometry[1]>.3)) and
                self.narrow_right_shift == 0.))
     path_xyz[:,1] += center_shift
-    self.offset_total = self.lane_offset_filtered.x + lane_center_offset + position_offset + self.narrow_right_shift + self.boundary_shift + center_shift
+    self.offset_total = self._road_bias_filter.x + lane_center_offset + position_offset + self.narrow_right_shift + self.boundary_shift + center_shift
 
 
   def calculate_plan_yaw_and_yaw_rate(self, path_xyz):

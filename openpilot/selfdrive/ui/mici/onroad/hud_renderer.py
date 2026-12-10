@@ -89,17 +89,14 @@ class TurnIntent(Widget):
       self._turn_intent_alpha_filter.update(1)
       self._turn_intent_rotation_filter.update(0)
     elif any(e.name == EventName.laneChange for e in sm['onroadEvents']):
-      # fade out and rotate away
       self._pre = False
       self._turn_intent_alpha_filter.update(0)
 
       if self._turn_intent_direction == 0:
-        # unknown. missed pre frame?
         self._turn_intent_rotation_filter.update(0)
       else:
         self._turn_intent_rotation_filter.update(self._turn_intent_direction * self.FADE_IN_ANGLE)
     else:
-      # didn't complete lane change, just hide
       self._pre = False
       self._turn_intent_direction = 0
       self._turn_intent_alpha_filter.update(0)

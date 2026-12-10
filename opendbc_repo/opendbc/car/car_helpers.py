@@ -161,10 +161,10 @@ def _resolve_manual_car(name: str) -> str | None:
   return matches[0] if len(matches) == 1 else None
 
 
-# KYD: Hyundai CarState reads FingerPrints during construction to detect available CAN messages.
+# KYD: Hyundai CarState reads DetectedCanFingerprint during construction to detect available CAN messages.
 def _store_can_fingerprints(params: Params, fingerprints: dict[int, dict[int, int]]) -> None:
   try:
-    params.put("FingerPrints", str(fingerprints), block=True)
+    params.put("DetectedCanFingerprint", str(fingerprints), block=True)
   except Exception:
     carlog.exception("Failed to store KYD CAN fingerprints")
 
@@ -175,13 +175,13 @@ def get_car(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_multip
 
   # KYD: Apply a valid manual selection once; a stale setting leaves detection intact.
   params = Params()
-  selected_car = (params.get("CarName", return_default=True) or "").strip()
+  selected_car = (params.get("ManualVehicleSelection", return_default=True) or "").strip()
   if selected_car:
     manual_car = _resolve_manual_car(selected_car)
     if manual_car is not None:
       candidate = manual_car
     else:
-      carlog.warning("Ignoring unknown or ambiguous KYD CarName: %r", selected_car)
+      carlog.warning("Ignoring unknown or ambiguous KYD ManualVehicleSelection: %r", selected_car)
 
   if candidate is None:
     carlog.error({"event": "car doesn't match any fingerprints", "fingerprints": repr(fingerprints)})

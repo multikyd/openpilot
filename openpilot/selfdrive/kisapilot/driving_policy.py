@@ -84,38 +84,9 @@ class KisaLongitudinalPolicy:
     self.params_count = 0
     self.frame = 0
 
-    #self.log = ""
-
-    #self.aChangeCost = 200
-    #self.aChangeCostStart = 40
-    #self.tFollowSpeedAdd = 0.0
-    #self.tFollowSpeedAddM = 0.0
-    #self.tFollowLeadCarSpeed = 0.0
-    #self.tFollowLeadCarAccel = 0.0
-    #self.lo_timer = 0
-    #self.v_ego_prev = 0.0
-
-    self.trafficState = TrafficState.off
-    self.xStopFilter = MyMovingAverage(3)
-    self.xStopFilter2 = MyMovingAverage(15)
-    self.vFilter = MyMovingAverage(10)
-    #self.t_follow_prev = self.get_T_FOLLOW()
-    self.stop_distance = 6.0
-    self.fakeCruiseDistance = 0.0
-    self.xState = XState.cruise
-    self.xStop = 0.0
-    self.actual_stop_distance = 0.0
-    #self.debugLongText = ""
-    self.stopping_count = 0
-    self.traffic_starting_count = 0
-    self.user_stop_distance = -1
-
+    self._initialize_stop_tracking()
     self.t_follow_last = 1.5
 
-    self.startSignCount = 0
-    self.stopSignCount = 0
-
-    self.stop_distance = 6.0
     self.trafficStopDistanceAdjust = 2.5 #params.get("SignalStopDistanceOffsetM")
     self.comfortBrake = 2.4
     self.comfort_brake = self.comfortBrake
@@ -186,6 +157,18 @@ class KisaLongitudinalPolicy:
     self._signal_log_time = -1.0
     self._signal_was_active = False
 
+  def _initialize_stop_tracking(self):
+    # KYD: Initialize the model filters and counters as one stop-tracking state.
+    self.xStopFilter = MyMovingAverage(3)
+    self.xStopFilter2 = MyMovingAverage(15)
+    self.vFilter = MyMovingAverage(10)
+    self.xState = XState.cruise
+    self.trafficState = TrafficState.off
+    self.xStop = self.actual_stop_distance = self.fakeCruiseDistance = 0.0
+    self.stop_distance = 6.0
+    self.stopping_count = self.traffic_starting_count = 0
+    self.startSignCount = self.stopSignCount = 0
+    self.user_stop_distance = -1
 
   def _params_update(self):
     self.frame += 1
@@ -211,7 +194,7 @@ class KisaLongitudinalPolicy:
       self.tFollowGap3 = self.params.get("FollowingTimeGap3")
       self.tFollowGap4 = self.params.get("FollowingTimeGap4")
       self.dynamicTFollow = self.params.get("DynamicTFollow")
-      self.dynamicTFollowLC = self.params.get("DynamicTFollowLC")
+      self.dynamicTFollowLC = self.params.get("LaneChangeFollowTimeScale")
       self.enableSpeedTF = self.params.get("SpeedBasedFollowingGap")
     elif self.params_count == 30:
       self.cruiseMaxVals0 = self.params.get("MaxAccelAt0Kph")
@@ -239,7 +222,7 @@ class KisaLongitudinalPolicy:
     if self.signal_follow.enabled and now - self._signal_read_time >= .2:
       self._signal_read_time = now
       try:
-        raw = self._signal_memory.get("TrafficLight")
+        raw = self._signal_memory.get("NavigationSignalSnapshot")
         decoded = json.loads(raw) if raw else {}
         self._signal_snapshot = decoded.get("directional", {}) if isinstance(decoded, dict) else {}
         context_raw = self._signal_memory.get("TrafficLightContext")
@@ -290,34 +273,21 @@ class KisaLongitudinalPolicy:
 
       self.jerk_factor = float(np.interp(v_kph, bp, [1.0, 0.7, 0.5, 0.5]))
 
-      if personality == log.LongitudinalPersonality.moreRelaxed:
-        tf_base *= 2.0
-      elif personality == log.LongitudinalPersonality.relaxed:
-        tf_base *= 1.6
-      elif personality == log.LongitudinalPersonality.standard:
-        tf_base *= 1.3
-      elif personality == log.LongitudinalPersonality.aggressive:
-        tf_base *= 1.0
-      else:
-        raise NotImplementedError("Longitudinal personality not supported")
+      index = self._follow_profile_index(personality)
+      return float(tf_base * (2.0, 1.6, 1.3, 1.0)[index])
 
-    else:
-      if personality == log.LongitudinalPersonality.moreRelaxed:
-        self.jerk_factor = 1.0
-        tf_base = self.tFollowGap4
-      elif personality == log.LongitudinalPersonality.relaxed:
-        self.jerk_factor = 1.0
-        tf_base = self.tFollowGap3
-      elif personality == log.LongitudinalPersonality.standard:
-        self.jerk_factor = 1.0 if self.myDrivingMode == DrivingMode.Safe else 0.7
-        tf_base = self.tFollowGap2
-      elif personality == log.LongitudinalPersonality.aggressive:
-        self.jerk_factor = 1.0 if self.myDrivingMode == DrivingMode.Safe else 0.5
-        tf_base = self.tFollowGap1
-      else:
-        raise NotImplementedError("Longitudinal personality not supported")
+    index = self._follow_profile_index(personality)
+    self.jerk_factor = 1.0 if self.myDrivingMode == DrivingMode.Safe else (1.0, 1.0, 0.7, 0.5)[index]
+    return float((self.tFollowGap4, self.tFollowGap3, self.tFollowGap2, self.tFollowGap1)[index])
 
-    return float(tf_base)
+  @staticmethod
+  def _follow_profile_index(personality):
+    # KYD: Use the same personality order for speed-based and fixed follow gaps.
+    choices = log.LongitudinalPersonality
+    for index, choice in enumerate((choices.moreRelaxed, choices.relaxed, choices.standard, choices.aggressive)):
+      if personality == choice:
+        return index
+    raise NotImplementedError("Longitudinal personality not supported")
 
 
   def _apply_speed_t_follow_scale(self, tf_base, v_ego):
@@ -420,53 +390,38 @@ class KisaLongitudinalPolicy:
     return float(t_follow + adjust_t_follow)
 
   def update_stop_dist(self, stop_x):
-    stop_x = self.xStopFilter.process(stop_x, median = True)
-    stop_x = self.xStopFilter2.process(stop_x)
-    return stop_x
+    # KYD: Reject short-lived outliers before smoothing the stop-line distance.
+    median_distance = self.xStopFilter.process(stop_x, median=True)
+    return self.xStopFilter2.process(median_distance)
 
   def check_model_stopping(self, v_cruise, v, v_ego, a_ego, model_x, y, d_rel):
-    v_ego_kph = v_ego * CV.MS_TO_KPH
-    model_v = self.vFilter.process(v[-1])
-    startSign = model_v > 5.0 or model_v > (v[0] + 2)
+    speed_kph = v_ego * CV.MS_TO_KPH
+    predicted_speed = self.vFilter.process(v[-1])
+    initial_speed = v[0]
+    stopping = self._is_stop_prediction(v_cruise, a_ego, model_x, d_rel, y, speed_kph, initial_speed, predicted_speed)
+    starting = predicted_speed > 5.0 or predicted_speed > initial_speed + 2
 
-    if v_ego_kph < 1.0:
-      stopSign = model_x < 20.0 and model_v < 10.0
-    elif v_ego_kph < 82.0:
-      stopSign = (model_x < d_rel - 3.0 and
-                  model_x < np.interp(v[0] * 3.6, [60, 80], [120.0, 150]) and
-                  ((model_v < 3.0) or (model_v < v[0] * 0.7)) and
-                  abs(y[-1]) < 5.0)
-      # 정상 주행 중 감속하는 경우(카메라 감속 등)에는 오감지가 많음.
-      # 회생 감속으로 v_cruise가 0인 경우에는 신호를 감지하도록 함.
-      if v_cruise != 0 and (self.xState == XState.e2eCruise and a_ego < -1.0):
-        stopSign = False
-    else:
-      stopSign = False
-
-    # self.stopSignCount = (
-    #   self.stopSignCount + 1
-    #   if (
-    #     stopSign
-    #     and (
-    #       model_x > get_safe_obstacle_distance(
-    #         v_ego,
-    #         t_follow=0,
-    #         comfort_brake=COMFORT_BRAKE,
-    #         stop_distance=-1.0,
-    #       )
-    #     )
-    #   )
-    #   else 0
-    # )
-    self.stopSignCount = self.stopSignCount + 1 if stopSign else 0
-    self.startSignCount = self.startSignCount + 1 if startSign and not stopSign else 0
-
+    self.stopSignCount = 0 if not stopping else self.stopSignCount + 1
+    self.startSignCount = 0 if stopping or not starting else self.startSignCount + 1
+    state = TrafficState.off
     if self.stopSignCount * DT_MDL > 0.0:
-      self.trafficState = TrafficState.red
+      state = TrafficState.red
     elif self.startSignCount * DT_MDL > 0.2:
-      self.trafficState = TrafficState.green
-    else:
-      self.trafficState = TrafficState.off
+      state = TrafficState.green
+    self.trafficState = state
+
+  def _is_stop_prediction(self, cruise_speed, acceleration, distance, lead_distance, lateral_path, speed_kph, initial_speed, predicted_speed):
+    if speed_kph < 1.0:
+      return distance < 20.0 and predicted_speed < 10.0
+    if not speed_kph < 82.0:
+      return False
+    # KYD: Ignore stop predictions while already slowing under cruise control.
+    if cruise_speed != 0 and self.xState == XState.e2eCruise and acceleration < -1.0:
+      return False
+
+    lookahead = np.interp(initial_speed * 3.6, (60, 80), (120.0, 150))
+    slowing = predicted_speed < 3.0 or predicted_speed < initial_speed * 0.7
+    return distance < lead_distance - 3.0 and distance < lookahead and slowing and abs(lateral_path[-1]) < 5.0
 
   def _update_navigation(self, sm, v_ego_kph, v_cruise_kph):
     atc_active = False
@@ -487,7 +442,7 @@ class KisaLongitudinalPolicy:
 
       if trigger_start:
         if self.soft_hold_active > 0:
-          self.add_event(EventName.trafficSignChanged)
+          self.add_event(EventName.signalPhaseNotice)
         elif self.xState in [XState.e2eStop, XState.e2eStopped]:
           self.xState = XState.e2eCruise
           self.traffic_starting_count = 10.0 / DT_MDL
@@ -507,25 +462,24 @@ class KisaLongitudinalPolicy:
     return v_cruise_kph, atc_active
 
   def cruise_eco_control(self, v_ego_kph, v_cruise_kph):
-    v_cruise_kph_apply = v_cruise_kph
-    if self.eco_over_speed > 0:
-      if self.eco_target_speed > 0:
-        if self.eco_target_speed < v_cruise_kph:
-          self.eco_target_speed = v_cruise_kph
-        elif self.eco_target_speed > v_cruise_kph:
-          self.eco_target_speed = 0
-      elif self.eco_target_speed == 0 and v_ego_kph + 3 < v_cruise_kph and v_cruise_kph > 20.0:  # 주행중 속도가 떨어지면 다시 크루즈연비제어 시작.
-        self.eco_target_speed = v_cruise_kph
-
-      if self.eco_target_speed != 0:  ## 크루즈 연비 제어모드 작동중일때: 연비제어 종료지점
-        if v_ego_kph > self.eco_target_speed: # 설정속도를 초과하면..
-          self.eco_target_speed = 0
-        else:
-          v_cruise_kph_apply = self.eco_target_speed + self.eco_over_speed  # + 설정 속도로 설정함.
-    else:
+    if not self.eco_over_speed > 0:
       self.eco_target_speed = 0
+      return v_cruise_kph
 
-    return v_cruise_kph_apply
+    target = self.eco_target_speed
+    # KYD: Prime the eco boost only after the car falls below the cruise set speed.
+    if target > 0:
+      if target < v_cruise_kph:
+        target = v_cruise_kph
+      elif target > v_cruise_kph:
+        target = 0
+    elif target == 0 and v_ego_kph + 3 < v_cruise_kph and v_cruise_kph > 20.0:
+      target = v_cruise_kph
+
+    if target != 0 and v_ego_kph > target:
+      target = 0
+    self.eco_target_speed = target
+    return target + self.eco_over_speed if target != 0 else v_cruise_kph
 
   def add_event(self, event_name):
     now = time.time()
@@ -616,7 +570,7 @@ class KisaLongitudinalPolicy:
     if self.soft_hold_active > 0:
       self.xState = XState.e2eStopped
       if trafficState_last in [TrafficState.off, TrafficState.red] and self.trafficState == TrafficState.green:
-        self.add_event(EventName.trafficSignChanged)
+        self.add_event(EventName.signalPhaseNotice)
     elif self.xState == XState.e2eStopped:
       if carstate.gasPressed:
         self.xState = XState.e2eCruise #XState.e2ePrepare
@@ -626,7 +580,7 @@ class KisaLongitudinalPolicy:
         if self.trafficState == TrafficState.green and not self.navigation_hold_stop and not carstate.leftBlinker and self.trafficLightDetectMode != 1:
           #self.xState = XState.e2ePrepare
           self.xState = XState.e2eCruise  # 실험모드를 거치지 않고 바로 출발.
-          self.add_event(EventName.trafficSignGreen)
+          self.add_event(EventName.signalReleaseChime)
       self.stopping_count = max(0, self.stopping_count - 1)
       v_cruise = 0
     elif self.xState == XState.e2eStop:
@@ -639,7 +593,7 @@ class KisaLongitudinalPolicy:
         self.xState = XState.lead
       else:
         if self.trafficState == TrafficState.green:
-          self.add_event(EventName.trafficSignGreen)
+          self.add_event(EventName.signalReleaseChime)
           self.xState = XState.e2eCruise
         else:
           self.comfort_brake = self.comfortBrake * 0.9
@@ -670,7 +624,7 @@ class KisaLongitudinalPolicy:
       if lead_detected:
         self.xState = XState.lead
       elif self.trafficState == TrafficState.red and abs(carstate.steeringAngleDeg) < 30 and self.traffic_starting_count == 0:
-        self.add_event(EventName.trafficStopping)
+        self.add_event(EventName.signalStopApproach)
         self.xState = XState.e2eStop
         self.actual_stop_distance = stop_model_x_rl
       else:
@@ -699,12 +653,6 @@ class KisaLongitudinalPolicy:
     if not stopping_active:
       self._stop_x_rl = stop_model_x_raw
 
-    # self.debugLongText = (
-    #   f"XState({str(self.xState)})," +
-    #   f"stop_x={stop_x:.1f}," +
-    #   f"stopDist={self.actual_stop_distance:.1f}," +
-    #   f"Traffic={str(self.trafficState)}"
-    # )
     stop_dist =  stop_model_x + self.actual_stop_distance
     stop_dist = max(stop_dist, 0.0)
 

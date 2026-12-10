@@ -157,7 +157,6 @@ class Controls:
     gear = car.CarState.GearShifter
     driving_gear = CS.gearShifter not in (gear.neutral, gear.park, gear.reverse, gear.unknown)
     lateral_enabled = driving_gear
-    #self.soft_hold_active = CS.softHoldActive #car.OnroadEvent.EventName.softHold in [e.name for e in self.sm['onroadEvents']]
 
     # Check which actuators can be enabled
     standstill = abs(CS.vEgo) <= max(self.CP.minSteerSpeed, 0.3) or CS.standstill
@@ -381,27 +380,9 @@ class Controls:
     hudControl.leadRadar = 1 if leadOne.radar else 0
     hudControl.leadDPath = leadOne.dPath
 
-    meta = self.sm['modelV2'].meta
-    if False: # command
-      desire_map = {
-        log.Desire.turnLeft: 1,
-        log.Desire.turnRight: 2,
-        log.Desire.laneChangeLeft: 3,
-        log.Desire.laneChangeRight: 4,
-      }
-      hudControl.modelDesire = desire_map.get(meta.desire, 0)
-    else: # model.
-      hud_desire = 0
-      if len(meta.desireState) > 4:
-        if meta.desireState[1] > 0.1:
-          hud_desire = 1   # turnLeft
-        elif meta.desireState[2] > 0.1:
-          hud_desire = 2   # turnRight
-        elif meta.desireState[3] > 0.1:
-          hud_desire = 3   # laneChangeLeft
-        elif meta.desireState[4] > 0.1:
-          hud_desire = 4   # laneChangeRight
-      hudControl.modelDesire = hud_desire
+    # KYD: The stock HUD uses the first maneuver above the model confidence threshold.
+    maneuver = self.sm['modelV2'].meta.desireState
+    hudControl.modelDesire = next((code for code in range(1, 5) if maneuver[code] > 0.1), 0) if len(maneuver) > 4 else 0
 
     hudControl.rightLaneVisible = True
     hudControl.leftLaneVisible = True

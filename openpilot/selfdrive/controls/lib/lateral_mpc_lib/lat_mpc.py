@@ -1,10 +1,8 @@
-#!/usr/bin/env python3
 import os
 import time
 import numpy as np
 
 from casadi import SX, vertcat, sin, cos
-# WARNING: imports outside of constants will not trigger a rebuild
 from openpilot.selfdrive.modeld.constants import ModelConstants
 
 if __name__ == '__main__':  # generating code
@@ -28,7 +26,6 @@ def gen_lat_model():
   model = AcadosModel()
   model.name = MODEL_NAME
 
-  # set up states & controls
   x_ego = SX.sym('x_ego')
   y_ego = SX.sym('y_ego')
   psi_ego = SX.sym('psi_ego')
@@ -89,12 +86,7 @@ def gen_lat_ocp():
 
   ocp.cost.yref = np.zeros((COST_DIM, ))
   ocp.cost.yref_e = np.zeros((COST_E_DIM, ))
-  # Add offset to smooth out low speed control
-  # TODO unclear if this right solution long term
   v_ego_offset = v_ego + SPEED_OFFSET
-  # TODO there are two costs on psi_rate_ego_dot, one
-  # is correlated to jerk the other to steering wheel movement
-  # the steering wheel movement cost is added to prevent excessive
   # wheel movements
   ocp.model.cost_y_expr = vertcat(y_ego,
                                   v_ego_offset * psi_ego,
@@ -120,7 +112,6 @@ def gen_lat_ocp():
   ocp.solver_options.qp_solver_iter_max = 1
   ocp.solver_options.qp_solver_cond_N = 1
 
-  # set prediction horizon
   ocp.solver_options.tf = Tf
   ocp.solver_options.shooting_nodes = np.array(ModelConstants.T_IDXS)[:N+1]
 
@@ -145,7 +136,6 @@ class LateralMpc:
       self.solver.cost_set(i, "yref", self.yref[i])
     self.solver.cost_set(N, "yref", self.yref[N][:COST_E_DIM])
 
-    # Somehow needed for stable init
     for i in range(N+1):
       self.solver.set(i, 'x', np.zeros(X_DIM))
       self.solver.set(i, 'p', np.zeros(P_DIM))
@@ -167,33 +157,34 @@ class LateralMpc:
     self.solver.cost_set(N, 'W', W[:COST_E_DIM,:COST_E_DIM])
 
   def run(self, x0, p, y_pts, heading_pts, yaw_rate_pts):
-    x0_cp = np.copy(x0)
-    p_cp = np.copy(p)
-    self.solver.constraints_set(0, "lbx", x0_cp)
-    self.solver.constraints_set(0, "ubx", x0_cp)
-    self.yref[:,0] = y_pts
-    v_ego = p_cp[0, 0]
-    # rotation_radius = p_cp[1]
-    self.yref[:,1] = heading_pts * (v_ego + SPEED_OFFSET)
-    self.yref[:,2] = yaw_rate_pts * (v_ego + SPEED_OFFSET)
-    for i in range(N):
-      self.solver.cost_set(i, "yref", self.yref[i])
-      self.solver.set(i, "p", p_cp[i])
-    self.solver.set(N, "p", p_cp[N])
-    self.solver.cost_set(N, "yref", self.yref[N][:COST_E_DIM])
-
-    t = time.monotonic()
+    self._load_stage_references(x0, p, y_pts, heading_pts, yaw_rate_pts)
+    before_solve = time.monotonic()
     self.solution_status = self.solver.solve()
-    self.solve_time = time.monotonic() - t
+    self.solve_time = time.monotonic() - before_solve
+    self._read_trajectory()
 
-    for i in range(N+1):
-      self.x_sol[i] = self.solver.get(i, 'x')
-    for i in range(N):
-      self.u_sol[i] = self.solver.get(i, 'u')
+  def _load_stage_references(self, initial_state, vehicle_parameters, lateral_path, heading, yaw_rate):
+    initial_state = np.copy(initial_state)
+    vehicle_parameters = np.copy(vehicle_parameters)
+    for bound in ("lbx", "ubx"):
+      self.solver.constraints_set(0, bound, initial_state)
+    speed_at_entry = vehicle_parameters[0, 0] + SPEED_OFFSET
+    self.yref[:, 0] = lateral_path
+    self.yref[:, 1] = heading * speed_at_entry
+    self.yref[:, 2] = yaw_rate * speed_at_entry
+    for stage, (parameters, reference) in enumerate(zip(vehicle_parameters[:N], self.yref[:N], strict=True)):
+      self.solver.cost_set(stage, "yref", reference)
+      self.solver.set(stage, "p", parameters)
+    self.solver.set(N, "p", vehicle_parameters[N])
+    self.solver.cost_set(N, "yref", self.yref[N, :COST_E_DIM])
+
+  def _read_trajectory(self):
+    for channel, destination in (("x", self.x_sol), ("u", self.u_sol)):
+      for stage in range(len(destination)):
+        destination[stage] = self.solver.get(stage, channel)
     self.cost = self.solver.get_cost()
 
 
 if __name__ == "__main__":
   ocp = gen_lat_ocp()
   AcadosOcpSolver.generate(ocp, json_file=JSON_FILE)
-  # AcadosOcpSolver.build(ocp.code_export_directory, with_cython=True)

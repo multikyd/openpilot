@@ -50,7 +50,7 @@
       "ko": "레이더 트랙 사용",
       "en": "Enable Radar Track"
     },
-    "param": "EnableRadarTracks",
+    "param": "FrontRadarTrackMode",
     "min_value": -1,
     "max_value": 3,
     "step": 1,
@@ -93,23 +93,6 @@
   {
     "group": "UI/Start",
     "title": {
-      "ko": "크루즈 자동 ON 거리(m)",
-      "en": "Auto Cruise ON Distance(m)"
-    },
-    "param": "AutoResumeLeadDistanceM",
-    "min_value": 0,
-    "max_value": 25,
-    "step": 0.5,
-    "decimal_places": 1,
-    "value_type": "FLOAT",
-    "description": {
-      "ko": "페달을 놓은 상태에서 크루즈 자동 재개를 판단하는 앞차 거리입니다(단위 m). 0은 거리 조건으로 재개하지 않습니다. AutoCruiseResumeMode 및 차량 상태 조건을 만족해야 하며, 정차 목표 간격을 설정하는 항목은 아닙니다.",
-      "en": "Lead-distance threshold for automatic cruise re-engagement with pedals released, in metres. 0 disables this distance trigger. AutoCruiseResumeMode and vehicle-state gates still apply. This is not the target standstill gap."
-    }
-  },
-  {
-    "group": "UI/Start",
-    "title": {
       "ko": "자동 인게이지",
       "en": "Auto Engage on Start"
     },
@@ -127,23 +110,6 @@
     "description": {
       "ko": "초기 자동 활성화 범위를 선택합니다. 0: 자동 활성화 없음, 1: 조향, 2: 조향과 크루즈. 차량 준비 상태와 기존 활성화 제한을 통과해야 작동하며, 변경 후 차량 인터페이스 재시작이 필요합니다.",
       "en": "Selects initial automatic engagement: 0 off, 1 steering, 2 steering and cruise. Vehicle readiness and existing engagement checks still apply. Restart the vehicle interface after changing."
-    }
-  },
-  {
-    "group": "UI/Start",
-    "title": {
-      "ko": "자동 GasTok 활성화 속도",
-      "en": "Auto GasTok Enable Speed"
-    },
-    "param": "PedalTapResumeThreshold",
-    "min_value": 0,
-    "max_value": 200,
-    "step": 5,
-    "decimal_places": 0,
-    "value_type": "INT",
-    "description": {
-      "ko": "가속 페달을 짧게 밟았다 놓는 GasTok 및 페달 해제 자동 재개 조건에 사용하는 속도 기준입니다(단위 km/h). 값이 높을수록 저속에서 해당 재개 조건이 제한됩니다. AutoCruiseControl이 꺼져 있으면 자동 재개하지 않습니다.",
-      "en": "Speed threshold, in km/h, for GasTok (a short accelerator tap) and pedal-release re-engagement conditions. Higher values restrict these triggers at lower speeds. Automatic re-engagement requires AutoCruiseResumeMode."
     }
   },
   {
@@ -301,7 +267,7 @@
       "ko": "Camera Yaw Trim Deg",
       "en": "Camera Yaw Trim Deg"
     },
-    "param": "CameraYawTrimDeg",
+    "param": "CameraHeadingOffsetDeg",
     "min_value": -2,
     "max_value": 2,
     "step": 0.01,
@@ -441,7 +407,7 @@
       "ko": "코너 레이더 설정",
       "en": "Set Corner Radar"
     },
-    "param": "EnableCornerRadar",
+    "param": "CornerRadarMode",
     "min_value": 0,
     "max_value": 2,
     "step": 1,
@@ -798,7 +764,7 @@
       "ko": "크루즈 버튼 동작 모드",
       "en": "Cruise Button Mode"
     },
-    "param": "CruiseButtonMode",
+    "param": "CruiseButtonActionMode",
     "min_value": 0,
     "max_value": 2,
     "step": 1,
@@ -820,7 +786,7 @@
       "ko": "취소 버튼 동작 모드",
       "en": "Cancel Button Mode"
     },
-    "param": "CancelButtonMode",
+    "param": "CruiseCancelAction",
     "min_value": 0,
     "max_value": 1,
     "step": 1,
@@ -841,7 +807,7 @@
       "ko": "LFA 버튼 확장 모드",
       "en": "LFA Button Mode"
     },
-    "param": "LfaButtonMode",
+    "param": "LaneAssistButtonAction",
     "min_value": 0,
     "max_value": 1,
     "step": 1,
@@ -1038,7 +1004,7 @@
       "ko": "차로 변경 시 동적 GAP 제어",
       "en": "Dynamic Gap (Lane Change)"
     },
-    "param": "DynamicTFollowLC",
+    "param": "LaneChangeFollowTimeScale",
     "min_value": 0,
     "max_value": 1,
     "step": 0.05,
@@ -1485,7 +1451,7 @@
       "ko": "회전 속도 제어 모드",
       "en": "Turn Speed Control Mode"
     },
-    "param": "TurnSpeedControlMode",
+    "param": "CurveSpeedSourceMode",
     "min_value": 0,
     "max_value": 3,
     "step": 1,

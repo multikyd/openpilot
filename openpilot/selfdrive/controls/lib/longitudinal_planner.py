@@ -27,7 +27,7 @@ from openpilot.selfdrive.kisapilot.driving_policy import XState
 
 import time
 
-LON_MPC_STEP = 0.2  # first step is 0.2s
+LON_MPC_STEP = 0.2
 A_CRUISE_MIN = -2.0 #-1.2
 A_CRUISE_MAX_VALS = [1.6, 1.2, 0.8, 0.6]
 A_CRUISE_MAX_BP = [0., 10.0, 25., 40.]
@@ -43,7 +43,7 @@ def get_max_accel(v_ego):
   return np.interp(v_ego, A_CRUISE_MAX_BP, A_CRUISE_MAX_VALS)
 
 def get_coast_accel(pitch):
-  return np.sin(pitch) * -5.65 - 0.3  # fitted from data using xx/projects/allow_throttle/compute_coast_accel.py
+  return np.sin(pitch) * -5.65 - 0.3
 
 
 def get_future_curvature(model_msg, fallback_curvature, lookahead=TURN_CURVATURE_LOOKAHEAD):
@@ -119,7 +119,7 @@ class LongitudinalPlanner:
 
     self.params = Params()
     self.cutin_anticipation_enabled = ((self.params.get("RadarCutInLateralFactor") or 0.) > 0. and
-                                      (self.params.get("EnableCornerRadar") or 0) > 1)
+                                      (self.params.get("CornerRadarMode") or 0) > 1)
     
     self.last_time = time.monotonic()
 
@@ -183,17 +183,7 @@ class LongitudinalPlanner:
             min(mpc_speed, model_action.desiredVelocity),
             model_action.shouldStop or mpc_stop)
 
-  def update(self, sm, driving_policy, overtake=None):
-    self.mpc.mode = 'acc'
-
-    if len(sm['carControl'].orientationNED) == 3:
-      accel_coast = get_coast_accel(sm['carControl'].orientationNED[1])
-    else:
-      accel_coast = ACCEL_MAX
-
-    v_ego = sm['carState'].vEgo
-    v_cruise_kph = min(sm['carState'].vCruise, V_CRUISE_MAX)
-
+  def _connected_pass_speed(self, sm, overtake, v_cruise_kph):
     cs = sm['carState']
     self.pass_advised = bool(overtake is not None and overtake.pass_advised)
     # Offline plans must never change the real cruise target or announce a
@@ -210,6 +200,21 @@ class LongitudinalPlanner:
     if self.overtake_active and math.isfinite(overtake.target_speed):
       # Feed the temporary target through the same navigation and curve limits.
       v_cruise_kph = max(v_cruise_kph, min(130., overtake.target_speed * CV.MS_TO_KPH))
+    return v_cruise_kph
+
+  def update(self, sm, driving_policy, overtake=None):
+    self.mpc.mode = 'acc'
+
+    if len(sm['carControl'].orientationNED) == 3:
+      accel_coast = get_coast_accel(sm['carControl'].orientationNED[1])
+    else:
+      accel_coast = ACCEL_MAX
+
+    v_ego = sm['carState'].vEgo
+    v_cruise_kph = min(sm['carState'].vCruise, V_CRUISE_MAX)
+
+    v_cruise_kph = self._connected_pass_speed(sm, overtake, v_cruise_kph)
+    cs = sm['carState']
     self.v_cruise_kph = driving_policy.update(sm, v_cruise_kph, self.mpc.mode)
     self.mpc.mode = driving_policy.mode
     v_cruise = self.v_cruise_kph * CV.KPH_TO_MS
@@ -288,7 +293,6 @@ class LongitudinalPlanner:
     recovery_accel = self.overtake_acceleration.update(
       recovery_accel, self.dt, self.overtake_active and fresh and not reset_state and self.mpc.mode == 'acc')
     if self.mpc.mode == 'acc':
-      #accel_limits = [A_CRUISE_MIN, get_max_accel(v_ego)]
       accel_limits = [A_CRUISE_MIN, recovery_accel]
       a_lat_max = 3.0
       accel_limits_turns = limit_accel_in_turns(v_ego, curvature_future, accel_limits, a_lat_max)
@@ -298,7 +302,6 @@ class LongitudinalPlanner:
 
     if reset_state:
       self.v_desired_filter.x = v_ego
-      # Clip aEgo to cruise limits to prevent large accelerations when becoming active
       self.a_desired = np.clip(sm['carState'].aEgo, accel_limits[0], accel_limits[1])
       
       self.mpc.a_prev = np.full(N+1, self.a_desired)
@@ -312,8 +315,7 @@ class LongitudinalPlanner:
     # Prevent divergence, smooth in current v_ego
     self.v_desired_filter.x = max(0.0, self.v_desired_filter.update(v_ego))
     x, v, a, j, throttle_prob = self.parse_model(sm['modelV2'])
-    # Don't clip at low speeds since throttle_prob doesn't account for creep
-    self.allow_throttle = True #throttle_prob > ALLOW_THROTTLE_THRESHOLD or v_ego <= MIN_ALLOW_THROTTLE_SPEED
+    self.allow_throttle = True
 
     if not self.allow_throttle:
       clipped_accel_coast = max(accel_coast, accel_limits_turns[0])
@@ -322,7 +324,6 @@ class LongitudinalPlanner:
 
     if force_slow_decel:
       v_cruise = 0.0
-    # clip limits, cannot init MPC outside of bounds
     accel_limits_turns[0] = min(accel_limits_turns[0], self.a_desired + 0.05)
     accel_limits_turns[1] = max(accel_limits_turns[1], self.a_desired - 0.05)
 
@@ -360,7 +361,6 @@ class LongitudinalPlanner:
     if self.fcw:
       cloudlog.info("FCW triggered")
 
-    # Interpolate 0.05 seconds and save as starting point for next iteration
     a_prev = self.a_desired
     self.a_desired = float(np.interp(self.dt, CONTROL_N_T_IDX, self.a_desired_trajectory))
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.a_desired + a_prev) / 2.0
@@ -369,7 +369,7 @@ class LongitudinalPlanner:
     if time.monotonic() - self.last_time >= 5:
       self.last_time = time.monotonic()
       self.cutin_anticipation_enabled = ((self.params.get("RadarCutInLateralFactor") or 0.) > 0. and
-                                        (self.params.get("EnableCornerRadar") or 0) > 1)
+                                        (self.params.get("CornerRadarMode") or 0) > 1)
       self.longitudinalActuatorDelay = self.params.get("LongitudinalDelaySec")
       self.vEgoStopping = self.params.get("ModelStopThresholdMps")
     action_t = self.longitudinalActuatorDelay + DT_MDL

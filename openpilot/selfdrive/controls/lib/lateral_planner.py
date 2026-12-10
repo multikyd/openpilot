@@ -1,15 +1,15 @@
 import time
+
 import numpy as np
-from openpilot.common.realtime import DT_MDL
-from openpilot.common.swaglog import cloudlog
-from openpilot.selfdrive.controls.lib.lateral_mpc_lib.lat_mpc import LateralMpc
-from openpilot.selfdrive.controls.lib.lateral_mpc_lib.lat_mpc import N as LAT_MPC_N
-from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, MIN_SPEED
-# from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log
-
 from openpilot.common.params import Params
+from openpilot.common.realtime import DT_MDL
+from openpilot.common.swaglog import cloudlog
+from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, MIN_SPEED
+from openpilot.selfdrive.controls.lib.lateral_mpc_lib.lat_mpc import LateralMpc
+from openpilot.selfdrive.controls.lib.lateral_mpc_lib.lat_mpc import N as LAT_MPC_N
 # KYD: Build the lane-based reference path before lateral MPC.
 from openpilot.selfdrive.controls.lib.lane_path import LanePlanner
 
@@ -19,15 +19,11 @@ CAMERA_OFFSET = Params().get("CameraLateralOffsetM", return_default=True) if Par
 
 PATH_COST = 1.0
 LATERAL_MOTION_COST = 0.11
-LATERAL_ACCEL_COST = Params().get("LatMpcAccelCost", return_default=True) * 0.01 if Params().get("LatMpcAccelCost", return_default=True) is not None else 0.0
-LATERAL_JERK_COST = Params().get("LatMpcJerkCost", return_default=True) * 0.01 if Params().get("LatMpcJerkCost", return_default=True) is not None else 0.04
+LATERAL_ACCEL_COST = Params().get("SteeringMpcAccelWeight", return_default=True) * 0.01 if Params().get("SteeringMpcAccelWeight", return_default=True) is not None else 0.0
+LATERAL_JERK_COST = Params().get("SteeringMpcJerkWeight", return_default=True) * 0.01 if Params().get("SteeringMpcJerkWeight", return_default=True) is not None else 0.04
 
 
-# Extreme steering rate is unpleasant, even
-# when it does not cause bad jerk.
-# TODO this cost should be lowered when low
-# speed lateral control is stable on all cars
-STEERING_RATE_COST = Params().get("LatMpcSteeringRateCost", return_default=True) if Params().get("LatMpcSteeringRateCost", return_default=True) is not None else 700
+STEERING_RATE_COST = Params().get("SteeringMpcRateWeight", return_default=True) if Params().get("SteeringMpcRateWeight", return_default=True) is not None else 700
 
 
 def get_lane_center_curvature(measured_curvature, t_idxs, yaw_rate, speeds, preview_horizon=1.5):
@@ -38,9 +34,7 @@ def get_lane_center_curvature(measured_curvature, t_idxs, yaw_rate, speeds, prev
 
 class LateralPlanner:
   def __init__(self, CP, debug=False):
-    #self.DH = DesireHelper()
 
-    # Vehicle model parameters used to calculate lateral movement of car
     self.factor1 = CP.wheelbase - CP.centerToFront
     self.factor2 = CP.centerToFront / (CP.wheelbase * CP.tireStiffnessRearPerMass)
     self.last_cloudlog_t = 0
@@ -71,8 +65,8 @@ class LateralPlanner:
     self.lanemode_possible_count = 0
     self.laneless_only = True
 
-    self.lateralPathCost = self.params.get("LatMpcPathCost") * 0.01
-    self.lateralMotionCost = self.params.get("LatMpcMotionCost") * 0.01
+    self.lateralPathCost = self.params.get("SteeringMpcPathWeight") * 0.01
+    self.lateralMotionCost = self.params.get("SteeringMpcMotionWeight") * 0.01
 
   def reset_mpc(self, x0=None):
     if x0 is None:
@@ -88,11 +82,11 @@ class LateralPlanner:
       return
     self.readParams = 100
     self.useLaneLineSpeedApply = car_state.useLaneLineSpeed
-    self.lateralPathCost = self.params.get("LatMpcPathCost") * 0.01
-    self.lateralMotionCost = self.params.get("LatMpcMotionCost") * 0.01
-    LATERAL_ACCEL_COST = self.params.get("LatMpcAccelCost") * 0.01
-    LATERAL_JERK_COST = self.params.get("LatMpcJerkCost") * 0.01
-    STEERING_RATE_COST = self.params.get("LatMpcSteeringRateCost")
+    self.lateralPathCost = self.params.get("SteeringMpcPathWeight") * 0.01
+    self.lateralMotionCost = self.params.get("SteeringMpcMotionWeight") * 0.01
+    LATERAL_ACCEL_COST = self.params.get("SteeringMpcAccelWeight") * 0.01
+    LATERAL_JERK_COST = self.params.get("SteeringMpcJerkWeight") * 0.01
+    STEERING_RATE_COST = self.params.get("SteeringMpcRateWeight")
 
   def _load_model_reference(self, model):
     # KYD: keep the prior trajectory when the model frame is incomplete.
@@ -168,13 +162,14 @@ class LateralPlanner:
     vehicle_slip = np.clip(self.factor1 - (self.factor2 * self.v_plan**2), 0.0, np.inf)
     vehicle_parameters = np.column_stack((self.v_plan, vehicle_slip))
     self.lat_mpc.run(self.x0, vehicle_parameters, *references)
-    # init state for next iteration
-    # mpc.u_sol is the desired second derivative of psi given x0 curv state.
-    # with x0[3] = measured_yaw_rate, this would be the actual desired yaw rate.
-    # instead, interpolate x_sol so that x0[3] is the desired yaw rate for lat_control.
-    self.x0[3] = np.interp(DT_MDL, self.t_idxs[:LAT_MPC_N + 1], self.lat_mpc.x_sol[:, 3])
 
-    #  Check for infeasible MPC solution
+    # KYD: Update the next yaw-rate seed before checking whether the solver must be reset.
+    yaw_rate = self.lat_mpc.x_sol[:, 3]
+    self.x0[3] = np.interp(DT_MDL, self.t_idxs[horizon], yaw_rate)
+    self._update_solver_status(measured_curvature)
+    self.x_sol = self.lat_mpc.x_sol
+
+  def _update_solver_status(self, measured_curvature):
     mpc_nans = np.isnan(self.lat_mpc.x_sol[:, 3]).any()
     t = time.monotonic()
     if mpc_nans or self.lat_mpc.solution_status != 0:
@@ -188,8 +183,6 @@ class LateralPlanner:
       self.solution_invalid_cnt += 1
     else:
       self.solution_invalid_cnt = 0
-  
-    self.x_sol = self.lat_mpc.x_sol
 
   def publish(self, sm, pm):
     message = messaging.new_message('lateralPlan')
@@ -239,12 +232,12 @@ class LateralPlanner:
 def smooth_moving_avg(arr, window=5):
   if window < 2:
     return arr
-  if window % 2 == 0:
-    window += 1
-  pad = window // 2
-  arr_pad = np.pad(arr, (pad, pad), mode='edge')
-  kernel = np.ones(window) / window
-  return np.convolve(arr_pad, kernel, mode='same')[pad:-pad]
+
+  # KYD: Use a centered window and extend the endpoints to retain the input length.
+  width = window | 1
+  weights = np.full(width, 1.0 / width)
+  padded = np.pad(arr, width // 2, mode='edge')
+  return np.convolve(padded, weights, mode='valid')
 
 def yaw_from_path_no_scipy(path_xyz, v_plan, smooth_window=5,
                            clip_rate=2.0, align_first_yaw=None):

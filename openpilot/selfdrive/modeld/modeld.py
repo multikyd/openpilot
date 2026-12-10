@@ -63,47 +63,42 @@ def get_lat_smooth_seconds_dynamic(model_output: dict[str, np.ndarray],
     return 0.0, 0.0, 0.0
 
   try:
-    y_std_1s = float(model_output['plan_stds'][0, 10, Plan.POSITION, 1])
+    uncertainty = float(model_output['plan_stds'][0, 10, Plan.POSITION, 1])
   except Exception:
-    y_std_1s = 0.0
-
-  extra_smooth_seconds = float(np.interp(y_std_1s, [0.15, 0.25], [0.0, base_lat_smooth_seconds * 2]))
-
-  dynamic_lat_smooth_seconds = float(np.clip(base_lat_smooth_seconds + extra_smooth_seconds, 0.0, 0.60))
-
-  return dynamic_lat_smooth_seconds, y_std_1s, extra_smooth_seconds
+    uncertainty = 0.0
+  additional_delay = float(np.interp(uncertainty, (0.15, 0.25), (0.0, 2 * base_lat_smooth_seconds)))
+  bounded_delay = np.clip(base_lat_smooth_seconds + additional_delay, 0.0, 0.60)
+  return float(bounded_delay), uncertainty, additional_delay
 
 def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
                           lat_action_t: float, long_action_t: float, v_ego: float, lat_smooth_seconds: float, vEgoStopping: float) -> log.ModelDataV2.Action:
   # KYD: Derive stop intent and target speed from the plan, including when the action head supplies acceleration.
   plan = model_output['plan'][0]
-  desired_accel, should_stop, desired_velocity_now, _ = get_accel_from_plan(plan[:,Plan.VELOCITY][:,0],
-                                                   plan[:,Plan.ACCELERATION][:,0],
-                                                   ModelConstants.T_IDXS,
-                                                   action_t=long_action_t,
-                                                   vEgoStopping=vEgoStopping)
-  if 'action' not in model_output:
-    desired_curvature = get_curvature_from_plan(plan[:,Plan.T_FROM_CURRENT_EULER][:,2],
-                                                plan[:,Plan.ORIENTATION_RATE][:,2],
-                                                ModelConstants.T_IDXS,
-                                                v_ego,
-                                                lat_action_t)
-  else:
-    desired_accel = model_output['action'][0,1]
+  time_points = ModelConstants.T_IDXS
+  target_accel, stop_requested, target_speed, _ = get_accel_from_plan(
+    plan[:, Plan.VELOCITY.start], plan[:, Plan.ACCELERATION.start], time_points,
+    action_t=long_action_t, vEgoStopping=vEgoStopping,
+  )
+  if 'action' in model_output:
+    action_head = model_output['action']
+    target_accel = action_head[0, 1]
     # KYD: Use the KYDA speed floor for action-head curvature at low speed.
-    desired_curvature = model_output['action'][0,0] / (max(1.0, v_ego))**2
-  desired_accel = smooth_value(desired_accel, prev_action.desiredAcceleration, LONG_SMOOTH_SECONDS)
-  desired_velocity_now = smooth_value(desired_velocity_now, prev_action.desiredVelocity, LONG_SMOOTH_SECONDS)
-
-  if v_ego > MIN_LAT_CONTROL_SPEED:
-    desired_curvature = smooth_value(desired_curvature, prev_action.desiredCurvature, lat_smooth_seconds)
+    target_curvature = action_head[0, 0] / max(1.0, v_ego)**2
   else:
-    desired_curvature = prev_action.desiredCurvature
+    target_curvature = get_curvature_from_plan(
+      plan[:, Plan.T_FROM_CURRENT_EULER.start + 2], plan[:, Plan.ORIENTATION_RATE.start + 2], time_points, v_ego, lat_action_t,
+    )
 
-  return log.ModelDataV2.Action(desiredCurvature=float(desired_curvature),
-                                desiredAcceleration=float(desired_accel),
-                                shouldStop=bool(should_stop),
-                                desiredVelocity=float(desired_velocity_now))
+  acceleration = smooth_value(target_accel, prev_action.desiredAcceleration, LONG_SMOOTH_SECONDS)
+  speed = smooth_value(target_speed, prev_action.desiredVelocity, LONG_SMOOTH_SECONDS)
+  previous_curvature = prev_action.desiredCurvature
+  curvature = smooth_value(target_curvature, previous_curvature, lat_smooth_seconds) if v_ego > MIN_LAT_CONTROL_SPEED else previous_curvature
+  return log.ModelDataV2.Action(
+    desiredCurvature=float(curvature),
+    desiredAcceleration=float(acceleration),
+    shouldStop=bool(stop_requested),
+    desiredVelocity=float(speed),
+  )
 
 
 class ChestnutGpuState:
@@ -383,7 +378,7 @@ def main(demo=False):
   lat_smooth_seconds_dynamic = 0.0
   lat_smooth_seconds = LAT_SMOOTH_SECONDS
   vEgoStopping = params.get("ModelStopThresholdMps")
-  camera_yaw_trim_deg = params.get("CameraYawTrimDeg")
+  camera_yaw_trim_deg = params.get("CameraHeadingOffsetDeg")
   pipeline_timing = PipelineTiming()
   while True:
     receive_start = time.monotonic()
@@ -394,7 +389,7 @@ def main(demo=False):
       lat_smooth_seconds = params.get("LateralSmoothingSec")
       long_delay = params.get("LongitudinalDelaySec")
       vEgoStopping = params.get("ModelStopThresholdMps")
-      camera_yaw_trim_deg = params.get("CameraYawTrimDeg")
+      camera_yaw_trim_deg = params.get("CameraHeadingOffsetDeg")
 
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
     while meta_main.timestamp_sof < meta_extra.timestamp_sof + 25000000:

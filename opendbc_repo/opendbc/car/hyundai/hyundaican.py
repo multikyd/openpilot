@@ -27,7 +27,7 @@ def create_lkas11(packer, frame, CP, apply_torque, steer_req,
     "CF_Lkas_LdwsOpt_USM",
   ]}
   values["CF_Lkas_LdwsSysState"] = sys_state
-  values["CF_Lkas_SysWarning"] = 0 # 3 if sys_warning else 0
+  values["CF_Lkas_SysWarning"] = 0
   values["CF_Lkas_LdwsLHWarning"] = left_lane_depart
   values["CF_Lkas_LdwsRHWarning"] = right_lane_depart
   values["CR_Lkas_StrToqReq"] = apply_torque
@@ -51,7 +51,7 @@ def create_lkas11(packer, frame, CP, apply_torque, steer_req,
     # SysWarning 5 = keep hands on wheel (red)
     # SysWarning 6 = keep hands on wheel (red) + beep
     # Note: the warning is hidden while the blinkers are on
-    values["CF_Lkas_SysWarning"] = 0 #4 if sys_warning else 0
+    values["CF_Lkas_SysWarning"] = 0
 
   # Likely cars lacking the ability to show individual lane lines in the dash
   elif CP.carFingerprint in (CAR.KIA_OPTIMA_G4, CAR.KIA_OPTIMA_G4_FL):
@@ -95,6 +95,21 @@ def create_lkas11(packer, frame, CP, apply_torque, steer_req,
   return packer.make_can_msg("LKAS11", 0, values)
 
 
+# KYD: combine the navigation indicator and lane-following state in the cluster.
+def create_lfahda_mfc(packer, CC, blinking_signal):
+  guidance = CC.hudControl.guidanceLevel
+  show_hda = guidance >= 1 and not (guidance == 3 and blinking_signal)
+  lfa_active = bool(CC.latActive)
+  cluster = {
+    "LFA_Icon_State": 2 if lfa_active else int(bool(CC.enabled)),
+    "HDA_Icon_State": 2 * int(show_hda),
+    "HDA_VSetReq": 0,
+    "HDA_USM": 2,
+    "HDA_STEERING_ICON": int(lfa_active),
+  }
+  return packer.make_can_msg("LFAHDA_MFC", 0, cluster)
+
+
 def create_clu11(packer, frame, clu11, button, CP):
   values = {s: clu11[s] for s in [
     "CF_Clu_CruiseSwState",
@@ -116,21 +131,6 @@ def create_clu11(packer, frame, clu11, button, CP):
   bus = 2 if CP.flags & HyundaiFlags.CAMERA_SCC else 0
   return packer.make_can_msg("CLU11", bus, values)
 
-
-# KYD: include guidance level and lane-following state in the cluster display.
-def create_lfahda_mfc(packer, CC, blinking_signal):
-  guidanceLevel = CC.hudControl.guidanceLevel
-  values = {
-    "LFA_Icon_State": 2 if CC.latActive else 1 if CC.enabled else 0,
-    #"HDA_Active": 1 if guidanceLevel >= 2 else 0,
-    #"HDA_Icon_State": 2 if guidanceLevel == 3 and blinking_signal else 2 if guidanceLevel >= 2 else 0,
-    "HDA_Icon_State": 0 if guidanceLevel == 3 and blinking_signal else 2 if guidanceLevel >= 1 else 0,
-    "HDA_VSetReq": 0, #set_speed_in_units if guidanceLevel >= 2 else 0,
-    "HDA_USM" : 2,
-    "HDA_STEERING_ICON" : 1 if CC.latActive else 0,
-    #"HDA_Chime" : 1 if CC.latActive else 0, # comment for K9 chime, 
-  }
-  return packer.make_can_msg("LFAHDA_MFC", 0, values)
 
 # KYD: both classic-CAN SCC paths use the same gap encoding and brake overrides.
 def _get_scc_object_gap(hud_control):
@@ -184,7 +184,7 @@ def _pack_fca11(packer, fields):
 
 
 # KYD: retain factory fields on the camera path and let the packer generate the SCC12 checksum.
-def create_acc_commands_scc(packer, enabled, accel, jerk, idx, hud_control, set_speed, stopping, long_override, use_fca, CS, soft_hold_mode):
+def pack_camera_cruise_overlay(packer, enabled, accel, jerk, idx, hud_control, set_speed, stopping, long_override, use_fca, CS, soft_hold_mode):
   cruise_available = CS.out.cruiseState.available
   if CS.paddle_button_prev > 0:
     cruise_available = False
@@ -238,7 +238,7 @@ def create_acc_commands_scc(packer, enabled, accel, jerk, idx, hud_control, set_
 
   return commands
 
-def create_acc_opt_copy(CS, packer):
+def forward_camera_cruise_options(CS, packer):
   # KYD: forward the captured SCC13 payload unchanged.
   return packer.make_can_msg("SCC13", 0, CS.scc13)
 
@@ -263,7 +263,6 @@ def create_acc_commands(packer, enabled, accel, jerk, idx, hud_control, set_spee
     "StopReq": stop_req,
     "aReqRaw": 0 if stop_req > 0 else accel,
     "aReqValue": accel,  # stock ramps up and down respecting jerk limit until it reaches aReqRaw
-    #"DESIRED_DIST": CS.out.vEgo * 1.0 + 4.0,
     "CR_VSM_Alive": idx % 0xF,
   }
 
@@ -330,7 +329,7 @@ def create_clu11_button(packer, frame, clu11, button, CP):
   return packer.make_can_msg("CLU11", output_bus, clu11)
 
 
-def create_mdps12(packer, frame, mdps12):
+def relay_classic_steering_status(packer, frame, mdps12):
   # KYD: selected classic-CAN platforms need the MDPS12 status on bus 2.
   mdps12.update(CF_Mdps_ToiActive=0, CF_Mdps_ToiUnavail=1,
                 CF_Mdps_MsgCount2=frame % 256, CF_Mdps_Chksum2=0)

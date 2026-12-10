@@ -103,7 +103,7 @@ class TestLaneReleaseAndDiagnostics(unittest.TestCase):
   def test_lane_loss_eases_then_fully_releases_to_model(self):
     import sys
     from unittest.mock import patch
-    params=dict(CameraLateralOffsetM=.01,LaneCenterOffset=0.,LeftEdgeOffset=0.,RightEdgeOffset=0.,AdjustLaneOffset=0.)
+    params=dict(CameraLateralOffsetM=.01,LaneCenterOffset=0.,LeftEdgeOffset=0.,RightEdgeOffset=0.,LaneCurveBiasM=0.)
     dependencies={'openpilot.cereal':NS(log=NS(Desire=NS(laneChangeLeft=3,laneChangeRight=4))),
                   'openpilot.common.realtime':NS(DT_MDL=.05),
                   'openpilot.common.params':NS(Params=lambda:NS(get=lambda k,**kw:params[k]))}

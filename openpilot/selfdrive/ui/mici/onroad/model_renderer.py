@@ -20,15 +20,15 @@ LEAD_BAR_WIDTH = 1.8  # m
 
 # KYD UI: Use distinct lane-mode and model-mode path gradients.
 THROTTLE_COLORS = [
-  rl.Color(13, 248, 122, 102),   # HSLF(148/360, 0.94, 0.51, 0.4)
-  rl.Color(114, 255, 92, 89),    # HSLF(112/360, 1.0, 0.68, 0.35)
-  rl.Color(114, 255, 92, 0),     # HSLF(112/360, 1.0, 0.68, 0.0)
+  rl.Color(13, 248, 122, 102),
+  rl.Color(114, 255, 92, 89),
+  rl.Color(114, 255, 92, 0),
 ]
 
 NO_THROTTLE_COLORS = [
-  rl.Color(242, 242, 242, 102), # HSLF(148/360, 0.0, 0.95, 0.4)
-  rl.Color(242, 242, 242, 89),  # HSLF(112/360, 0.0, 0.95, 0.35)
-  rl.Color(242, 242, 242, 0),   # HSLF(112/360, 0.0, 0.95, 0.0)
+  rl.Color(242, 242, 242, 102),
+  rl.Color(242, 242, 242, 89),
+  rl.Color(242, 242, 242, 0),
 ]
 
 # kisa
@@ -104,7 +104,6 @@ class ModelRenderer(Widget):
     self._lead_vehicles = [LeadVehicle(), LeadVehicle()]
     self._path_offset_z = HEIGHT_INIT[0]
 
-    # Initialize ModelPoints objects
     self._path = ModelPoints()
     self._lane_lines = [ModelPoints() for _ in range(4)]
     self._road_edges = [ModelPoints() for _ in range(2)]
@@ -115,7 +114,6 @@ class ModelRenderer(Widget):
     self._transform_dirty = True
     self._clip_region = None
 
-    # Get longitudinal control setting from car parameters
     if car_params := Params().get("CarParams"):
       cp = messaging.log_from_bytes(car_params, car.CarParams)
       self._longitudinal_control = cp.openpilotLongitudinalControl
@@ -165,7 +163,6 @@ class ModelRenderer(Widget):
       self._update_model(lead_one, path_x_array, update_lane_lines=model_updated or self._transform_dirty)
       self._transform_dirty = False
 
-    # Draw elements (hide when disengaged)
     if ui_state.status != UIStatus.DISENGAGED:
       self._draw_lane_lines()
       self._draw_path(sm)
@@ -240,7 +237,6 @@ class ModelRenderer(Widget):
     if update_lane_lines:
       max_idx = self._get_path_length_idx(self._lane_lines[0].raw_points[:, 0], max_distance)
 
-      # Update lane lines using raw points
       line_width_factor = 0.12
       for i, lane_line in enumerate(self._lane_lines):
         if i in (1, 2):
@@ -249,11 +245,9 @@ class ModelRenderer(Widget):
           lane_line.raw_points, line_width_factor * self._lane_line_probs[i], 0.0, max_idx
         )
 
-      # Update road edges using raw points
       for road_edge in self._road_edges:
         road_edge.projected_points = self._map_line_to_polygon(road_edge.raw_points, line_width_factor, 0.0, max_idx)
 
-    # Update path using raw points
     if lead and lead.present:
       lead_d = lead.dRel * 2.0
       max_distance = np.clip(lead_d - min(lead_d * 0.35, 10.0), 0.0, max_distance)
@@ -267,30 +261,30 @@ class ModelRenderer(Widget):
     alpha = float(np.clip(prob, 0.0, 0.7)) if np.isfinite(prob) else 0.0
     return rl.Color(*rgb, int(alpha * 255))
 
-  # KYD UI: Show recognized lane colors and the green lane-change readiness indication.
-  def _draw_lane_lines(self):
-    """Paint ego-lane CAN colors and red model road edges independently of torque."""
-    offset = np.array([self._rect.x, self._rect.y], dtype=np.float32)
-    sm = ui_state.sm
-    cs = sm['carState']
-    # Compare recorded message times so pausing a replay preserves its colors.
-    color_valid = (sm.valid['carState'] and sm.recv_frame['carState'] >= ui_state.started_frame and
-                   sm.logMonoTime['carState'] > 0 and
-                   abs(sm.logMonoTime['carState']-sm.logMonoTime['modelV2']) <= 500_000_000)
-    left_lane, right_lane = cs.leftLaneLine, cs.rightLaneLine
-    left_ready, right_ready = cs.leftOemLaneChangeReady, cs.rightOemLaneChangeReady
-    for i, lane_line in enumerate(self._lane_lines):
-      if lane_line.projected_points.size == 0:
-        continue
-      rgb = lane_line_rgb(i, left_lane, right_lane, color_valid, left_ready=left_ready, right_ready=right_ready)
-      color = self._get_ll_color(float(self._lane_line_probs[i]), rgb)
-      draw_polygon(self._rect, lane_line.projected_points + offset, color)
+  def _paint_boundaries(self, samples, confidence, palette, origin):
+    for index, boundary in enumerate(samples):
+      points = boundary.projected_points
+      if points.size:
+        shade = self._get_ll_color(float(confidence(index)), palette(index))
+        draw_polygon(self._rect, points + origin, shade)
 
-    for i, road_edge in enumerate(self._road_edges):
-      if road_edge.projected_points.size == 0:
-        continue
-      color = self._get_ll_color(float(1.0-self._road_edge_stds[i]), ROAD_EDGE_RGB)
-      draw_polygon(self._rect, road_edge.projected_points + offset, color)
+  def _draw_lane_lines(self):
+    # KYD: Recorded timestamps keep the same paint colors during replay pauses.
+    messages = ui_state.sm
+    car = messages['carState']
+    received = messages.logMonoTime['carState']
+    recognizable = (messages.valid['carState'] and messages.recv_frame['carState'] >= ui_state.started_frame and
+                    received > 0 and abs(received - messages.logMonoTime['modelV2']) <= 500_000_000)
+    markings = car.leftLaneLine, car.rightLaneLine
+    ready = car.leftOemLaneChangeReady, car.rightOemLaneChangeReady
+
+    def paint_color(index):
+      return lane_line_rgb(index, *markings, recognizable, left_ready=ready[0], right_ready=ready[1])
+
+    origin = np.array((self._rect.x, self._rect.y), dtype=np.float32)
+    self._paint_boundaries(self._lane_lines, lambda index: self._lane_line_probs[index], paint_color, origin)
+    self._paint_boundaries(self._road_edges, lambda index: 1.0 - self._road_edge_stds[index],
+                           lambda _: ROAD_EDGE_RGB, origin)
 
   # KYD UI: Show lane-mode or model-mode coloring without changing steering.
   def _draw_path(self, sm):
@@ -303,14 +297,12 @@ class ModelRenderer(Widget):
 
     path_pts = self._path.projected_points + np.array([self._rect.x, self._rect.y], dtype=np.float32)
 
-    # Blend throttle/no throttle colors based on transition
     blend_factor = round(self._blend_filter.x * 100) / 100
     gradient_key = (ui_state.activeLaneLine, blend_factor)
     if self._path_gradient_key != gradient_key:
-      if ui_state.activeLaneLine:
-        blended_colors = self._blend_colors(NO_THROTTLE_COLORS, THROTTLE_COLORS, blend_factor)
-      else:
-        blended_colors = self._blend_colors(LL_NO_THROTTLE_COLORS, LL_THROTTLE_COLORS, blend_factor)
+      # KYD: Select the palette independently of projection and blending.
+      palette = (NO_THROTTLE_COLORS, THROTTLE_COLORS) if gradient_key[0] else (LL_NO_THROTTLE_COLORS, LL_THROTTLE_COLORS)
+      blended_colors = self._blend_colors(*palette, blend_factor)
       self._path_gradient = Gradient(
         start=(0.0, 1.0),  # Bottom of path
         end=(0.0, 0.0),  # Top of path

@@ -23,6 +23,7 @@ import ipaddress
 import requests
 import shutil
 
+from openpilot.common.kyd_params import LEGACY_KEY_NAMES, canonical_key
 from openpilot.selfdrive.kisapilot.agent_flask import add_package_path
 
 import logging
@@ -773,6 +774,7 @@ def get_param_schema():
         return jsonify({"error": str(e)}), 500
 
 def get_param_value(key: str):
+    key = canonical_key(key)
     param_type = params.get_type(key)
 
     if param_type == ParamKeyType.BOOL:
@@ -794,6 +796,7 @@ def get_param_value(key: str):
 
 
 def set_param_value(key: str, val):
+    key = canonical_key(key)
     param_type = params.get_type(key)
 
     if param_type == ParamKeyType.BOOL:
@@ -823,6 +826,8 @@ def param_get_all():
             val, _ = get_param_value(key)
             all_values[key] = val
             
+        # Keep bulk lookups compatible with older KisaAgent app releases.
+        all_values.update({old: all_values[new] for old, new in LEGACY_KEY_NAMES.items() if new in all_values})
         return jsonify(all_values)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -1140,7 +1145,7 @@ def param_remove():
     if key is None:
         return jsonify({"error": "missing param to remove"}), 400
 
-    params.remove(str(key))
+    params.remove(canonical_key(str(key)))
 
     return jsonify({"status": "ok", "message": f"param '{key}' removed"})
 

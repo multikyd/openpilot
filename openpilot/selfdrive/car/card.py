@@ -78,7 +78,7 @@ class Car:
 
     self.can_callbacks = can_comm_callbacks(self.can_sock, self.pm.sock['sendcan'])
 
-    is_release = True #self.params.get_bool("IsReleaseBranch")
+    is_release = True
 
     if CI is None:
       # wait for one pandaState and one CAN packet

@@ -343,7 +343,6 @@ class LongitudinalMpc:
       self.solver.cost_set(i, 'Zl', Zl)
 
   def set_weights(self, prev_accel_constraint=True, personality=log.LongitudinalPersonality.standard, jerk_factor=1.0, a_change_cost_starting=A_CHANGE_COST_STARTING):
-    #jerk_factor = get_jerk_factor(personality)
     if self.mode == 'acc':
       a_change_cost = self.a_change_cost if prev_accel_constraint else a_change_cost_starting
       cost_weights = [X_EGO_OBSTACLE_COST, X_EGO_COST, V_EGO_COST, A_EGO_COST, jerk_factor * a_change_cost, jerk_factor * J_EGO_COST]
@@ -406,7 +405,6 @@ class LongitudinalMpc:
     return lead_xv, v_lead
 
   def set_accel_limits(self, min_a, max_a):
-    # TODO this sets a max accel limit, but the minimum limit is only for cruise decel
     # needs refactor
     self.cruise_min_a = min_a
     self.max_a = max_a
@@ -653,7 +651,6 @@ class LongitudinalMpc:
     self.desired_distance = desired_follow_distance(v_ego, lead_v_0, comfort_brake, stop_distance, t_follow)
 
     self.params[:,0] = ACCEL_MIN if not reset_state else a_ego
-    # negative accel constraint causes problems because negative speed is not allowed
     self.params[:,1] = max(0.0, self.max_a if not reset_state else a_ego)
 
     cruise_max_a = self.cruise_accel_after_lead_loss(
@@ -687,13 +684,8 @@ class LongitudinalMpc:
       cruise_max_a = min(cruise_max_a, cutin_accel_limit)
       self.params[:,1] = np.minimum(self.params[:,1], max(0., cutin_accel_limit))
 
-    # Update in ACC mode or ACC/e2e blend
     if mode == 'acc':
-      #self.params[:,5] = LEAD_DANGER_FACTOR
-      # Fake an obstacle for cruise, this ensures smooth acceleration to set speed
-      # when the leads are no factor.
       v_lower = v_ego + (T_IDXS * self.cruise_min_a * 1.05)
-      # TODO does this make sense when max_a is negative?
       v_upper = v_ego + (T_IDXS * max(self.cruise_min_a, cruise_max_a) * 1.05)
       v_cruise_clipped = np.clip(v_cruise * np.ones(N+1),
                                  v_lower,
@@ -712,14 +704,12 @@ class LongitudinalMpc:
       if v_cruise == 0 and self.source == LongitudinalPlanSource.cruise:
         self.params[:,0] = - driving_policy.autoNaviSpeedDecelRate
       #elif self.source in [LongitudinalPlanSource.cruise, LongitudinalPlanSource.e2e]:
-      #  self.params[:,0] = - COMFORT_BRAKE
 
       xforward = ((v[1:] + v[:-1]) / 2) * (T_IDXS[1:] - T_IDXS[:-1])
       x = np.cumsum(np.insert(xforward, 0, x[0]))
       e2ex = (x[N] + 5.0) * np.ones(N+1)
       x = (x[N] + 5.0) * np.ones(N+1)      
 
-      # These are not used in ACC mode
       v[:], a[:], j[:] = 0.0, 0.0, 0.0
 
       if radarstate.leadOne.present:
@@ -727,7 +717,6 @@ class LongitudinalMpc:
       else:
         self.a_change_cost = A_CHANGE_COST
 
-      #safe_distance = lead_0_obstacle[0] - get_safe_obstacle_distance(v_ego, comfort_brake, stop_distance)
       self.lead_danger_factor = lead_danger_factor2 #np.interp(safe_distance, [-30.0, 0.0], [0.9, LEAD_DANGER_FACTOR]) # 이걸적용하니, 사고방지턱 감속시 너무 급정거하는것 같음.
       self.params[:,5] = self.lead_danger_factor
       
@@ -749,30 +738,10 @@ class LongitudinalMpc:
     else:
       raise NotImplementedError(f'Planner mode {self.mode} not recognized in planner update')
 
-    # Shift only the soft distance objective during a confirmed easing approach.
-    # Keep t_follow, stop_distance, obstacle predictions and danger constraints intact.
-    approach_bias = self.stop_approach.update(
-      radarstate.leadOne, radarstate.leadTwo, v_ego, a_ego, self.desired_distance, stop_distance,
-      radar_stamp, observation_time,
-      enabled=(allow_stop_approach and mode == 'acc' and not reset_state and
-               driving_policy.xState not in [XState.e2eStop, XState.e2eStopped, XState.e2ePrepare] and
-               driving_policy.signal_follow.strength <= 0. and
-               self.turn_loss_limit is None and cutin_accel_limit is None and
-               # A queue acceleration cap must not block easing behind a moving
-               # lead; retain the queue's original stopped-lead distance goal.
-               (jam_accel >= self.max_a-1e-6 or radarstate.leadOne.vLead > 1.5)))
-    self.yref[:,0] = 0.
-    if approach_bias != 0.:
-      self.yref[:,0] = stop_approach_reference(
-        approach_bias, self.v_solution, lead_xv_0[:,1], lead_0_obstacle,
-        np.full(N+1, 1e6) if self.stop_approach.same_lead(radarstate.leadOne, radarstate.leadTwo) else lead_1_obstacle,
-        cruise_obstacle, x2)
-    approach_active = bool(np.any(self.yref[:,0] < 0.))
-    if approach_active != self._stop_approach_active:
-      cloudlog.event('low_speed_stop_approach', active=approach_active,
-                     bias_m=float(abs(approach_bias)), v_ego=float(v_ego),
-                     distance=float(radarstate.leadOne.dRel), lead_id=int(radarstate.leadOne.radarTrackId))
-      self._stop_approach_active = approach_active
+    self._update_soft_stop_reference(
+      radarstate, v_ego, a_ego, stop_distance, radar_stamp, observation_time, allow_stop_approach,
+      mode, reset_state, driving_policy, cutin_accel_limit, jam_accel, lead_xv_0[:, 1],
+      lead_0_obstacle, lead_1_obstacle, cruise_obstacle if mode == 'acc' else None, x2 if mode == 'acc' else None)
 
     self.yref[:,1] = x
     self.yref[:,2] = v
@@ -808,14 +777,40 @@ class LongitudinalMpc:
     else:
       self.crash_cnt = 0
 
-    # Check if it got within lead comfort range
-    # TODO This should be done cleaner
     if self.mode == 'blended':
       if any((lead_0_obstacle - get_safe_obstacle_distance(self.x_sol[:,1], t_follow, comfort_brake, stop_distance))- self.x_sol[:,0] < 0.0):
         self.source = LongitudinalPlanSource.lead0
       if any((lead_1_obstacle - get_safe_obstacle_distance(self.x_sol[:,1], t_follow, comfort_brake, stop_distance))- self.x_sol[:,0] < 0.0) and \
          (lead_1_obstacle[0] - lead_0_obstacle[0]):
         self.source = LongitudinalPlanSource.lead1
+
+  def _update_soft_stop_reference(self, radarstate, v_ego, a_ego, stop_distance, radar_stamp, observation_time,
+                                  allow_stop_approach, mode, reset_state, driving_policy, cutin_accel_limit, jam_accel,
+                                  lead_speed_trajectory, lead_0_obstacle, lead_1_obstacle, cruise_obstacle, x2):
+    # Shift only the soft distance objective during a confirmed easing approach.
+    # Keep t_follow, stop_distance, obstacle predictions and danger constraints intact.
+    approach_bias = self.stop_approach.update(
+      radarstate.leadOne, radarstate.leadTwo, v_ego, a_ego, self.desired_distance, stop_distance,
+      radar_stamp, observation_time,
+      enabled=(allow_stop_approach and mode == 'acc' and not reset_state and
+               driving_policy.xState not in [XState.e2eStop, XState.e2eStopped, XState.e2ePrepare] and
+               driving_policy.signal_follow.strength <= 0. and
+               self.turn_loss_limit is None and cutin_accel_limit is None and
+               # A queue acceleration cap must not block easing behind a moving
+               # lead; retain the queue's original stopped-lead distance goal.
+               (jam_accel >= self.max_a-1e-6 or radarstate.leadOne.vLead > 1.5)))
+    self.yref[:,0] = 0.
+    if approach_bias != 0.:
+      self.yref[:,0] = stop_approach_reference(
+        approach_bias, self.v_solution, lead_speed_trajectory, lead_0_obstacle,
+        np.full(N+1, 1e6) if self.stop_approach.same_lead(radarstate.leadOne, radarstate.leadTwo) else lead_1_obstacle,
+        cruise_obstacle, x2)
+    approach_active = bool(np.any(self.yref[:,0] < 0.))
+    if approach_active != self._stop_approach_active:
+      cloudlog.event('low_speed_stop_approach', active=approach_active,
+                     bias_m=float(abs(approach_bias)), v_ego=float(v_ego),
+                     distance=float(radarstate.leadOne.dRel), lead_id=int(radarstate.leadOne.radarTrackId))
+      self._stop_approach_active = approach_active
 
   def run(self):
     for i in range(N+1):

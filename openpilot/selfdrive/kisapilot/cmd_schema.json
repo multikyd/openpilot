@@ -133,20 +133,5 @@
     },
     "confirm": true,
     "onroad": true
-  },
-  {
-    "title": "OnRoad Refresh",
-    "cmd": "onroad_refresh",
-    "exec": [
-      "sh",
-      "-c",
-      "echo -en 1 > /data/params/d/OnRoadRefresh"
-    ],
-    "description": {
-      "ko": "온로드 상태에서 퀵 리프레시(퀵 리셋)가 필요할 때 실행합니다.",
-      "en": "Performs a quick refresh (quick reset) while in on-road state."
-    },
-    "confirm": true,
-    "onroad": true
   }
 ]

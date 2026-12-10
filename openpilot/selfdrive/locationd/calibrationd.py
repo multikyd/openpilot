@@ -317,7 +317,7 @@ def main() -> NoReturn:
       calibrator.handle_v_ego(sm['carState'].vEgo)
 
       # KYD: Freeze established calibration while manual yaw trim is active; modeld applies the trim.
-      yaw_trim_deg = params_reader.get("CameraYawTrimDeg")
+      yaw_trim_deg = params_reader.get("CameraHeadingOffsetDeg")
       trim_active = abs(yaw_trim_deg) > 1e-6
       calib_done = calibrator.cal_status == log.ExtrinsicsCalibration.Status.calibrated
 

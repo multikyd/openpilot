@@ -45,7 +45,7 @@ CAN-FD 차량의 HDA2 조향 메시지 구성을 선택합니다. 0은 강제 �
 
 사용처: [interface.py](../../../opendbc_repo/opendbc/car/hyundai/interface.py)
 
-### 레이더 트랙 사용 · `EnableRadarTracks`
+### 레이더 트랙 사용 · `FrontRadarTrackMode`
 
 범위: -1 ~ 3 (단계 1) / 코드 기본값: `3`
 
@@ -61,14 +61,6 @@ CAN-FD 차량의 HDA2 조향 메시지 구성을 선택합니다. 0은 강제 �
 
 사용처: [carcontroller.py](../../../opendbc_repo/opendbc/car/hyundai/carcontroller.py), [cruise.py](../../../openpilot/selfdrive/car/cruise.py)
 
-### 크루즈 자동 ON 거리(m) · `AutoResumeLeadDistanceM`
-
-범위: 0 ~ 25 (단계 0.5) / 코드 기본값: `4.0`
-
-페달을 놓은 상태에서 크루즈 자동 재개를 판단하는 앞차 거리입니다(단위 m). 0은 거리 조건으로 재개하지 않습니다. AutoCruiseResumeMode 및 차량 상태 조건을 만족해야 하며, 정차 목표 간격을 설정하는 항목은 아닙니다.
-
-사용처: [cruise.py](../../../openpilot/selfdrive/car/cruise.py)
-
 ### 자동 인게이지 · `StartupEngagementMode`
 
 범위: 0 ~ 2 (단계 1) / 코드 기본값: `0`
@@ -76,14 +68,6 @@ CAN-FD 차량의 HDA2 조향 메시지 구성을 선택합니다. 0은 강제 �
 초기 자동 활성화 범위를 선택합니다. 0: 자동 활성화 없음, 1: 조향, 2: 조향과 크루즈. 차량 준비 상태와 기존 활성화 제한을 통과해야 작동하며, 변경 후 차량 인터페이스 재시작이 필요합니다.
 
 사용처: [carstate.py](../../../opendbc_repo/opendbc/car/hyundai/carstate.py), [cruise.py](../../../openpilot/selfdrive/car/cruise.py)
-
-### 자동 GasTok 활성화 속도 · `PedalTapResumeThreshold`
-
-범위: 0 ~ 200 (단계 5) / 코드 기본값: `0`
-
-가속 페달을 짧게 밟았다 놓는 GasTok 및 페달 해제 자동 재개 조건에 사용하는 속도 기준입니다(단위 km/h). 값이 높을수록 저속에서 해당 재개 조건이 제한됩니다. AutoCruiseControl이 꺼져 있으면 자동 재개하지 않습니다.
-
-사용처: [cruise.py](../../../openpilot/selfdrive/car/cruise.py)
 
 ### 사운드 볼륨(기본 100%) · `AlertVolumePct`
 
@@ -151,7 +135,7 @@ CAN-FD 차량의 HDA2 조향 메시지 구성을 선택합니다. 0은 강제 �
 
 사용처: [controlsd.py](../../../openpilot/selfdrive/controls/controlsd.py)
 
-### Camera Yaw Trim Deg · `CameraYawTrimDeg`
+### Camera Yaw Trim Deg · `CameraHeadingOffsetDeg`
 
 범위: -2 ~ 2 (단계 0.01) / 코드 기본값: `0.0`
 
@@ -207,7 +191,7 @@ CAN-FD 차량의 HDA2 조향 메시지 구성을 선택합니다. 0은 강제 �
 
 사용처: [longitudinal_planner.py](../../../openpilot/selfdrive/controls/lib/longitudinal_planner.py), [radard.py](../../../openpilot/selfdrive/controls/radard.py)
 
-### 코너 레이더 설정 · `EnableCornerRadar`
+### 코너 레이더 설정 · `CornerRadarMode`
 
 범위: 0 ~ 2 (단계 1) / 코드 기본값: `1`
 
@@ -371,7 +355,7 @@ MPC의 앞차 위험 거리 제약에 곱하는 계수입니다. 크게 하면 �
 
 ## Button/Gap/Stop
 
-### 크루즈 버튼 동작 모드 · `CruiseButtonMode`
+### 크루즈 버튼 동작 모드 · `CruiseButtonActionMode`
 
 범위: 0 ~ 2 (단계 1) / 코드 기본값: `0`
 
@@ -379,7 +363,7 @@ MPC의 앞차 위험 거리 제약에 곱하는 계수입니다. 크게 하면 �
 
 사용처: [cruise.py](../../../openpilot/selfdrive/car/cruise.py)
 
-### 취소 버튼 동작 모드 · `CancelButtonMode`
+### 취소 버튼 동작 모드 · `CruiseCancelAction`
 
 범위: 0 ~ 1 (단계 1) / 코드 기본값: `0`
 
@@ -387,7 +371,7 @@ MPC의 앞차 위험 거리 제약에 곱하는 계수입니다. 크게 하면 �
 
 사용처: [cruise.py](../../../openpilot/selfdrive/car/cruise.py)
 
-### LFA 버튼 확장 모드 · `LfaButtonMode`
+### LFA 버튼 확장 모드 · `LaneAssistButtonAction`
 
 범위: 0 ~ 1 (단계 1) / 코드 기본값: `0`
 
@@ -475,7 +459,7 @@ LFA 버튼의 짧은 누름 기능입니다. 0은 조향 활성 상태 전환, 1
 
 사용처: [driving_policy.py](../../../openpilot/selfdrive/kisapilot/driving_policy.py)
 
-### 차로 변경 시 동적 GAP 제어 · `DynamicTFollowLC`
+### 차로 변경 시 동적 GAP 제어 · `LaneChangeFollowTimeScale`
 
 범위: 0 ~ 1 (단계 0.05) / 코드 기본값: `1.0`
 
@@ -669,7 +653,7 @@ NORMAL 모드에서 상황에 따른 SAFE 성향 자동 조절을 허용합니�
 
 사용처: [nav_guidance.py](../../../openpilot/selfdrive/kisapilot/nav_guidance.py)
 
-### 회전 속도 제어 모드 · `TurnSpeedControlMode`
+### 회전 속도 제어 모드 · `CurveSpeedSourceMode`
 
 범위: 0 ~ 3 (단계 1) / 코드 기본값: `1`
 

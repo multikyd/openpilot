@@ -1,31 +1,25 @@
-import collections
-import fcntl
+from collections import deque
 import json
 import math
 import os
 import re
-import socket
-import struct
-import subprocess
-import threading
 import time
-import numpy as np
-from datetime import datetime
 
-from ftplib import FTP
+import numpy as np
+
 from openpilot.cereal import log
 import openpilot.cereal.messaging as messaging
-from openpilot.selfdrive.kisapilot.bump_learning import BumpMemory, BumpPassage
+from openpilot.common.hardware import PC
+from openpilot.common.params import Params
+from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.kisapilot.bump_approach import BumpApproach
+from openpilot.selfdrive.kisapilot.bump_learning import BumpMemory, BumpPassage
+from openpilot.selfdrive.kisapilot.manual_stop_line import ManualStopLineMemory
+from openpilot.selfdrive.kisapilot.nav_clock import sync_navigation_clock
+from openpilot.selfdrive.kisapilot.signal_memory import SignalMemory, GREEN, blank as blank_signal
 from openpilot.selfdrive.kisapilot.tbt_blinker import TbtBlinker
 from openpilot.selfdrive.kisapilot.turn_progress import TurnProgress
 from openpilot.selfdrive.modeld.constants import ModelConstants
-from openpilot.common.swaglog import cloudlog
-from openpilot.selfdrive.kisapilot.signal_memory import SignalMemory, GREEN, blank as blank_signal
-from openpilot.selfdrive.kisapilot.manual_stop_line import ManualStopLineMemory
-from openpilot.common.realtime import Ratekeeper
-from openpilot.common.params import Params
-from openpilot.common.hardware import PC
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai.values import Buttons
 
@@ -150,7 +144,7 @@ class NavigationGuidance:
     self.navModifier = self.navModifierNext = ""
     self.guidance_update_index = self.command_index = self.last_command_index = 0
     self.command_name = self.command_argument = ""
-    self.traffic_light_q = collections.deque(maxlen=20)
+    self.traffic_light_q = deque(maxlen=20)
     self.traffic_light_count, self.traffic_state = -1, 0
     self.left_spd_sec = self.left_tbt_sec = 0
     self.left_sec = self.max_left_sec = self.distance_countdown_seconds = 100
@@ -170,7 +164,7 @@ class NavigationGuidance:
     self.autoNaviSpeedSafetyFactor = float(self.params.get("EnforcementTargetPct")) * 0.01
     self.autoNaviSpeedDecelRate = self.params.get("NavSpeedDecelMps2")
     self.autoNaviCountDownMode = self.params.get("NavCountdownScope")
-    self.turnSpeedControlMode= self.params.get("TurnSpeedControlMode")
+    self.turnSpeedControlMode= self.params.get("CurveSpeedSourceMode")
     self.mapTurnSpeedFactor= self.params.get("MapCurveTargetPct") * 0.01
 
     self.autoTurnControlSpeedTurn = self.params.get("NavTurnTargetKph")
@@ -183,6 +177,31 @@ class NavigationGuidance:
     self.autoRoadSpeedLimitOffset = self.params.get("RoadLimitOffsetKph")
     self.autoGasSync = self.params.get_bool("SyncSetSpeedOnAccelerator")
 
+
+  def _read_companion_header(self, payload):
+    if "guidanceIndex" in payload:
+      index = payload.get("guidanceIndex")
+      self.guidance_update_index = int(index or self.guidance_update_index + 1)
+
+    if self.guidance_update_index % 60 == 0:
+      epoch = payload.get("epochTime")
+      if epoch is not None and not PC:
+        sync_navigation_clock(int(epoch), payload.get("timezone", "Asia/Seoul"))
+
+    if "commandName" not in payload:
+      return
+    self.command_index = self.guidance_update_index
+    self.command_name, self.command_argument = (payload.get(key) for key in ("commandName", "commandArgument"))
+    print(f"commandName = {self.command_name}, {self.command_argument}")
+
+  def _write_companion_state(self, navigation, speed_kph):
+    # KYD: Publish the command and vehicle position together for the companion app.
+    navigation.commandIndex, navigation.commandName = int(self.command_index), self.command_name
+    navigation.commandArgument, navigation.trafficState = self.command_argument, self.traffic_state
+
+    navigation.xPosSpeed = float(speed_kph) #float(self.nPosSpeed)
+    navigation.xPosAngle = float(self.bearing)
+    navigation.xPosLat, navigation.xPosLon = float(self.vpPosPointLat), float(self.vpPosPointLon)
 
   def _update_cmd(self):
     if self.command_index != self.last_command_index:
@@ -201,18 +220,17 @@ class NavigationGuidance:
       self.traffic_light_count = -1
       self.traffic_state = 0
 
-  def _handle_detect_command(self, xArg):
-    elements = [e.strip() for e in xArg.split(',')]
-    if len(elements) >= 4:
-      try:
-        state = elements[0]
-        value1 = float(elements[1])
-        value2 = float(elements[2])
-        value3 = float(elements[3])
-        self.traffic_light(value1, value2, state, value3)
-        self.traffic_light_count = int(0.5 / 0.1)
-      except ValueError:
-        pass
+  def _handle_detect_command(self, payload):
+    fields = payload.split(',')
+    if len(fields) < 4:
+      return
+
+    lamp, column, row, confidence = (field.strip() for field in fields[:4])
+    try:
+      self.traffic_light(float(column), float(row), lamp, float(confidence))
+    except ValueError:
+      return
+    self.traffic_light_count = int(0.5 / 0.1)
 
   def traffic_light(self, image_x, image_y, lamp, confidence):
     self.signal_vision = dict(ts=time.monotonic(), color=lamp, x=float(image_x), y=float(image_y),
@@ -285,41 +303,70 @@ class NavigationGuidance:
       self.xDistToTurnNext = self.nTBTDist + self.nTBTDistNext
 
   def _update_sdi(self):
-    #sdiBlockType
+    # KYD: Track section enforcement independently of the primary camera or bump.
+    mode = self.autoNaviSpeedCtrlMode
+    sections = (
+      (self.nSdiBlockSpeed, self.nSdiBlockDist, self.nSdiBlockType),
+      (self.nSdiPlusBlockSpeed, self.nSdiPlusBlockDist, self.nSdiPlusBlockType),
+    )
+    section = min(((speed, distance) for speed, distance, kind in sections
+                   if kind in (2, 3) and speed > 0 and distance > 0 and mode > 0), default=(0, 0))
+    self.section_speed_limit, self.section_distance = section
 
+    kind = self.nSdiType
+    nominal = 0
+    speed = distance = 0
+    selected_kind = -1
+    if kind in (0, 1, 2, 3, 4, 7, 8, 75, 76) and self.nSdiSpeedLimit > 0 and mode > 0:
+      nominal = self.nSdiSpeedLimit
+      selected_kind = kind
+      if kind != 7 or mode >= 3:
+        speed = nominal * self.autoNaviSpeedSafetyFactor
+        distance = self.nSdiDist
+    elif (self.nSdiPlusType == 22 or kind == 22) and self.roadcate > 1 and mode >= 2:
+      nominal = None
+      speed = self.autoNaviSpeedBumpSpeed
+      distance = self.nSdiPlusDist if self.nSdiPlusType == 22 else self.nSdiDist
+      selected_kind = 22
 
+    if section[0] > 0:
+      section_cap = section[0] * self.autoNaviSpeedSafetyFactor
+      if speed <= 0 or section_cap <= speed:
+        nominal, distance = section
+        speed, selected_kind = section_cap, 4
 
+    if nominal is not None:
+      self.xSpdLimit_org = nominal
+    self.xSpdLimit, self.xSpdDist, self.xSpdType = speed, distance, selected_kind
 
-    # Section state is independent of the currently selected camera/sign.
-    # The end camera may have no primary speed while block speed is still valid.
-    sections = [(self.nSdiBlockSpeed, self.nSdiBlockDist, self.nSdiBlockType),
-                (self.nSdiPlusBlockSpeed, self.nSdiPlusBlockDist, self.nSdiPlusBlockType)]
-    sections = [(speed, distance) for speed, distance, kind in sections
-                if kind in (2, 3) and speed > 0 and distance > 0 and self.autoNaviSpeedCtrlMode > 0]
-    self.section_speed_limit, self.section_distance = min(sections, default=(0, 0))
-    if self.nSdiType in [0,1,2,3,4,7,8, 75, 76] and self.nSdiSpeedLimit > 0 and self.autoNaviSpeedCtrlMode > 0:
-      self.xSpdLimit_org = self.nSdiSpeedLimit
-      self.xSpdLimit = self.nSdiSpeedLimit * self.autoNaviSpeedSafetyFactor
-      self.xSpdDist = self.nSdiDist
-      self.xSpdType = self.nSdiType
-      if self.nSdiType == 7 and self.autoNaviSpeedCtrlMode < 3:
-        self.xSpdLimit = self.xSpdDist = 0
-    elif (self.nSdiPlusType == 22 or self.nSdiType == 22) and self.roadcate > 1 and self.autoNaviSpeedCtrlMode >= 2: # speed bump, roadcate:0,1: highway
-      self.xSpdLimit = self.autoNaviSpeedBumpSpeed
-      self.xSpdDist = self.nSdiPlusDist if self.nSdiPlusType == 22 else self.nSdiDist
-      self.xSpdType = 22
-    else:
-      self.xSpdLimit_org = 0
-      self.xSpdLimit = 0
+  def _road_limit_with_offset(self):
+    offset = self.autoRoadSpeedLimitOffset
+    if not self.is_metric:
+      offset *= CV.KPH_TO_MPH
+    return self.nRoadLimitSpeed + offset
+
+  def _clear_inactive_guidance(self):
+    # KYD: Clear route instructions when guidance is inactive.
+    self.xSpdType, self.navType = -1, -1
+    self.xTurnInfo, self.xTurnInfoNext = -1, -1
+    self.nSdiType, self.nSdiBlockType, self.nSdiPlusBlockType = -1, -1, -1
+    self.nTBTTurnType, self.nTBTTurnTypeNext = -1, -1
+    self.roadcate, self.nGoPosDist = 8, 0
+
+  def _expire_nav_guidance(self):
+    # KYD: Keep passing-distance tolerances separate for speed and turn cues.
+    limit_type = self.xSpdType
+    distance = self.xSpdDist
+    expired = distance < -250 if limit_type in (100, 101) else distance <= 0
+    if limit_type < 0 or expired:
       self.xSpdType = -1
-      self.xSpdDist = 0
+      self.xSpdDist = self.xSpdLimit = 0
 
-    if self.section_speed_limit > 0 and (self.xSpdLimit <= 0 or
-        self.section_speed_limit * self.autoNaviSpeedSafetyFactor <= self.xSpdLimit):
-      self.xSpdLimit_org = self.section_speed_limit
-      self.xSpdLimit = self.section_speed_limit * self.autoNaviSpeedSafetyFactor
-      self.xSpdDist = self.section_distance
-      self.xSpdType = 4
+    if self.xTurnInfo < 0 or self.xDistToTurn < -50:
+      if self.xDistToTurn > 0:
+        self.xDistToTurn = 0
+      self.xTurnInfo = self.xTurnInfoNext = -1
+      self.xDistToTurnNext = 0
 
   def _live_plus_bump(self, now, v_ego):
     # The secondary navigation notice must be independent of the main camera.
@@ -444,15 +491,16 @@ class NavigationGuidance:
 
 
   def estimate_position(self, lat, lon, speed, angle, dt):
-    R = 6371000
-    angle_rad = math.radians(angle)
-    delta_d = speed * dt
-    delta_lat = delta_d * math.cos(angle_rad) / R
-    new_lat = lat + math.degrees(delta_lat)
-    delta_lon = delta_d * math.sin(angle_rad) / (R * math.cos(math.radians(lat)))
-    new_lon = lon + math.degrees(delta_lon)
-
-    return new_lat, new_lon
+    # KYD: Extrapolate the next fix from the last heading and speed.
+    earth_radius_m = 6371000
+    heading = math.radians(angle)
+    distance_m = speed * dt
+    north_m = distance_m * math.cos(heading)
+    east_m = distance_m * math.sin(heading)
+    return (
+      lat + math.degrees(north_m / earth_radius_m),
+      lon + math.degrees(east_m / (earth_radius_m * math.cos(math.radians(lat)))),
+    )
 
   def _turn_progress_speed(self, sm, now, target):
     def fresh(service):
@@ -587,7 +635,7 @@ class NavigationGuidance:
       self.signal_display = blank_signal()
       return
     try:
-      raw = self.signal_params.get('TrafficLight')
+      raw = self.signal_params.get('NavigationSignalSnapshot')
       signal = json.loads(raw).get('directional', {}) if raw else {}
     except (ValueError, TypeError, AttributeError):
       signal = {}
@@ -714,10 +762,7 @@ class NavigationGuidance:
         self.road_limit_stamp = (time.monotonic() if CS.canValid and
                                  sm.all_checks(['carState']) and
                                  0 <= time.monotonic()-sm.recv_time['carState'] < .2 else None)
-        road_speed_limit_offset = self.autoRoadSpeedLimitOffset
-        if not self.is_metric:
-          road_speed_limit_offset *= CV.KPH_TO_MPH
-        limit_speed = self.nRoadLimitSpeed + road_speed_limit_offset
+        limit_speed = self._road_limit_with_offset()
     else:
       v_ego = v_ego_kph = 0
       delta_dist = 0
@@ -732,27 +777,11 @@ class NavigationGuidance:
 
     if self.autoRoadSpeedLimitOffset >= 0 and self.guidance_level>=2:
       if self.nRoadLimitSpeed >= 30:
-        road_speed_limit_offset = self.autoRoadSpeedLimitOffset
-        if not self.is_metric:
-          road_speed_limit_offset *= CV.KPH_TO_MPH
-        limit_speed = self.nRoadLimitSpeed + road_speed_limit_offset
+        limit_speed = self._road_limit_with_offset()
 
     if self.guidance_level <= 1:
-      self.xSpdType = self.navType = self.xTurnInfo = self.xTurnInfoNext = -1
-      self.nSdiType = self.nSdiBlockType = self.nSdiPlusBlockType = -1
-      self.nTBTTurnType = self.nTBTTurnTypeNext = -1
-      self.roadcate = 8
-      self.nGoPosDist = 0
-
-    if self.xSpdType < 0 or (self.xSpdType not in [100,101] and self.xSpdDist <= 0) or (self.xSpdType in [100,101] and self.xSpdDist < -250):
-      self.xSpdType = -1
-      self.xSpdDist = self.xSpdLimit = 0
-    if self.xTurnInfo < 0 or self.xDistToTurn < -50:
-      if self.xDistToTurn > 0:
-        self.xDistToTurn = 0
-      self.xTurnInfo = -1
-      self.xDistToTurnNext = 0
-      self.xTurnInfoNext = -1
+      self._clear_inactive_guidance()
+    self._expire_nav_guidance()
 
     bump_now = time.monotonic()
     self._update_signal_display(sm, gps_service, CS, bump_now)
@@ -951,12 +980,10 @@ class NavigationGuidance:
       speed_n_sources.append((max(abs(vturn_speed), curve_lower_limit), "vturn"))
 
     route_speed = max(route_speed * self.mapTurnSpeedFactor, self.autoCurveSpeedLowerLimit)
-    if self.turnSpeedControlMode == 2:
-      if -500 < self.xDistToTurn < 500:
-        speed_n_sources.append((route_speed, "route"))
-    elif self.turnSpeedControlMode in [3, 4]:
+    route_mode = self.turnSpeedControlMode
+    use_route_speed = route_mode in (3, 4) or (route_mode == 2 and -500 < self.xDistToTurn < 500)
+    if use_route_speed:
       speed_n_sources.append((route_speed, "route"))
-      #speed_n_sources.append((self.calculate_current_speed(dist, speed * self.mapTurnSpeedFactor, 0, 1.2), "route"))
 
     model_turn_speed = max(sm['modelV2'].meta.modelTurnSpeed, self.autoCurveSpeedLowerLimit)
     if model_turn_speed < 200 and abs(vturn_speed) < 120:
@@ -1094,15 +1121,7 @@ class NavigationGuidance:
       msg.kisaNavigation.bumpControlDistance = float(bump_control_distance)
       msg.kisaNavigation.bumpControlTarget = float(bump_control_target)
     msg.kisaNavigation.desiredSource = source
-    msg.kisaNavigation.commandIndex = int(self.command_index)
-    msg.kisaNavigation.commandName = self.command_name
-    msg.kisaNavigation.commandArgument = self.command_argument
-    msg.kisaNavigation.trafficState = self.traffic_state
-
-    msg.kisaNavigation.xPosSpeed = float(v_ego_kph) #float(self.nPosSpeed)
-    msg.kisaNavigation.xPosAngle = float(self.bearing)
-    msg.kisaNavigation.xPosLat = float(self.vpPosPointLat)
-    msg.kisaNavigation.xPosLon = float(self.vpPosPointLon)
+    self._write_companion_state(msg.kisaNavigation, v_ego_kph)
 
     msg.kisaNavigation.nGoPosDist = self.nGoPosDist
     msg.kisaNavigation.nGoPosTime = self.nGoPosTime
@@ -1125,71 +1144,10 @@ class NavigationGuidance:
     msg.kisaNavigation.leftSec = int(self.distance_countdown_seconds)
     pm.send('kisaNavigation', msg)
 
-  def _update_system_time(self, epoch_time_remote, timezone_remote):
-    epoch_time = int(time.time())
-    if epoch_time_remote > 0:
-      epoch_time_offset = epoch_time_remote - epoch_time
-      print(f"epoch_time_offset = {epoch_time_offset}")
-      if abs(epoch_time_offset) > 60:
-        os.system(f"sudo timedatectl set-timezone {timezone_remote}")
-        formatted_time = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(epoch_time_remote))
-        print(f"Setting system time to: {formatted_time}")
-        os.system(f'sudo date -s "{formatted_time}"')
-
-  def set_time(self, epoch_time, timezone):
-    import datetime
-    new_time = datetime.datetime.utcfromtimestamp(epoch_time)
-    localtime_path = "/data/etc/localtime"
-
-    no_timezone = False
-    try:
-      if os.path.getsize(localtime_path) == 0:
-        no_timezone = True
-    except (FileNotFoundError, OSError):
-      no_timezone = True
-
-    diff = datetime.datetime.utcnow() - new_time
-    if abs(diff) < datetime.timedelta(seconds=10) and not no_timezone:
-      #print(f"Time diff too small: {diff}")
-      return
-
-    print(f"Setting time to {new_time}, diff={diff}")
-    zoneinfo_path = f"/usr/share/zoneinfo/{timezone}"
-    if os.path.exists(localtime_path) or os.path.islink(localtime_path):
-        try:
-            subprocess.run(["sudo", "rm", "-f", localtime_path], check=True)
-            print(f"Removed existing file or link: {localtime_path}")
-        except subprocess.CalledProcessError as e:
-            print(f"Error removing {localtime_path}: {e}")
-            return
-    try:
-        subprocess.run(["sudo", "ln", "-s", zoneinfo_path, localtime_path], check=True)
-        print(f"Timezone successfully set to: {timezone}")
-    except subprocess.CalledProcessError as e:
-        print(f"Failed to set timezone to {timezone}: {e}")
-
-
-    try:
-      subprocess.run(f"TZ=UTC date -s '{new_time}'", shell=True, check=True)
-      #subprocess.run()
-    except subprocess.CalledProcessError:
-      print("timed.failed_setting_time")
-
   def ingest_packet(self, payload):
     if payload is None:
       return
-    if "guidanceIndex" in payload:
-      self.guidance_update_index = int(payload.get("guidanceIndex") or self.guidance_update_index + 1)
-    if self.guidance_update_index % 60 == 0 and "epochTime" in payload:
-      epoch = payload.get("epochTime")
-      if epoch is not None and not PC:
-        self.set_time(int(epoch), payload.get("timezone", "Asia/Seoul"))
-
-    if "commandName" in payload:
-      self.command_index = self.guidance_update_index
-      self.command_name = payload.get("commandName")
-      self.command_argument = payload.get("commandArgument")
-      print(f"commandName = {self.command_name}, {self.command_argument}")
+    self._read_companion_header(payload)
 
     self.active_count = 80
     received_at = time.monotonic()

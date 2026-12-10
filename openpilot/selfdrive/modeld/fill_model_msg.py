@@ -71,6 +71,34 @@ def fill_driving_model_data(msg: capnp._DynamicStructBuilder, modelv2_send: capn
   fill_lane_line_meta(driving_model_data.laneLineMeta, modelV2.laneLines, modelV2.laneLineProbs)
   fill_xyz_poly(driving_model_data.path, ModelConstants.POLY_PATH_DEGREE, modelV2.position.x, modelV2.position.y, modelV2.position.z)
 
+def _lane_sample_times(forward_path):
+  # KYD: interpolate the first crossing of each lane station and keep times nondecreasing.
+  stations = ModelConstants.X_IDXS
+  horizon = ModelConstants.T_IDXS
+  size = ModelConstants.IDX_N
+  final_time = horizon[size - 1]
+  times = [0.0]
+  for station in stations[1:size]:
+    index = next((i for i in range(size - 1) if not forward_path[i + 1] < station), None)
+    if index is None:
+      times.extend([float(final_time)] * (size - len(times)))
+      break
+    start, end = forward_path[index], forward_path[index + 1]
+    distance = end - start
+    if distance <= 1e-9:
+      time_at_station = horizon[index]
+    else:
+      fraction = (station - start) / distance
+      if fraction < 0.0:
+        fraction = 0.0
+      elif fraction > 1.0:
+        fraction = 1.0
+      time_at_station = fraction * horizon[index + 1] + (1.0 - fraction) * horizon[index]
+    station_time = float(time_at_station)
+    times.append(max(times[-1], float(final_time) if math.isnan(station_time) else station_time))
+  return times
+
+
 def fill_model_msg(msg: capnp._DynamicStructBuilder, net_output_data: dict[str, np.ndarray], action: log.ModelDataV2.Action,
                    publish_state: PublishState, vipc_frame_id: int, vipc_frame_id_extra: int,
                    frame_id: int, frame_drop: float, timestamp_eof: int, model_execution_time: float,
@@ -97,52 +125,13 @@ def fill_model_msg(msg: capnp._DynamicStructBuilder, net_output_data: dict[str, 
   # action
   modelV2.action = action
 
-  # KYD
-  # times at X_IDXS according to model plan
-  LINE_T_IDXS = [np.nan] * ModelConstants.IDX_N
-  LINE_T_IDXS[0] = 0.0
-  plan_x = net_output_data['plan'][0, :, Plan.POSITION][:, 0].tolist()
-  Tmax = ModelConstants.T_IDXS[ModelConstants.IDX_N - 1]
-  for xidx in range(1, ModelConstants.IDX_N):
-    tidx = 0
-    # increment tidx until we find an element that's further away than the current xidx
-    while tidx < ModelConstants.IDX_N - 1 and plan_x[tidx + 1] < ModelConstants.X_IDXS[xidx]:
-      tidx += 1
-    if tidx == ModelConstants.IDX_N - 1:
-      for k in range(xidx, ModelConstants.IDX_N):
-        LINE_T_IDXS[k] = Tmax
-      break  
-    # interpolate to find `t` for the current xidx
-    current_x_val = plan_x[tidx]
-    next_x_val = plan_x[tidx + 1]
-
-    dx = next_x_val - current_x_val
-    if dx <= 1e-9:
-      LINE_T_IDXS[xidx] = ModelConstants.T_IDXS[tidx]
-    else:
-      p = (ModelConstants.X_IDXS[xidx] - current_x_val) / dx
-      if p < 0.0: p = 0.0                                   
-      elif p > 1.0: p = 1.0                                 
-      LINE_T_IDXS[xidx] = p * ModelConstants.T_IDXS[tidx + 1] + (1.0 - p) * ModelConstants.T_IDXS[tidx]
-
-    #p = (ModelConstants.X_IDXS[xidx] - current_x_val) / (next_x_val - current_x_val) if abs(
-    #  next_x_val - current_x_val) > 1e-9 else float('nan')
-    #LINE_T_IDXS[xidx] = p * ModelConstants.T_IDXS[tidx + 1] + (1 - p) * ModelConstants.T_IDXS[tidx]
-
-  LINE_T_IDXS = [float(Tmax if math.isnan(float(v)) else float(v)) for v in LINE_T_IDXS]
-
-  running = LINE_T_IDXS[0]
-  for i in range(1, len(LINE_T_IDXS)):
-      if LINE_T_IDXS[i] < running:
-          LINE_T_IDXS[i] = running
-      else:
-          running = LINE_T_IDXS[i]
+  line_times = _lane_sample_times(net_output_data['plan'][0, :, Plan.POSITION][:, 0].tolist())
 
   # lane lines
   modelV2.init('laneLines', 4)
   for i in range(4):
     lane_line = modelV2.laneLines[i]
-    fill_xyzt(lane_line, LINE_T_IDXS, np.array(ModelConstants.X_IDXS), net_output_data['lane_lines'][0,i,:,0], net_output_data['lane_lines'][0,i,:,1])
+    fill_xyzt(lane_line, line_times, np.array(ModelConstants.X_IDXS), net_output_data['lane_lines'][0,i,:,0], net_output_data['lane_lines'][0,i,:,1])
   modelV2.laneLineStds = net_output_data['lane_lines_stds'][0,:,0,0].tolist()
   modelV2.laneLineProbs = net_output_data['lane_lines_prob'][0,1::2].tolist()
 
@@ -150,7 +139,7 @@ def fill_model_msg(msg: capnp._DynamicStructBuilder, net_output_data: dict[str, 
   modelV2.init('roadEdges', 2)
   for i in range(2):
     road_edge = modelV2.roadEdges[i]
-    fill_xyzt(road_edge, LINE_T_IDXS, np.array(ModelConstants.X_IDXS), net_output_data['road_edges'][0,i,:,0], net_output_data['road_edges'][0,i,:,1])
+    fill_xyzt(road_edge, line_times, np.array(ModelConstants.X_IDXS), net_output_data['road_edges'][0,i,:,0], net_output_data['road_edges'][0,i,:,1])
   modelV2.roadEdgeStds = net_output_data['road_edges_stds'][0,:,0,0].tolist()
 
   # leads

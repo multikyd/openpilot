@@ -31,8 +31,8 @@ class CarEvents:
     self.vCruise_prev = 250
     self.previous_kisa_cruise = False
 
-    self.mute_seatbelt = self.params.get_bool("MuteSeatbelt")
-    self.mute_door = self.params.get_bool("MuteDoor")
+    self.mute_seatbelt = self.params.get_bool("SuppressSeatBeltAlert")
+    self.mute_door = self.params.get_bool("SuppressDoorOpenAlert")
 
   def update(self, CS: car.CarState, CS_prev: car.CarState, CC: car.CarControl):
     if self.CP.brand in ('body', 'mock'):
@@ -104,20 +104,23 @@ class CarEvents:
       #   events.add(EventName.steerTimeLimit)
 
     elif self.CP.brand == 'hyundai':
-      if CC.e2eStandstill:
-        events.add(EventName.chimeAtResume)
-
-      if CC.enabled:
-        if self.vCruise_prev == 0 and CS.vCruise > 0:
-          events.add(EventName.audioPrompt)
-
-      if self.previous_kisa_cruise != CS.kisaCruise:
-        events.add(EventName.audioPrompt)
-
-      self.previous_kisa_cruise = CS.kisaCruise
-      self.vCruise_prev = CS.vCruise
+      self._update_hyundai_cruise_events(events, CS, CC)
 
     return events
+
+  def _update_hyundai_cruise_events(self, events, state, control):
+    # KYD: Keep resume and control-state cues in their original publication order.
+    if control.e2eStandstill:
+      events.add(EventName.chimeAtResume)
+
+    speed_resumed = control.enabled and self.vCruise_prev == 0 and state.vCruise > 0
+    mode_changed = self.previous_kisa_cruise != state.kisaCruise
+    for active in (speed_resumed, mode_changed):
+      if active:
+        events.add(EventName.assistStateChime)
+
+    self.previous_kisa_cruise = state.kisaCruise
+    self.vCruise_prev = state.vCruise
 
   def create_common_events(self, CS: structs.CarState, CS_prev: car.CarState):
     events = Events()
@@ -222,6 +225,6 @@ class CarEvents:
       elif CS.activateCruise < 0 and CS_prev.activateCruise >= 0:
         events.add(EventName.buttonCancel)
       if CS.softHoldActive > 0:
-        events.add(EventName.softHold)
+        events.add(EventName.standstillBrakeHeld)
 
     return events

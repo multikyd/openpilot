@@ -185,10 +185,10 @@ class VCruiseHelper:
     self._enforcement_ratio = params.get("EnforcementTargetPct") * 0.01
     self._button_step = params.get("CruiseButtonBasicStep")
     self._extended_step = params.get("CruiseButtonExtendedStep")
-    self._set_button_policy = params.get("CruiseButtonMode")
-    self._paddle_policy = params.get("PaddleMode")
-    self._cancel_policy = params.get("CancelButtonMode")
-    self._lane_button_policy = params.get("LfaButtonMode")
+    self._set_button_policy = params.get("CruiseButtonActionMode")
+    self._paddle_policy = params.get("ShiftPaddleAction")
+    self._cancel_policy = params.get("CruiseCancelAction")
+    self._lane_button_policy = params.get("LaneAssistButtonAction")
     lane_minimum = params.get("LaneModeMinSpeedKph") * speed_conversion
     if lane_minimum != getattr(self, "_configured_lane_minimum", None):
       self._selected_lane_minimum = lane_minimum

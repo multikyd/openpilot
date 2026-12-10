@@ -50,7 +50,7 @@ class CarInterface(CarInterfaceBase):
     # KYD: allow parameter overrides for the camera SCC and radar configuration.
     params = Params()
     camera_scc = params.get("HyundaiCameraCruiseMode", return_default=True)
-    enable_radar_tracks_param = params.get("EnableRadarTracks", return_default=True)
+    enable_radar_tracks_param = params.get("FrontRadarTrackMode", return_default=True)
     camera_scc_flag = HyundaiFlags.CANFD_CAMERA_SCC if ret.flags & HyundaiFlags.CANFD else HyundaiFlags.CAMERA_SCC
     if camera_scc > 0:
       ret.flags |= camera_scc_flag.value
@@ -66,12 +66,12 @@ class CarInterface(CarInterfaceBase):
     lka_steering = lka_steering or params.get("CanfdHighwayAssistMode", return_default=True) > 0
     CAN = CanBus(None, fingerprint, lka_steering)
 
-    if getattr(CAR(candidate).config, "angle_control", False) or params.get("CanfdDebug", return_default=True) == -1:
+    if getattr(CAR(candidate).config, "angle_control", False) or params.get("HyundaiFdDiagnosticMode", return_default=True) == -1:
       ret.steerControlType = SteerControlType.angle
 
     if ret.flags & HyundaiFlags.CANFD:
       # Shared configuration for CAN-FD cars
-      ret.alphaLongitudinalAvailable = True #candidate not in (CANFD_UNSUPPORTED_LONGITUDINAL_CAR | CANFD_RADAR_SCC_CAR)
+      ret.alphaLongitudinalAvailable = True
       if 0x1ba in fingerprint[CAN.ECAN] or 0x1ba in fingerprint[cam_can]:
         ret.flags |= HyundaiFlags.HAS_BSM.value
 
@@ -109,7 +109,7 @@ class CarInterface(CarInterfaceBase):
 
     else:
       # Shared configuration for non CAN-FD cars
-      ret.alphaLongitudinalAvailable = True #candidate not in (UNSUPPORTED_LONGITUDINAL_CAR | CAMERA_SCC_CAR)
+      ret.alphaLongitudinalAvailable = True
       if 0x58b in fingerprint[0]:
         ret.flags |= HyundaiFlags.HAS_BSM.value
       if 0x391 in fingerprint[0]:
@@ -152,7 +152,7 @@ class CarInterface(CarInterfaceBase):
       ret.radarUnavailable = False
       ret.openpilotLongitudinalControl = True if camera_scc != 3 else False
 
-    ret.radarTimeStep = 0.05 #if params.get("EnableRadarTracks") > 0 else 0.02
+    ret.radarTimeStep = 0.05 #if params.get("FrontRadarTrackMode") > 0 else 0.02
 
     ret.pcmCruise = not ret.openpilotLongitudinalControl
     ret.startingState = False
@@ -163,7 +163,6 @@ class CarInterface(CarInterfaceBase):
     ret.longitudinalTuning.kpBP = [0.]
     ret.longitudinalTuning.kpV = [1.]
 
-    # *** feature detection ***
     if ret.flags & HyundaiFlags.CANFD:
       if 0x1fa in fingerprint[CAN.ECAN]:
         ret.extFlags |= HyundaiExtFlags.NAVI_CLUSTER.value
@@ -191,7 +190,6 @@ class CarInterface(CarInterfaceBase):
 
     # Dashcam cars are missing a test route, or otherwise need validation
     # TODO: Optima Hybrid 2017 uses a different SCC12 checksum
-    #ret.dashcamOnly = candidate in {CAR.KIA_OPTIMA_H, }
 
     if (ret.flags & HyundaiFlags.CANFD_LKA_STEER_MSG and
         ret.flags & HyundaiFlags.CANFD_CAMERA_SCC and not ret.openpilotLongitudinalControl):
@@ -263,7 +261,7 @@ class CarInterface(CarInterfaceBase):
       disable_ecu(can_recv, can_send, bus=bus, addr=addr, com_cont_req=b'\x28\x83\x01')
 
     params = Params()
-    if params.get("EnableRadarTracks", return_default=True) > 0 and not CP.flags & HyundaiFlags.CANFD:
+    if params.get("FrontRadarTrackMode", return_default=True) > 0 and not CP.flags & HyundaiFlags.CANFD:
       enable_radar_tracks(CP, can_recv, can_send)
 
     # for blinkers

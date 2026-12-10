@@ -16,26 +16,18 @@ Ecu = CarParams.Ecu
 class CarControllerParams:
   ACCEL_MIN = -4.0 # m/s
   ACCEL_MAX = 2.5 # m/s
+  ANGLE_MAX_TORQUE = 250
+  ANGLE_MIN_TORQUE = 25
+  ANGLE_TORQUE_UP_RATE = 8
+  ANGLE_TORQUE_DOWN_RATE = 12
+
   ANGLE_LIMITS: AngleSteeringLimits = AngleSteeringLimits(
-    # LKAS angle command is unlimited, but LFA is limited to 176.7 deg (but does not fault if requesting above)
     175, # deg
     # stock comma's
-    #([0, 9, 16, 25], [1.4, 0.6, 0.4, 0.1]),
-    #([0, 9, 16, 25], [1.4, 0.7, 0.5, 0.1]),
     ([0, 9, 16, 25], [1.8, 1.6, 1.3, 0.8]),
     ([0, 9, 16, 25], [2.4, 2.0, 1.6, 1.0]),
-    #([0, 9, 16, 25], [1.6, 1.0, 0.6, 0.15]),
-    #([0, 9, 16, 25], [2.0, 1.2, 0.8, 0.28]),
     # sunny's
-    #([0, 5, 25], [0.6, 0.4, 0.15]),
-    #([0, 5, 25], [1.0, 0.5, 0.26]),
   )
-    # Stock LFA system is seen sending 250 max, but for LKAS events it's 175 max.
-  # 250 can at least achieve 4 m/s^2, 80 corresponds to ~2.5 m/s^2
-  ANGLE_MAX_TORQUE = 250  # The maximum amount of torque that will be allowed
-  ANGLE_MIN_TORQUE = 25  # equivalent to ~0.8 m/s^2 of torque (based on ANGLE_MAX_TORQUE) when overriding
-  ANGLE_TORQUE_UP_RATE = 8 #2  # Indicates how fast the torque ramps up after user intervention.
-  ANGLE_TORQUE_DOWN_RATE = 12  #4 Indicates how fast the torque ramps down during user intervention (handing off).
 
   def __init__(self, CP):
     self.STEER_DRIVER_MULTIPLIER = 2
@@ -155,11 +147,11 @@ class HyundaiExtFlags(IntFlag):
   NAVI_CLUSTER = 2 ** 2
   HAS_LFAHDA = 2 ** 4
   CANFD_GEARS_NONE = 2 ** 6
-  RADAR_GROUP1 = 2 ** 7  # 0x210 radar group 1, 0x3A5 radar group 2
+  RADAR_GROUP1 = 2 ** 7
   CANFD_GEARS_69 = 2 ** 10
-  RADAR_GROUP3 = 2 ** 11  # 0x400-0x41D radar object group
-  CORNER_RADAR_OBJECTS_235 = 2 ** 12  # 0x230 status + 0x235-0x248 raw corner radar objects
-  CORNER_RADAR_OBJECTS_180 = 2 ** 13  # 0x180-0x184 bus 1 two-slot raw corner/front radar objects
+  RADAR_GROUP3 = 2 ** 11
+  CORNER_RADAR_OBJECTS_235 = 2 ** 12
+  CORNER_RADAR_OBJECTS_180 = 2 ** 13
 
 
 @dataclass
@@ -978,16 +970,15 @@ CHECKSUM = {
 }
 
 CAN_GEARS = {
-  # which message has the gear. hybrid and EV use ELECT_GEAR
   "use_cluster_gears": _cars_with_flags(HyundaiFlags.CLUSTER_GEARS),
   "use_tcu_gears": _cars_with_flags(HyundaiFlags.TCU_GEARS),
   "send_mdps12": {CAR.GENESIS_G90, CAR.GENESIS_G90_2019, CAR.KIA_K9, CAR.KIA_K7},
 }
 
 CANFD_CAR = _cars_with_flags(HyundaiFlags.CANFD)
-CANFD_RADAR_SCC_CAR = _cars_with_flags(HyundaiFlags.CANFD_RADAR_SCC)  # TODO: merge with UNSUPPORTED_LONGITUDINAL_CAR
+CANFD_RADAR_SCC_CAR = _cars_with_flags(HyundaiFlags.CANFD_RADAR_SCC)
 
-CANFD_UNSUPPORTED_LONGITUDINAL_CAR = _cars_with_flags(HyundaiFlags.CANFD_NO_RADAR_DISABLE)  # TODO: merge with UNSUPPORTED_LONGITUDINAL_CAR
+CANFD_UNSUPPORTED_LONGITUDINAL_CAR = _cars_with_flags(HyundaiFlags.CANFD_NO_RADAR_DISABLE)
 
 CAMERA_SCC_CAR = _cars_with_flags(HyundaiFlags.CAMERA_SCC)
 
@@ -997,8 +988,6 @@ EV_CAR = _cars_with_flags(HyundaiFlags.EV)
 
 LEGACY_SAFETY_MODE_CAR = _cars_with_flags(HyundaiFlags.LEGACY)
 
-# TODO: another PR with (HyundaiFlags.LEGACY | HyundaiFlags.UNSUPPORTED_LONGITUDINAL | HyundaiFlags.CAMERA_SCC |
-#       HyundaiFlags.CANFD_RADAR_SCC | HyundaiFlags.CANFD_NO_RADAR_DISABLE | )
 UNSUPPORTED_LONGITUDINAL_CAR = _cars_with_flags(HyundaiFlags.LEGACY) | _cars_with_flags(HyundaiFlags.UNSUPPORTED_LONGITUDINAL)
 
 DBC = CAR.create_dbc_map()

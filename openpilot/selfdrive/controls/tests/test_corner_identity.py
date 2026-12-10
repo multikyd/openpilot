@@ -117,16 +117,16 @@ class TestCornerInterface(unittest.TestCase):
              deduplicate_corner_candidates=identity.deduplicate_corner_candidates,
              CORNER_OBJECT_235_START_ADDR=0x235,CORNER_OBJECT_235_MSG_COUNT=20,CORNER_OBJECT_235_TRACK_ID_OFFSET=200)
     cls=load_methods(ROOT/'opendbc_repo/opendbc/car/hyundai/radar_interface.py','RadarInterface',
-                     {'_update_corner_objects','_reset_radar_slot','_clear_corner_objects'},env)
+                     {'_update_corner_objects','_reset_radar_slot','_clear_corner_objects','_read_corner_measurement','_valid_corner_slot'},env)
     self.r=cls();self.r.v_ego=20.;self.r.pts={i:N(trackId=i,measured=False) for i in range(200,220)}
     self.r.corner_object_ids=identity.CornerObjectTrackIdManager()
     self.r.rcp_corner_objects=N(_last_update_nanos=1_000_000_000,ts_nanos={},vl={})
 
   def feed(self,slot=0,age=20,oid=7):
-    parser=self.r.rcp_corner_objects;name=f'CORNER_RADAR_235_OBJECTS_{0x235+slot:x}'
-    parser.ts_nanos[name]={'OBJ_AGE':parser._last_update_nanos}
-    parser.vl[name]=dict(OBJ_AGE=age,OBJ_OBJECT_ID=oid,OBJ_QUAL_LEVEL=80,OBJ_REL_POS_X=20.,OBJ_REL_POS_Y=-2.8,
-                         OBJ_REL_VEL_X=-3.,OBJ_REL_VEL_Y=.6,OBJ_REL_ACCEL_X=0.)
+    parser=self.r.rcp_corner_objects;name=f'SIDE_DETECTION_TRACK_{0x235+slot:x}'
+    parser.ts_nanos[name]={'DETECTION_LIFETIME':parser._last_update_nanos}
+    parser.vl[name]=dict(DETECTION_LIFETIME=age,DETECTION_TRACK_TAG=oid,DETECTION_CONFIDENCE=80,DETECTION_FORWARD_M=20.,DETECTION_SIDEWAYS_M=-2.8,
+                         DETECTION_FORWARD_MPS=-3.,DETECTION_SIDEWAYS_MPS=.6,DETECTION_FORWARD_MPS2=0.)
     self.r._update_corner_objects({0x235+slot})
 
   def test_inactive_slot_does_not_duplicate_live_track_id(self):
@@ -175,8 +175,8 @@ class TestCornerDbcGenerator(unittest.TestCase):
     messages=source.split('BO_ ')[1:]
     self.assertEqual(len(messages),20)
     for message in messages:
-      self.assertIn('SG_ OBJ_AGE : 32|8@1+',message)
-      self.assertIn('SG_ OBJ_OBJECT_ID : 44|7@1+',message)
+      self.assertIn('SG_ DETECTION_LIFETIME : 32|8@1+',message)
+      self.assertIn('SG_ DETECTION_TRACK_TAG : 44|7@1+',message)
 
   def test_startup_rejects_missing_identity_in_any_slot(self):
     path=ROOT/'opendbc_repo/opendbc/car/hyundai/radar_interface.py'
@@ -184,9 +184,9 @@ class TestCornerDbcGenerator(unittest.TestCase):
     parser_functions = {"_create_corner_parser", "get_corner_object_can_parser"}
     nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in parser_functions]
     function = ast.Module(body=nodes, type_ignores=[])
-    names=[f'CORNER_RADAR_235_OBJECTS_{addr:x}' for addr in range(0x235,0x249)]
-    required={'OBJ_OBJECT_ID','OBJ_AGE','OBJ_QUAL_LEVEL','OBJ_REL_POS_X','OBJ_REL_POS_Y','OBJ_REL_VEL_X','OBJ_REL_VEL_Y','OBJ_REL_ACCEL_X'}
-    for missing in (None,'OBJ_OBJECT_ID','OBJ_AGE'):
+    names=[f'SIDE_DETECTION_TRACK_{addr:x}' for addr in range(0x235,0x249)]
+    required={'DETECTION_TRACK_TAG','DETECTION_LIFETIME','DETECTION_CONFIDENCE','DETECTION_FORWARD_M','DETECTION_SIDEWAYS_M','DETECTION_FORWARD_MPS','DETECTION_SIDEWAYS_MPS','DETECTION_FORWARD_MPS2'}
+    for missing in (None,'DETECTION_TRACK_TAG','DETECTION_LIFETIME'):
       parser=N(vl={name:dict.fromkeys(required,0.) for name in names})
       if missing:del parser.vl[names[-1]][missing]
       env=dict(CORNER_OBJECT_235_DBC='test',CORNER_OBJECT_235_START_ADDR=0x235,CORNER_OBJECT_235_MSG_COUNT=20,

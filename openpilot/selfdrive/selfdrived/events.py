@@ -815,7 +815,6 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
 
   EventName.wrongGear: {
     ET.USER_DISABLE: EngagementAlert(AudibleAlert.disengage),
-    #ET.SOFT_DISABLE: user_soft_disable_alert("Gear not D"),
     ET.NO_ENTRY: NoEntryAlert("Gear not D"),
   },
 
@@ -1024,7 +1023,7 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
     ET.PERMANENT: NormalPermanentAlert("Bookmark Saved", duration=1.5),
   },
 
-  EventName.softHold: {
+  EventName.standstillBrakeHeld: {
     ET.WARNING: Alert(
       "SoftHold",
       "",
@@ -1045,12 +1044,9 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
       AlertStatus.clear, AlertSize.small,
       Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
   },
-  EventName.trafficStopping: {
+  EventName.signalStopApproach: {
     ET.WARNING: EngagementAlert(AudibleAlert.stopApproachCue),
-    #ET.WARNING: Alert(
-    #  "신호 감속정지중입니다.",
     #  "",
-    #  AlertStatus.normal, AlertSize.small,
     #  Priority.LOW, VisualAlert.none, AudibleAlert.stopApproachCue, 3.),
   },
   EventName.bumpApproaching: {
@@ -1074,34 +1070,32 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
   EventName.signalCoast: {
     ET.WARNING: EngagementAlert(AudibleAlert.signalCoast),
   },
-  EventName.audioPrompt: {
+  EventName.assistStateChime: {
      ET.WARNING: EngagementAlert(AudibleAlert.prompt),
   },
-  EventName.audioRefuse: {
+  EventName.assistRequestDenied: {
      ET.WARNING: EngagementAlert(AudibleAlert.refuse),
   },
-  EventName.stopStop: {
+  EventName.brakeNowWarning: {
      ET.WARNING: EngagementAlert(AudibleAlert.urgentStopCue),
   },
-  EventName.audioLaneChange: {
+  EventName.laneChangeNotice: {
      ET.WARNING: EngagementAlert(AudibleAlert.laneManeuverCue),
   },
-  EventName.trafficSignGreen: {
+  EventName.signalReleaseChime: {
     ET.WARNING: EngagementAlert(AudibleAlert.signalProceed),
-    #ET.WARNING: Alert(
     #  "출발합니다.",
     #  "",
-    #  AlertStatus.normal, AlertSize.small,
     #  Priority.LOW, VisualAlert.none, AudibleAlert.signalProceed, 3.),
   },
-  EventName.trafficSignChanged: {
+  EventName.signalPhaseNotice: {
     ET.WARNING: Alert(
       "신호가바뀌었어요.",
       "",
       AlertStatus.normal, AlertSize.small,
       Priority.LOW, VisualAlert.none, AudibleAlert.signalPhaseUpdate, 1.),
   },
-  EventName.turningLeft: {
+  EventName.leftTurnInProgress: {
     ET.WARNING: Alert(
       "Turning Left",
       "",
@@ -1109,7 +1103,7 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
       Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
   },
 
-  EventName.turningRight: {
+  EventName.rightTurnInProgress: {
     ET.WARNING: Alert(
       "Turning Right",
       "",

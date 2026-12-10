@@ -86,7 +86,7 @@ class DesireHelper:
     self.lane_change_timer = 0.0
     self.lane_change_ll_prob = 1.0
     self.lane_change_delay = 0.0
-    self.maneuver_type = "none"  # "none" / "turn" / "lane_change"
+    self.maneuver_type = "none"
 
     self.desire = log.Desire.none
     self.turn_direction = TurnDirection.none
@@ -168,8 +168,6 @@ class DesireHelper:
     self.lane_change_crossed = False
     self.maneuver_end_reason = ""
 
-  # ─────────────────────────────────────────────
-  # ─────────────────────────────────────────────
 
   def _update_params_periodic(self):
     if self.frame % 100 == 0:
@@ -187,8 +185,6 @@ class DesireHelper:
     else:
       self.model_turn_speed = 200.0
 
-  # ─────────────────────────────────────────────
-  # ─────────────────────────────────────────────
 
   def _filter_lane_clearance(self, sample, history, line, width, edge, minimum, evidence_frames):
     clearance, near_edge, far_edge, line_present = sample
@@ -224,23 +220,14 @@ class DesireHelper:
     self.cur_left_prob, self.cur_right_prob = probabilities[1], probabilities[2]
 
   def _check_desire_state(self, modeldata, carstate, maneuver_type):
-    desire_state = modeldata.meta.desireState
-    orientation_rate = abs(modeldata.orientationRate.z[5])
-    orientation_rate_future = abs(modeldata.orientationRate.z[15])
-    self.turn_desire_state = (desire_state[1] + desire_state[2]) > 0.1
+    intents = modeldata.meta.desireState
+    yaw_rate = modeldata.orientationRate.z
+    self.turn_desire_state = (intents[1] + intents[2]) > .1
 
-    #if self.turn_desire_state:
-    #  self.desire_disable_count = int(2.0 / DT_MDL)
-    #else:
-    #  self.desire_disable_count = max(0, self.desire_disable_count - 1)
+    # KYD: hold turn requests briefly after the model shows the turn winding down.
+    finishing_turn = maneuver_type == "turn" and abs(carstate.steeringAngleDeg) > 80 and abs(yaw_rate[15]) < abs(yaw_rate[5])
+    self.turn_disable_count = int(10. / DT_MDL) if finishing_turn else max(0, self.turn_disable_count - 1)
 
-    if maneuver_type == "turn" and abs(carstate.steeringAngleDeg) > 80 and orientation_rate_future < orientation_rate:
-      self.turn_disable_count = int(10.0 / DT_MDL)
-    else:
-      self.turn_disable_count = max(0, self.turn_disable_count - 1)
-
-  # ─────────────────────────────────────────────
-  # ─────────────────────────────────────────────
 
   def _update_driver_blinker(self, carstate):
     if getattr(carstate, "blinkerStalkSupported", False):

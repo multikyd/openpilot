@@ -546,8 +546,8 @@ class RadarD:
     self.ready = False
 
     self.params = Params()
-    self.enable_radar_tracks = self.params.get("EnableRadarTracks", return_default=True)
-    self.enable_corner_radar = self.params.get("EnableCornerRadar", return_default=True)
+    self.enable_radar_tracks = self.params.get("FrontRadarTrackMode", return_default=True)
+    self.enable_corner_radar = self.params.get("CornerRadarMode", return_default=True)
     self.radar_lat_factor = 0.0
     self.cutin_confirm_frames = max(1, int(round(CUTIN_DEFAULT_CONFIRM_S / DT_MDL)))
     self.cutin_min_track_age = max(1, int(round(CUTIN_DEFAULT_MIN_TRACK_AGE_S / DT_MDL)))
@@ -574,8 +574,8 @@ class RadarD:
     self.timer += 1
     if self.timer % int(3.0/DT_MDL) == 0:
       self.timer = 0
-      self.enable_radar_tracks = self.params.get("EnableRadarTracks")
-      self.enable_corner_radar = self.params.get("EnableCornerRadar")
+      self.enable_radar_tracks = self.params.get("FrontRadarTrackMode")
+      self.enable_corner_radar = self.params.get("CornerRadarMode")
     raw_radar_lat_factor = self.params.get("RadarCutInLateralFactor")
     cutin_tuning = cutin_tuning_from_sensitivity(raw_radar_lat_factor)
     self.radar_lat_factor = cutin_tuning["horizon_s"] if raw_radar_lat_factor > 0.0 else 0.0

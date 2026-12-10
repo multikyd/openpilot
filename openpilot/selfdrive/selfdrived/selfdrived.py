@@ -301,7 +301,7 @@ class SelfdriveD:
 
       # KYD: Play the audio prompt when lateral enablement changes.
       if CS.latEnabled != self.CS_prev.latEnabled:
-        self.events.add(EventName.audioPrompt)
+        self.events.add(EventName.assistStateChime)
 
     # Create events for temperature, disk space, and memory
     if self.sm['deviceState'].thermalStatus >= ThermalStatus.overheated:
@@ -478,7 +478,6 @@ class SelfdriveD:
 
     if not REPLAY:
       # KYD: Count PCM cruise mismatch while self-drive is disabled.
-      #cruise_mismatch = CS.cruiseState.enabled and (not self.enabled or not self.CP.pcmCruise)
       cruise_mismatch = CS.cruiseState.enabled and not self.enabled
       self.cruise_mismatch_counter = self.cruise_mismatch_counter + 1 if cruise_mismatch else 0
       if self.cruise_mismatch_counter > int(6. / DT_CTRL):
@@ -512,7 +511,6 @@ class SelfdriveD:
     if not gps_ok and self.sm['deviceMotion'].inputsOK and (self.distance_traveled > 1500):
       self.events.add(EventName.noGps)
     #if gps_ok:
-    #  self.distance_traveled = 0
     self.distance_traveled += abs(CS.vEgo) * DT_CTRL
 
     # TODO: fix simulator
@@ -522,11 +520,7 @@ class SelfdriveD:
         self.events.add(EventName.modeldLagging)
 
     # KYD: Keep distance-button personality changes in cruise.py.
-    #if self.CP.openpilotLongitudinalControl:
-    #  if any(not be.pressed and be.type == ButtonType.gapAdjustCruise for be in CS.buttonEvents):
-    #    self.personality = (self.personality - 1) % 3
     #    self.params.put('LongitudinalPersonality', self.personality)
-    #    self.events.add(EventName.personalityChanged)
 
   # KYD: Play confirmed turn, bump approach and signal-coasting prompts.
   def update_audio_events(self):

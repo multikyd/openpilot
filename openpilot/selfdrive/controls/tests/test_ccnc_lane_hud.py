@@ -28,7 +28,7 @@ class TestCcncLaneHud(unittest.TestCase):
     self.assertEqual(color(11,True,True,True,True,50),1)
 
   def test_actual_ccnc_assignments_use_independent_ready_sides(self):
-    fn=next(n for n in TREE.body if isinstance(n,ast.FunctionDef) and n.name=='create_ccnc_messages')
+    fn=next(n for n in TREE.body if isinstance(n,ast.FunctionDef) and n.name=='pack_ccnc_display_updates')
     assignments=[]
     for n in ast.walk(fn):
       if isinstance(n,ast.Assign) and any(ast.unparse(t) in

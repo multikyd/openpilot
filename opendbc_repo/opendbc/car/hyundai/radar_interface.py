@@ -5,11 +5,11 @@ from opendbc import DBC_PATH, get_generated_dbcs
 from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.carlog import carlog
-from opendbc.car.interfaces import RadarInterfaceBase
-from opendbc.car.hyundai.values import DBC, HyundaiFlags, HyundaiExtFlags
-from openpilot.common.params import Params
-from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.corner_tracks import CornerObjectTrackIdManager, deduplicate_corner_candidates
+from opendbc.car.hyundai.hyundaicanfd import CanBus
+from opendbc.car.hyundai.values import DBC, HyundaiFlags, HyundaiExtFlags
+from opendbc.car.interfaces import RadarInterfaceBase
+from openpilot.common.params import Params
 
 SCC_TID = 0
 RADAR_START_ADDR = 0x500
@@ -56,16 +56,16 @@ def _create_corner_parser(CP, enabled, dbc_name, prefix, start_address, count):
 
 
 def get_corner_object_can_parser(CP, enabled):
-  parser = _create_corner_parser(CP, enabled, CORNER_OBJECT_235_DBC, "CORNER_RADAR_235_OBJECTS",
+  parser = _create_corner_parser(CP, enabled, CORNER_OBJECT_235_DBC, "SIDE_DETECTION_TRACK",
                                  CORNER_OBJECT_235_START_ADDR, CORNER_OBJECT_235_MSG_COUNT)
   if parser is None:
     return None
 
   # KYD: stable corner track IDs depend on the identity and age fields.
-  required = {"OBJ_OBJECT_ID", "OBJ_AGE", "OBJ_QUAL_LEVEL", "OBJ_REL_POS_X", "OBJ_REL_POS_Y",
-              "OBJ_REL_VEL_X", "OBJ_REL_VEL_Y", "OBJ_REL_ACCEL_X"}
+  required = {"DETECTION_TRACK_TAG", "DETECTION_LIFETIME", "DETECTION_CONFIDENCE", "DETECTION_FORWARD_M", "DETECTION_SIDEWAYS_M",
+              "DETECTION_FORWARD_MPS", "DETECTION_SIDEWAYS_MPS", "DETECTION_FORWARD_MPS2"}
   for address in range(CORNER_OBJECT_235_START_ADDR, CORNER_OBJECT_235_START_ADDR + CORNER_OBJECT_235_MSG_COUNT):
-    name = f"CORNER_RADAR_235_OBJECTS_{address:x}"
+    name = f"SIDE_DETECTION_TRACK_{address:x}"
     missing = required.difference(parser.vl[name])
     if missing:
       carlog.warning(f"RadarInterface: {CORNER_OBJECT_235_DBC} {name} missing {sorted(missing)}; 0x235 corner radar disabled")
@@ -74,11 +74,11 @@ def get_corner_object_can_parser(CP, enabled):
 
 
 def get_corner_object_180_can_parser(CP, enabled):
-  return _create_corner_parser(CP, enabled, CORNER_OBJECT_180_DBC, "CORNER_RADAR_180_OBJECTS",
+  return _create_corner_parser(CP, enabled, CORNER_OBJECT_180_DBC, "SIDE_DETECTIONS_PAIR",
                                CORNER_OBJECT_180_START_ADDR, CORNER_OBJECT_180_MSG_COUNT)
 
 
-def get_radar_can_parser_scc(CP):
+def _make_factory_lead_parser(CP):
   # KYD: parse the SCC lead on the bus that carries factory cruise.
   buses = CanBus(CP)
   is_camera_scc = CP.flags & (HyundaiFlags.CAMERA_SCC | HyundaiFlags.CANFD_CAMERA_SCC)
@@ -93,28 +93,21 @@ class RadarInterface(RadarInterfaceBase):
     
     # KYD: Hyundai uses separate forward-track, SCC, and corner radar CAN streams.
     self.canfd = bool(CP.flags & HyundaiFlags.CANFD)
-    self.radar_group1 = False
-    self.radar_group3 = False
+    layout = (RADAR_START_ADDR, RADAR_MSG_COUNT, False, False)
     if self.canfd:
-      if CP.extFlags & HyundaiExtFlags.RADAR_GROUP1.value:
-        self.radar_start_addr = RADAR_START_ADDR_CANFD1
-        self.radar_msg_count = RADAR_MSG_COUNT1
-        self.radar_group1 = True
-      elif CP.extFlags & HyundaiExtFlags.RADAR_GROUP3.value:
-        self.radar_start_addr = RADAR_START_ADDR_CANFD3
-        self.radar_msg_count = RADAR_MSG_COUNT3
-        self.radar_group3 = True
-      else:
-        self.radar_start_addr = RADAR_START_ADDR_CANFD2
-        self.radar_msg_count = RADAR_MSG_COUNT2
-    else:
-      self.radar_start_addr = RADAR_START_ADDR
-      self.radar_msg_count = RADAR_MSG_COUNT
-      
+      # KYD: the dual-object layout takes precedence if both groups are advertised.
+      groups = (
+        (HyundaiExtFlags.RADAR_GROUP1.value, (RADAR_START_ADDR_CANFD1, RADAR_MSG_COUNT1, True, False)),
+        (HyundaiExtFlags.RADAR_GROUP3.value, (RADAR_START_ADDR_CANFD3, RADAR_MSG_COUNT3, False, True)),
+      )
+      layout = next((config for flag, config in groups if CP.extFlags & flag),
+                    (RADAR_START_ADDR_CANFD2, RADAR_MSG_COUNT2, False, False))
+    self.radar_start_addr, self.radar_msg_count, self.radar_group1, self.radar_group3 = layout
+
     self.params = Params()
-    self.radar_tracks = self.params.get("EnableRadarTracks") >= 1
-    self.corner_object_tracks = bool(CP.extFlags & HyundaiExtFlags.CORNER_RADAR_OBJECTS_235.value) and self.params.get("EnableCornerRadar") > 0
-    self.corner_object_180_tracks = bool(CP.extFlags & HyundaiExtFlags.CORNER_RADAR_OBJECTS_180.value) and self.params.get("EnableCornerRadar") > 0
+    self.radar_tracks = self.params.get("FrontRadarTrackMode") >= 1
+    self.corner_object_tracks = bool(CP.extFlags & HyundaiExtFlags.CORNER_RADAR_OBJECTS_235.value) and self.params.get("CornerRadarMode") > 0
+    self.corner_object_180_tracks = bool(CP.extFlags & HyundaiExtFlags.CORNER_RADAR_OBJECTS_180.value) and self.params.get("CornerRadarMode") > 0
     self.updated_tracks = set()
     self.updated_scc = set()
     self.updated_corner_objects = set()
@@ -125,10 +118,8 @@ class RadarInterface(RadarInterfaceBase):
     self.rcp_tracks = get_radar_can_parser(CP, self.radar_tracks, self.radar_start_addr, self.radar_msg_count)
     self.rcp_corner_objects = get_corner_object_can_parser(CP, self.corner_object_tracks)
     self.rcp_corner_objects_180 = get_corner_object_180_can_parser(CP, self.corner_object_180_tracks)
-    # Enabling raw radar tracks on legacy CAN disables the stock SCC11 stream on
-    # some Hyundai/Kia platforms. Camera-SCC cars may still use SCC11.
     use_scc_parser = not (self.radar_tracks and not self.canfd and not (CP.flags & HyundaiFlags.CAMERA_SCC))
-    self.rcp_scc = get_radar_can_parser_scc(CP) if use_scc_parser else None
+    self.rcp_scc = _make_factory_lead_parser(CP) if use_scc_parser else None
     self.trigger_msg_scc = 416 if self.canfd else 0x420
 
     self.trigger_msg_tracks = self.radar_start_addr + self.radar_msg_count - 1
@@ -200,21 +191,13 @@ class RadarInterface(RadarInterfaceBase):
       self._update_front_tracks()
       self.updated_tracks.clear()
 
-    if corner_ready:
-      self._update_corner_objects(self.updated_corner_objects)
-      self.corner_object_missed_updates = 0
-      self.updated_corner_objects.clear()
-
-    if corner_180_ready:
-      self._update_corner_objects_180(self.updated_corner_objects_180)
-      self.corner_object_180_missed_updates = 0
-      self.updated_corner_objects_180.clear()
+    self._consume_corner_frames(corner_ready, corner_180_ready)
 
     if not (track_ready or scc_ready):
       return None
 
     if self.rcp_scc is not None:
-      self._update_scc()
+      self._refresh_factory_lead()
     if self.rcp_corner_objects is not None:
       self.corner_object_missed_updates = self._refresh_corner_stream(
         self.updated_corner_objects, self.corner_object_missed_updates,
@@ -236,6 +219,19 @@ class RadarInterface(RadarInterfaceBase):
       ret.errors.canError = True
     ret.points = list(self.pts.values())
     return ret
+
+  def _consume_corner_frames(self, single_ready, pair_ready):
+    # KYD: Finish a complete corner batch even when front radar is not publishing this cycle.
+    if single_ready:
+      pending = self.updated_corner_objects
+      self._update_corner_objects(pending)
+      self.corner_object_missed_updates = 0
+      pending.clear()
+    if pair_ready:
+      pending = self.updated_corner_objects_180
+      self._update_corner_objects_180(pending)
+      self.corner_object_180_missed_updates = 0
+      pending.clear()
 
   def _write_track_measurement(self, track_id, measurement):
     point = self.pts[track_id]
@@ -293,16 +289,16 @@ class RadarInterface(RadarInterfaceBase):
     for slot, addr in enumerate(range(CORNER_OBJECT_235_START_ADDR, CORNER_OBJECT_235_START_ADDR + CORNER_OBJECT_235_MSG_COUNT)):
       t_id = CORNER_OBJECT_235_TRACK_ID_OFFSET + slot
       self._reset_radar_slot(t_id)
-      name = f"CORNER_RADAR_235_OBJECTS_{addr:x}"
+      name = f"SIDE_DETECTION_TRACK_{addr:x}"
       stamp = max(parser.ts_nanos.get(name, {}).values(), default=0)*1e-9
       # A live bus does not make a cached object slot fresh.
       if stamp <= 0 or not 0. <= now-stamp <= .10:
         continue
       msg = parser.vl[name]
-      measurement = self._read_corner_measurement(msg, "OBJ_")
-      if not all(math.isfinite(value) for value in measurement) or not self._valid_corner_slot(msg["OBJ_QUAL_LEVEL"], measurement):
+      measurement = self._read_corner_measurement(msg, "DETECTION_")
+      if not all(math.isfinite(value) for value in measurement) or not self._valid_corner_slot(msg["DETECTION_CONFIDENCE"], measurement):
         continue
-      candidates.append((t_id, int(msg["OBJ_OBJECT_ID"]), int(msg["OBJ_AGE"]), int(msg["OBJ_QUAL_LEVEL"]), *measurement))
+      candidates.append((t_id, int(msg["DETECTION_TRACK_TAG"]), int(msg["DETECTION_LIFETIME"]), int(msg["DETECTION_CONFIDENCE"]), *measurement))
     candidates = deduplicate_corner_candidates(candidates)
     assignments = self.corner_object_ids.assign(candidates, now)
     for t_id, _, _, _, d_rel, y_rel, v_rel, yv_rel, a_rel in candidates:
@@ -321,12 +317,12 @@ class RadarInterface(RadarInterfaceBase):
       return
 
     for msg_index, addr in enumerate(range(CORNER_OBJECT_180_START_ADDR, CORNER_OBJECT_180_START_ADDR + CORNER_OBJECT_180_MSG_COUNT)):
-      msg = self.rcp_corner_objects_180.vl[f"CORNER_RADAR_180_OBJECTS_{addr:x}"]
+      msg = self.rcp_corner_objects_180.vl[f"SIDE_DETECTIONS_PAIR_{addr:x}"]
       for slot_index in range(CORNER_OBJECT_180_SLOTS_PER_MSG):
         t_id = CORNER_OBJECT_180_TRACK_ID_OFFSET + msg_index * CORNER_OBJECT_180_SLOTS_PER_MSG + slot_index
-        prefix = f"SLOT{slot_index + 1}_"
+        prefix = f"TARGET_{slot_index + 1}_"
         measurement = self._read_corner_measurement(msg, prefix)
-        if not self._valid_corner_slot(msg[f"{prefix}QUAL_LEVEL"], measurement):
+        if not self._valid_corner_slot(msg[f"{prefix}CONFIDENCE"], measurement):
           self._reset_radar_slot(t_id)
           continue
 
@@ -338,7 +334,7 @@ class RadarInterface(RadarInterfaceBase):
   @staticmethod
   def _read_corner_measurement(frame, prefix):
     # KYD: the corner layouts share motion fields, with a prefix for each slot.
-    return tuple(frame[prefix + field] for field in ("REL_POS_X", "REL_POS_Y", "REL_VEL_X", "REL_VEL_Y", "REL_ACCEL_X"))
+    return tuple(frame[prefix + field] for field in ("FORWARD_M", "SIDEWAYS_M", "FORWARD_MPS", "SIDEWAYS_MPS", "FORWARD_MPS2"))
 
   @staticmethod
   def _valid_corner_slot(quality, measurement):
@@ -347,14 +343,12 @@ class RadarInterface(RadarInterfaceBase):
 
   def _reset_radar_slot(self, t_id):
     # An inactive CAN slot must not reset a live filter sharing its old ID.
-    self.pts[t_id].trackId = t_id
-    self.pts[t_id].measured = False
-    self.pts[t_id].dRel = 0
-    self.pts[t_id].yRel = 0
-    self.pts[t_id].vRel = 0
-    self.pts[t_id].vLead = self.v_ego
-    self.pts[t_id].aRel = float('nan')
-    self.pts[t_id].yvRel = 0
+    point = self.pts[t_id]
+    point.trackId = t_id
+    point.measured = False
+    point.dRel, point.yRel, point.vRel = 0, 0, 0
+    point.vLead = self.v_ego
+    point.aRel, point.yvRel = float('nan'), 0
 
   def _clear_corner_objects(self):
     self.corner_object_ids.clear()
@@ -365,7 +359,7 @@ class RadarInterface(RadarInterfaceBase):
     for slot in range(CORNER_OBJECT_180_MSG_COUNT * CORNER_OBJECT_180_SLOTS_PER_MSG):
       self._reset_radar_slot(CORNER_OBJECT_180_TRACK_ID_OFFSET + slot)
 
-  def _update_scc(self):
+  def _refresh_factory_lead(self):
     # KYD: SCC targets keep the existing plausibility checks and reset on target jumps.
     msg = self.rcp_scc.vl["SCC_CONTROL" if self.canfd else "SCC11"]
     distance, speed = msg['ACC_ObjDist'], msg['ACC_ObjRelSpd']

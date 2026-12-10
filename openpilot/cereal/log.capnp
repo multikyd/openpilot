@@ -141,20 +141,20 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     paramsdPermanentErrorDEPRECATED @88;
     actuatorsApiUnavailableDEPRECATED @89;
 
-    # kisa
-    trafficStopping @106;
-    audioPrompt @107;
-    audioRefuse @108;
-    stopStop @109;
-    audioLaneChange @110;
-    trafficSignGreen @111;
-    trafficSignChanged @112;
-    turningLeft @113;
-    turningRight @114;
+    # KYD: Custom events keep their existing ordinals for log compatibility.
+    signalStopApproach @106;
+    assistStateChime @107;
+    assistRequestDenied @108;
+    brakeNowWarning @109;
+    laneChangeNotice @110;
+    signalReleaseChime @111;
+    signalPhaseNotice @112;
+    leftTurnInProgress @113;
+    rightTurnInProgress @114;
     chimeAtResume @115;
     laneChangeMerging @116;
     laneChangeFinish @117;
-    softHold @118;
+    standstillBrakeHeld @118;
     bumpApproaching @119;
     signalCoast @120;
     tbtBlinkerLeft @121;
