@@ -44,13 +44,19 @@ class BumpBrakeEntry:
       delay_distance = .5 * (speed + projected_speed) * response_delay
       room = max(1., distance - delay_distance - 2.)
       required = (target**2 - projected_speed**2) / (2. * room)
-      if required < -1.2 and required < desired:
-        self.done = True
-        # Bound only the extra braking, leaving a stronger planner request intact.
-        weight = min(1., (-required - 1.2) / .4)
-        requested = desired + weight * (required - desired)
-        extra = max(requested, -min(2., max_decel), previous - self.JERK * dt)
-        return min(desired, extra)
+      if required < min(-.15, desired):
+        # KYD: Add the missing deceleration progressively as the crossing approaches.
+        # Keep the existing early response to a late report that already needs firm braking.
+        seconds_left = room / max(projected_speed, 1.)
+        proximity = min(1., max(0., (3. - seconds_left) / 2.))
+        urgency = min(1., max(0., (-required - 1.2) / .4))
+        weight = max(proximity, urgency)
+        if weight > 0.:
+          self.done = True
+          # Bound only the extra braking, leaving a stronger planner request intact.
+          requested = desired + weight * (required - desired)
+          extra = max(requested, -min(2., max_decel), previous - self.JERK * dt)
+          return min(desired, extra)
     if self.done:
       return desired
     if not self.running:

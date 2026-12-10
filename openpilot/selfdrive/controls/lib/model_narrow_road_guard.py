@@ -90,7 +90,8 @@ class ModelNarrowRoadGuard:
       right = self.samples(model.laneLines[2], stations)
       path_y = self.samples(model.position, stations)
       width = right-left
-      if np.any(width <= 2.5) or np.any(width >= 4.2) or np.ptp(width) > .4:
+      min_width = float(np.min(width))
+      if min_width <= 2.25 or np.any(width >= 4.2) or np.ptp(width) > .4:
         raise ValueError('not a narrow corridor')
       if probs[3] >= .3 or (space >= 2.6 and probs[3] >= .15):
         raise ValueError('neighbor to the right')
@@ -100,6 +101,14 @@ class ModelNarrowRoadGuard:
       if not math.isfinite(edge_std) or not 0. <= edge_std < .6:
         raise ValueError('untrusted road edge')
       edge = self.samples(model.roadEdges[1], stations)-.4*edge_std
+      # KYD: In a very narrow lane, require two supported lane lines and a
+      # separate right road edge before considering a right preference.
+      edge_gap = edge-right
+      narrow_with_shoulder = (space < 1.2 and probs[3] < .15 and
+                              probs[1] > .55 and probs[2] > .5 and stds[1] < .45 and stds[2] < .35 and
+                              np.all((edge_gap > .15) & (edge_gap < 1.2)))
+      if min_width <= 2.5 and not narrow_with_shoulder:
+        raise ValueError('not a narrow corridor')
       # KYD: a stable edge can bound the right side when the painted line fades.
       edge_supported = (edge_std < .6 and (probs[2] >= .25 or stds[2] >= .45) and probs[1] > .55 and stds[1] < .6 and
                         space < 2.2 and probs[3] < .15 and
@@ -128,6 +137,8 @@ class ModelNarrowRoadGuard:
           error = float(np.median((left[near]+right[near])*.5+.04-path_y[near]))
           curve_fade = float(np.interp(abs(curvature), [.00375, .0125], [1., 0.]))
           width_fade = float(np.interp(float(np.min(width)), [2.5, 2.7, 3.8, 4.2], [0., 1., 1., 0.]))
+          if narrow_with_shoulder and float(np.min(width)) < 2.7:
+            width_fade = max(width_fade, float(np.interp(min_width, [2.25, 2.5, 2.7], [0., .4, 1.])))
           target_shift = min(.25, max(0., error))*curve_fade*width_fade
         rate = .04
         self.bias.shift += float(np.clip(target_shift-self.bias.shift, -rate*dt, rate*dt))

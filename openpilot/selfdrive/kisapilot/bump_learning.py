@@ -217,7 +217,7 @@ class BumpMemory:
     self.override_events.append(event)
 
   def finish_pass(self, record, peak, above, samples, speed, manual, eligible, now,
-                  override_seconds=0., override_eligible=False):
+                  override_seconds=0., override_eligible=False, *, brake_override=False):
     # Missing/undersampled IMU must never count as a smooth pass.
     if samples < 15 or speed < 10 or not all(math.isfinite(v) for v in (peak, speed)):
       return
@@ -233,9 +233,12 @@ class BumpMemory:
       # A clear pass is evidence even if the driver pressed the accelerator.
       # Do not count a crawl as proof that a real bump has disappeared.
       record['clear_passes'] = min(2,record.get('clear_passes',0)+1)
-    if manual and speed < old - 1:
+    lowered_by_brake = brake_override and speed < old - 1.
+    if lowered_by_brake:
       record['manual_cap'] = min(record['manual_cap'], max(10, round(speed)))
       record['target'] = min(old, record['manual_cap'])
+      record.pop('override_passes', None)
+      record['smooth'] = 0
     # A sustained hard impact reduces the target even after a driver's slowdown.
     if peak >= ROUGH_PEAK and above >= 2:
       record.pop('override_passes', None)
@@ -243,6 +246,8 @@ class BumpMemory:
       record['target'] = max(10, min(record['target'] - 5, math.floor((speed - 5)/5)*5))
       record['smooth'] = 0
       self._notify(now, f"큰 충격 · 다음 {record['target']:.0f}")
+    elif lowered_by_brake:
+      self._notify(now, f"브레이크 개입 · 다음 {record['target']:.0f}")
     elif peak < SMOOTH_PEAK and eligible and not manual and abs(speed-old) <= 2:
       record['smooth'] += 1
       if record['smooth'] >= 3:
@@ -258,10 +263,11 @@ class BumpMemory:
     record['last_time'] = now  # diagnostic monotonic only; never persisted as a cooldown
     self.dirty = True
     self.last_peak, self.last_pass_speed = peak, speed
-    self._override_candidate(record, peak, speed, override_seconds, override_eligible, now)
+    self._override_candidate(record, peak, speed, override_seconds, override_eligible and not brake_override, now)
 
   def tick(self, now, speed, nav_distance=None, manual=False, eligible=False,
-           gas_pressed=False, override_eligible=False, brake_pressed=False, road_limit=None, passage_active=False):
+           gas_pressed=False, override_eligible=False, brake_pressed=False, road_limit=None, passage_active=False,
+           *, brake_learning_eligible=False):
     if brake_pressed:
       self.override_brake_until = now + 30.
     override_eligible = override_eligible and now >= self.override_brake_until
@@ -310,16 +316,22 @@ class BumpMemory:
     if self.pending is None and nearest is not None and 0 < nearest_d <= 35:
       self.pending = dict(record=nearest, start=now, manual=now < self.manual_until,
                           eligible=eligible, crossing=None, speed=speed, valid=True,
-                          override_seconds=0., override_eligible=override_eligible, last_tick=now)
+                          override_seconds=0., override_eligible=override_eligible,
+                          brake_override=False, last_tick=now)
     if self.pending is not None:
       p = self.pending
       d, cross = relative(lat, lon, heading, p['record'])
       p['manual'] |= now < self.manual_until
       p['eligible'] &= eligible
       p['valid'] &= fresh_sensor
-      p['override_eligible'] &= override_eligible
-      if gas_pressed and -5 <= d <= 35 and (p['crossing'] is None or now - p['crossing'] <= .5):
-        p['override_seconds'] += max(0., min(.1, now-p['last_tick']))
+      # KYD: Only pedals near the crossing count as a request to change this target.
+      during_crossing = -5 <= d <= 35 and (p['crossing'] is None or now - p['crossing'] <= .5)
+      if during_crossing:
+        p['override_eligible'] &= override_eligible
+        if gas_pressed:
+          p['override_seconds'] += max(0., min(.1, now-p['last_tick']))
+        if brake_pressed and brake_learning_eligible and not gas_pressed:
+          p['brake_override'] = True
       p['last_tick'] = now
       if abs(cross) > 8 or not direction_matches(heading, p['record']['heading']) or now-p['start'] > 25:
         self.pending = None
@@ -336,7 +348,8 @@ class BumpMemory:
             self.finish_pass(p['record'], max(a for _, a in window), sum(a >= ROUGH_PEAK for _, a in window),
                              len(window), p['speed'], p['manual'], p['eligible'], now,
                              p['override_seconds'], p['override_eligible'] and
-                             (road_limit is None or 0 < p['speed'] <= road_limit))
+                             (road_limit is None or 0 < p['speed'] <= road_limit),
+                             brake_override=p['brake_override'])
           self.cooldowns[id(p['record'])] = now
           self.pending = None
     # Keep the corrected point briefly if navigation clears its original map anchor.

@@ -812,18 +812,20 @@ class NavigationGuidance:
                   sm.valid['radarState'] and sm.alive['radarState'] and not following and
                   sm['carControl'].longActive and not manual)
       nav_bump = self.xSpdDist if self.xSpdType == 22 and self.guidance_level > 1 else plus_distance
-      # Pedal-based learning requires repeated smooth passes without braking.
-      override_eligible = (sm.valid['carControl'] and sm.alive['carControl'] and
+      # KYD: Separate deliberate pedal feedback from following, turns and enforcement.
+      pedal_context = (sm.valid['carControl'] and sm.alive['carControl'] and
                            0 <= bump_now-sm.recv_time['carControl'] < .2 and
-                           sm['carControl'].enabled and sm.valid['radarState'] and sm.alive['radarState'] and
+                           sm.valid['radarState'] and sm.alive['radarState'] and
                            0 <= bump_now-sm.recv_time['radarState'] < .5 and not following and
-                           not CS.brakePressed and not button_changed and abs(CS.steeringAngleDeg) < 30 and
-                           self.nRoadLimitSpeed > self.autoNaviSpeedBumpSpeed and
+                           not button_changed and abs(CS.steeringAngleDeg) < 30 and
                            not (self.xTurnInfo >= 0 and -10 < self.xDistToTurn < 80) and
                            not (self.xSpdType not in [-1, 22] and 0 < self.xSpdDist < 150))
+      override_eligible = (pedal_context and sm['carControl'].enabled and not CS.brakePressed and
+                           self.nRoadLimitSpeed > self.autoNaviSpeedBumpSpeed)
       self.bump_display = self.bump_memory.tick(bump_now, v_ego_kph, nav_bump, manual, eligible,
                                                CS.gasPressed, override_eligible, CS.brakePressed,
-                                               self.nRoadLimitSpeed, self.bump_passage.candidate is not None)
+                                               self.nRoadLimitSpeed, self.bump_passage.candidate is not None,
+                                               brake_learning_eligible=pedal_context)
       for event in self.bump_memory.override_events:
         cloudlog.event('bump_pedal_override_learning', **event)
       self.bump_memory.override_events.clear()

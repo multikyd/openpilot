@@ -99,6 +99,15 @@ class TestBumpBrakeEntry(unittest.TestCase):
         break
     self.assertEqual(accel, -2.)
 
+  def test_small_speed_excess_gets_progressive_braking_near_the_bump(self):
+    common = dict(speed=35./3.6, desired=-.15, previous=-.15, measured=-.15, response_delay=.5)
+    self.assertEqual(self.tick(distance=70., **common), -.15)
+    far = self.tick(100.05, distance=28., **common)
+    near = self.tick(100.10, distance=19., **dict(common, previous=far))
+    self.assertLess(near, far)
+    self.assertGreaterEqual(near, far-self.h.JERK*.05-1e-9)
+    self.assertEqual(self.tick(100.15, distance=9., **dict(common, speed=30./3.6)), -.15)
+
   def test_extra_braking_respects_planner_floor_and_disengagement(self):
     common = dict(distance=20., speed=50./3.6, desired=-.5, previous=-.8,
                   measured=-.5, response_delay=.5, max_decel=.8)

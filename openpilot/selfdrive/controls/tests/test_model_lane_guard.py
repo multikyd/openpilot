@@ -402,7 +402,7 @@ class TestPositionGuardRouting(unittest.TestCase):
                   steer_actuator_delay=.4,position_now=10.,position_guard_used=False,
                   model_lane_guard_used=False,narrow_guard_used=False,effective_lat_smoothing=.1,
                   LaneChangeDirection=NS(left=1,right=2),LaneChangeState=NS(laneChangeStarting=1),
-                  time=NS(monotonic=lambda:10.),smooth_value=lambda value,previous,tau:value)
+                  time=NS(monotonic=lambda:10.), DT_CTRL=.01, smooth_value=lambda value, previous, tau, *, dt: value)
 
   def run_selection(self):
     self.controls.narrow_guard_used=False

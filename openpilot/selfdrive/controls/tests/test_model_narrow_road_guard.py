@@ -44,6 +44,20 @@ class TestModelNarrowRoadGuard(unittest.TestCase):
     self.assertLessEqual(self.guard.bias.shift, .25)
     self.assertLessEqual(max(np.diff(values))*self.cs.vEgo**2, .15*.05+1e-8)
 
+  def test_narrow_corridor_requires_separate_right_edge(self):
+    self.model.laneLines[1].y[:] = -.9
+    self.model.laneLines[2].y[:] = 1.55
+    self.model.roadEdges[1].y[:] = 2.2
+
+    values = self.tick(100)
+    self.assertEqual(values[:7], [0.] * 7)
+    self.assertGreater(values[-1], 0.)
+    self.assertLessEqual(max(values) * self.cs.vEgo**2, .15)
+
+    self.model.roadEdges[1].y[:] = 1.6
+    self.assertEqual(self.tick(), [0.])
+    self.assertFalse(self.guard.active)
+
   def test_faded_right_line_uses_consistent_edge(self):
     self.model.laneLineProbs[2] = .28
     self.model.laneLineStds[2] = .5
