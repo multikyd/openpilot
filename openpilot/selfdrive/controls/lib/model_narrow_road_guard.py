@@ -95,19 +95,33 @@ class ModelNarrowRoadGuard:
         raise ValueError('not a narrow corridor')
       if probs[3] >= .3 or (space >= 2.6 and probs[3] >= .15):
         raise ValueError('neighbor to the right')
-      # No initial command without a reliable right edge. A briefly weaker edge
-      # may retain a previously supported target, but can never increase it.
       edge_std = float(model.roadEdgeStds[1])
-      if not math.isfinite(edge_std) or not 0. <= edge_std < .6:
+      if not math.isfinite(edge_std) or not 0. <= edge_std < .75:
         raise ValueError('untrusted road edge')
       edge = self.samples(model.roadEdges[1], stations)-.4*edge_std
+      geometry = np.array([left[0], right[0], edge[0]])
+      jumping = self.geometry is not None and np.max(np.abs(geometry-self.geometry)) > .18+dt
       # KYD: In a very narrow lane, require two supported lane lines and a
       # separate right road edge before considering a right preference.
       edge_gap = edge-right
       narrow_with_shoulder = (space < 1.2 and probs[3] < .15 and
                               probs[1] > .55 and probs[2] > .5 and stds[1] < .45 and stds[2] < .35 and
                               np.all((edge_gap > .15) & (edge_gap < 1.2)))
-      if min_width <= 2.5 and not narrow_with_shoulder:
+      marginal_width = min_width <= 2.5 and not narrow_with_shoulder
+      weak_edge = edge_std >= .6
+      # On a confirmed rightmost left bend, allow a brief confidence dip to
+      # ramp down the existing correction. The current boundaries still cap it.
+      rightmost_curve = (abs(curvature) > .00375 and 10 <= getattr(cs, 'leftLaneLine', 0) < 20 and
+                         float(getattr(model.meta, 'laneWidthLeft', 0.)) > 2.2 and
+                         probs[0] > .3 and probs[3] < .15 and space < 1.2 and
+                         min(probs[1], probs[2]) >= .75 and max(stds[1], stds[2]) < .3 and
+                         min_width > 2.35 and np.all((edge_gap > -.05) & (edge_gap < 1.2)))
+      recenter = rightmost_curve and curvature < 0.
+      hold_curve = ((marginal_width or weak_edge) and recenter and self.bias.confirm >= .4 and
+                    self.reliable_stamp is not None and 0. <= stamp-self.reliable_stamp <= .35 and not jumping)
+      if weak_edge and not hold_curve:
+        raise ValueError('untrusted road edge')
+      if marginal_width and not hold_curve:
         raise ValueError('not a narrow corridor')
       # KYD: a stable edge can bound the right side when the painted line fades.
       edge_supported = (edge_std < .6 and (probs[2] >= .25 or stds[2] >= .45) and probs[1] > .55 and stds[1] < .6 and
@@ -121,10 +135,17 @@ class ModelNarrowRoadGuard:
         width = right-left
       bound = np.minimum(right, edge)
       room = max(0., float(np.min(bound-1.25-.3*stds[2]-path_y)))
+      near = stations <= 5.
+      center_error = float(np.median((left[near]+right[near])*.5-path_y[near]))
+      if recenter:
+        room = min(room, max(0., center_error))
       if room <= 0.:
         raise ValueError('no right margin')
-      geometry = np.array([left[0], right[0], edge[0]])
-      jumping = self.geometry is not None and np.max(np.abs(geometry-self.geometry)) > .18+dt
+      if hold_curve:
+        self.bias.shift = max(0., min(self.bias.shift-.06*dt, room))
+        self.accel = max(0., min(self.accel-.075*dt, 2.*room*cs.vEgo**2/lookahead**2))
+        self.reason = 'holding rightmost curve'
+        return self.result(curvature, guarded, cs.vEgo)
       reliable = (probs[1] > .3 and probs[2] > .4 and stds[1] < .6 and stds[2] < .45 and
                   (stds[1] < .45 or (probs[2] > .65 and stds[2] < .25)))
       reliable = reliable or edge_supported
@@ -133,8 +154,7 @@ class ModelNarrowRoadGuard:
         self.bias.confirm = min(1.5, self.bias.confirm+dt) if context else max(0., self.bias.confirm-dt)
         target_shift = 0.
         if self.bias.confirm >= .4:
-          near = stations <= 5.
-          error = float(np.median((left[near]+right[near])*.5+.04-path_y[near]))
+          error = center_error + (0. if recenter else .04)
           curve_fade = float(np.interp(abs(curvature), [.00375, .0125], [1., 0.]))
           width_fade = float(np.interp(float(np.min(width)), [2.5, 2.7, 3.8, 4.2], [0., 1., 1., 0.]))
           if narrow_with_shoulder and float(np.min(width)) < 2.7:

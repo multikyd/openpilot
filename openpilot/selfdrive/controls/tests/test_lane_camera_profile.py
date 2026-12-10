@@ -44,6 +44,19 @@ class TestLaneCameraProfile(unittest.TestCase):
           self.assertEqual(self.p.lane_position_class, kind)
           self.assertAlmostEqual(self.p.effective_camera_offset, expected)
 
+  def test_curves_center_middle_lane_and_favor_only_matching_edges(self):
+    for lane, curvature, expected in (('middle', -.004, 0.), ('middle', .004, 0.),
+                                      ('left', -.004, -.04), ('left', .004, 0.),
+                                      ('right', .004, .04), ('right', -.004, 0.)):
+      with self.subTest(lane=lane, curvature=curvature):
+        self.setUp()
+        self.geometry(lane)
+        self.p.curvature = curvature
+        # The curve policy cancels the residual straight preference.
+        for _ in range(200):
+          offset = self.p._get_lane_position_offset(self.cs, True, lane_center_offset=-.02)
+        self.assertAlmostEqual(self.p.total_camera_offset - .02 + offset, expected)
+
   def test_rightmost_profile_keeps_confirmation_with_weak_paint(self):
     self.geometry('right')
     self.p.total_camera_offset = .01

@@ -147,6 +147,48 @@ class TestModelNarrowRoadGuard(unittest.TestCase):
     self.assertEqual(self.tick(), [0.])
     self.assertFalse(self.guard.active)
 
+  def test_confirmed_rightmost_left_curve_can_bridge_a_brief_edge_dip(self):
+    self.model.meta.laneWidthLeft = 2.7
+    self.model.laneLineProbs[0] = .75
+    self.cs.leftLaneLine = 10
+    self.model.roadEdges[1].y[:] = 2.15
+    curve = dict(curvature=-.008, guarded=-.008)
+    earlier = self.tick(90, **curve)[-1]
+    self.assertGreater(earlier, curve['curvature'])
+
+    self.model.roadEdgeStds[1] = .65
+    held = self.tick(2, **curve)[-1]
+    self.assertGreater(held, curve['curvature'])
+    self.assertLess(held, earlier)
+    self.assertEqual(self.guard.reason, 'holding rightmost curve')
+    self.model.roadEdgeStds[1] = .2
+    self.assertGreater(self.tick(1, **curve)[0], curve['curvature'])
+
+    self.model.roadEdgeStds[1] = .65
+    self.assertEqual(self.tick(8, **curve)[-1], curve['curvature'])
+    self.assertFalse(self.guard.active)
+
+  def test_curve_hold_requires_rightmost_geometry_and_clearance(self):
+    for failure in ('no left lane', 'right neighbor', 'new edge', 'right turn', 'no history'):
+      with self.subTest(failure=failure):
+        self.setUp()
+        self.model.meta.laneWidthLeft = 2.7
+        self.model.laneLineProbs[0] = .8
+        self.cs.leftLaneLine = 10
+        self.model.roadEdges[1].y[:] = 2.15
+        curvature = .008 if failure == 'right turn' else -.008
+        curve = dict(curvature=curvature, guarded=curvature)
+        if failure != 'no history':
+          self.assertGreater(self.tick(90, **curve)[-1], curvature)
+        self.model.roadEdgeStds[1] = .65
+        if failure == 'no left lane':
+          self.model.meta.laneWidthLeft = .5
+        if failure == 'right neighbor':
+          self.model.laneLineProbs[3] = .4
+        if failure == 'new edge':
+          self.model.roadEdges[1].y[:] = 1.2
+        self.assertEqual(self.tick(1, **curve), [curvature])
+
   def test_driver_maneuver_stale_high_speed_and_disabled_reset(self):
     for case in ('driver', 'blinker', 'blindspot', 'desire', 'stale', 'fast', 'disabled', 'curve'):
       with self.subTest(case=case):

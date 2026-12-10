@@ -273,7 +273,10 @@ class LanePositionGuard:
           raise ValueError('jumping boundary')
         self.boundary = (source,boundary)
         wanted = (left+self.width*.5 if source == 1 else right-self.width*.5)
-        wanted += max(-.08, preference)
+        curve_preference = max(-.08, preference)
+        if not left_context or curvature > 0.:
+          curve_preference *= float(np.interp(abs(curvature), [.0015, .0035], [1., 0.]))
+        wanted += curve_preference
         # Both observed boundaries can veto a correction even when only one is
         # reliable enough to establish the reference. Keep 1.25 m plus uncertainty.
         low = left+1.25+.25*np.clip(stds[1],0.,1.)

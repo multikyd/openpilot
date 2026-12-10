@@ -37,6 +37,7 @@ class LanePlanner:
     self.lane_center_offset_filtered = FirstOrderFilter(0.0, 0.8, DT_MDL)
     self.lane_center_offset = self.params.get("LaneCenterOffset", return_default=True)
     self.lane_center_curvature = 0.0
+    self.curvature = 0.0
     self.lane_position_geometry = None
     self.lane_position_class = 'unknown'
     self.lane_position_candidate = 'unknown'
@@ -183,7 +184,7 @@ class LanePlanner:
     width_factor = np.interp(self.lane_width, [2.8, 3.0], [0.0, 1.0])
     return float(filtered * confidence * width_factor)
 
-  def _get_lane_position_offset(self, CS, laneline_active):
+  def _get_lane_position_offset(self, CS, laneline_active, *, lane_center_offset=0.):
     # Reproduce manual CameraLateralOffsetM choices without writing global Params.
     geometry = self.lane_position_geometry
     values = (self.lane_width_left, self.lane_width_right, self.l_prob, self.r_prob,
@@ -258,6 +259,17 @@ class LanePlanner:
       # by d_prob), and twice through legacy calibration. Compensate exactly
       # once, including the old edge offset, rather than stacking preferences.
       target = (self.lane_position_camera_target-self.total_camera_offset)*(2.+self.d_prob)
+      if (candidate == self.lane_position_class and candidate in ('left', 'middle', 'right') and
+          min(self.l_prob, self.r_prob) >= .8 and np.isfinite(self.curvature)):
+        curve_weight = float(np.interp(abs(self.curvature), [.0015, .0035], [0., 1.]))
+        # On a bend, use the centre except on a confirmed outside lane
+        # bending toward its road edge. Limit that preference to 4 cm.
+        toward_edge = ((candidate == 'left' and self.curvature < 0.) or
+                       (candidate == 'right' and self.curvature > 0.))
+        curve_preference = np.copysign(.04, self.curvature) if toward_edge else 0.
+        aligned_offset = (self.total_camera_offset + self._road_bias_filter.x +
+                          2.*(self.path_offset+self.path_offset2) + lane_center_offset)
+        target = (1.-curve_weight)*target + curve_weight*(curve_preference-aligned_offset)
     # Observe through model mode; apply only in lane mode, with a bounded
     # 3 cm/s profile shift (old-profile fade-out remains 1.5 cm/s).
     # The previous offset also fades out through lane/model/manual transitions.
@@ -362,7 +374,7 @@ class LanePlanner:
       reference_model, CS, self.lane_center_curvature, reference_stamp, time.monotonic(),
       enabled=(self.narrow_right_ready and not self.single_lane_highway))
     lane_center_offset = self._get_lane_center_offset(CS, laneline_active)
-    position_offset = self._get_lane_position_offset(CS, laneline_active)
+    position_offset = self._get_lane_position_offset(CS, laneline_active, lane_center_offset=lane_center_offset)
     calibration_offset = 2.0 * (self.path_offset + self.path_offset2)
     base_offset = self._road_bias_filter.x + calibration_offset + lane_center_offset
     geometry = self.lane_position_geometry
@@ -398,15 +410,17 @@ class LanePlanner:
       self.narrow_road_model, CS, path_xyz,
       enabled=self.narrow_right_ready and self.lane_position_ready and self.lane_change_multiplier>.5)
     path_xyz[:,1] += self.boundary_shift
+    middle_lane = self.lane_position_candidate == 'middle' and self.lane_center_curvature >= .0007
     center_shift = self.center_recovery.update(
       self.narrow_road_model, CS, path_xyz, self.lane_center_curvature, lane_center_offset,
       enabled=(laneline_active and self.lane_position_ready and self.narrow_right_ready and
                self.lane_change_multiplier>.5 and
-               (self.lane_position_class in ('middle','left_open') or
+               (middle_lane or self.lane_position_class in ('middle','left_open') or
                 (self.lane_position_class == 'unknown' and self.lane_width_left>2.2 and
                  self.lane_width_right>2.2 and self.lane_position_geometry is not None and
                  self.lane_position_geometry[0]>.3 and self.lane_position_geometry[1]>.3)) and
-               self.narrow_right_shift == 0.))
+               self.narrow_right_shift == 0.),
+      middle_lane=middle_lane)
     path_xyz[:,1] += center_shift
     self.offset_total = self._road_bias_filter.x + lane_center_offset + position_offset + self.narrow_right_shift + self.boundary_shift + center_shift
 

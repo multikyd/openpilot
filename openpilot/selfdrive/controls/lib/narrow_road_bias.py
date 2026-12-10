@@ -161,17 +161,19 @@ class LaneBoundaryGuard:
 
 
 class LaneCenterRecovery:
-  """Slow, bounded left preference recovery after sustained right displacement."""
+  """Restore lane position gradually when the observed displacement persists."""
   def __init__(self):
     self.shift = self.confirm = 0.
+    self.direction = 0.
 
-  def update(self, model, cs, path, curvature, preference, *, enabled, dt=.05):
+  def update(self, model, cs, path, curvature, preference, *, enabled, middle_lane=False, dt=.05):
     def reset():
-      self.shift = self.confirm = 0.
+      self.shift = self.confirm = self.direction = 0.
       return 0.
+    speed_limit = (80. if middle_lane else 60.) / 3.6
     if (not enabled or model is None or not all(math.isfinite(v) for v in
         (cs.vEgo, curvature, preference, dt)) or not 0.<dt<=.2 or
-        not 2.<cs.vEgo<=60./3.6 or preference>=-.005 or abs(curvature)>=.005 or
+        not 2.<cs.vEgo<=speed_limit or (not middle_lane and preference>=-.005) or abs(curvature)>=.005 or
         cs.leftBlinker or cs.rightBlinker or cs.steeringPressed or
         getattr(model.meta,'desire',0)!=0 or getattr(model.meta,'laneChangeState',0)!=0 or
         len(model.laneLines)<3 or len(model.laneLineProbs)<3 or len(model.laneLineStds)<3):
@@ -199,18 +201,25 @@ class LaneCenterRecovery:
     # Do not invent a preference in a rightmost or single-lane corridor;
     # those contexts are excluded by the caller as well.
     error=-(left[0]+right[0])*.5
-    self.confirm = min(1.,self.confirm+dt) if error>.04 else 0.
+    direction = np.sign(error) if middle_lane else 1.
+    if direction != self.direction:
+      self.confirm = 0.
+      self.direction = direction
+    self.confirm = min(1.,self.confirm+dt) if error*direction>.04 else 0.
     target=0.
     if self.confirm>=.5:
       fade=float(np.interp(abs(curvature),[.002,.005],[1.,0.]))
-      target=-min(.06,max(0.,error+abs(preference)-.03))*fade
+      if middle_lane:
+        fade *= float(np.interp(cs.vEgo*3.6, [70., 80.], [1., 0.]))
+      recovery_error = abs(error)-.04 if middle_lane else error+abs(preference)-.03
+      target=-direction*min(.06,max(0.,recovery_error))*fade
     # The complete existing desired path, including all offsets, must have room.
     low=float(np.max(left[1]+1.25+.3*model.laneLineStds[1]-path[near,1]))
     high=float(np.min(right[1]-1.25-.3*model.laneLineStds[2]-path[near,1]))
     if low>high:
       return reset()
-    target=max(target,min(0.,low))
-    self.shift=max(self.shift,min(0.,low))
-    rate=.01 if target<self.shift else .02
+    target=float(np.clip(target,min(0.,low),max(0.,high)))
+    self.shift=float(np.clip(self.shift,min(0.,low),max(0.,high)))
+    rate=(.03 if middle_lane else .01) if abs(target)>abs(self.shift) else .02
     self.shift+=float(np.clip(target-self.shift,-rate*dt,rate*dt))
     return self.shift

@@ -286,6 +286,17 @@ class TestLanePositionGuard(unittest.TestCase):
       line.y=self.md.position.y+offset+.07
     self.assertTrue(all(v==self.k for v in self.tick(70)))
 
+  def test_middle_curve_uses_center_while_straight_keeps_left_preference(self):
+    self.md.meta.laneWidthLeft = self.md.meta.laneWidthRight = 3.2
+    self.md.laneLineProbs[0] = self.md.laneLineProbs[3] = .8
+    self.md.position.y[:] = 0.
+    for line, offset in zip(self.md.laneLines, (-5.25, -1.75, 1.75, 5.25), strict=True):
+      line.y[:] = offset
+    self.k = -.006
+    self.assertEqual(self.tick(60)[-1], self.k)
+    self.k = 0.
+    self.assertLess(self.tick(60)[-1], self.k)
+
   def test_reliable_left_can_continue_when_other_boundary_weakens(self):
     self.tick(35);self.md.laneLineProbs[2]=.25;self.md.laneLineStds[2]=.5
     self.assertLess(self.tick(20)[-1],self.k)

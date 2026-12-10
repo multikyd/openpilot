@@ -27,6 +27,14 @@ class TestCenterRecovery(unittest.TestCase):
     self.md.laneLineStds[2]=float('nan');self.assertEqual(self.tick()[-1],0.)
   def test_curve_and_speed(self):
     self.assertEqual(self.tick(curvature=.006)[-1],0.);self.cs.vEgo=25.;self.assertEqual(self.tick()[-1],0.)
+  def test_confirmed_middle_bend_at_recorded_speed_recovers_in_both_directions(self):
+    self.cs.vEgo = 67.4/3.6
+    self.assertEqual(self.tick(curvature=.0012)[-1], 0.)
+    self.assertLess(self.tick(curvature=.0012, middle_lane=True)[-1], 0.)
+    self.md.laneLines[1].y += .4
+    self.md.laneLines[2].y += .4
+    self.assertGreater(self.tick(curvature=.0012, middle_lane=True)[-1], 0.)
+    self.assertEqual(self.tick(curvature=.0012, middle_lane=False)[-1], 0.)
   def test_left_margin(self):
     self.path[:,1]=-.5;self.assertEqual(self.tick()[-1],0.)
   def test_disabled(self):
