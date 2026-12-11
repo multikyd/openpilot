@@ -297,9 +297,24 @@ class Controls:
     self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
     lat_delay = self.sm["lateralDelay"].lateralDelay + effective_lat_smoothing
     actuators.curvature = float(self.desired_curvature)
+    angle_options = {}
+    if isinstance(self.LaC, LatControlAngle) and self.CP.brand == 'hyundai':
+      # KYD: Limit straight stop/resume shaping to normal Hyundai model steering.
+      lead = self.sm['radarState'].leadOne
+      stopping = CC.longActive and (long_plan.shouldStop or
+                                    (lead.present and 0. < lead.dRel < 15. and long_plan.aTarget < -.25 and CS.aEgo < -.2))
+      angle_options['straight_stop_context'] = (
+        model_v2, self.sm.logMonoTime['modelV2']*1e-9, position_now,
+        driving_gear and CS.latEnabled and not (self.lanefull_mode_enabled or self.sm.valid['lateralManeuverPlan'] or
+                                              CS.leftBlinker or CS.rightBlinker or CS.steeringPressed or CS.gasPressed or
+                                              CS.brakePressed or CS.steerFaultTemporary or CS.steerFaultPermanent) and
+        self.sm.all_checks(['modelV2', 'carState']) and
+        0. <= position_now-self.sm.logMonoTime['carState']*1e-9 <= .1,
+        stopping,
+      )
     steer, lateral_output, lac_log = self.LaC.update(CC.latActive, CS, self.VM, lp,
                                                      self.steer_limited_by_safety, self.desired_curvature,
-                                                     curvature_limited, lat_delay)
+                                                     curvature_limited, lat_delay, **angle_options)
     actuators.torque = float(steer)
     if self.CP.steerControlType == car.CarParams.SteerControlType.curvature:
       actuators.curvature = float(lateral_output)
