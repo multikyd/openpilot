@@ -148,12 +148,53 @@ class SignalFollowAssist:
     self.confirm_time = 0.0
     self.last_distance = None
     self.reason = 'inactive'
+    self._reset_queue()
 
-  def update(self, signal, now, dt, v_ego, lead, active, override=False):
+  def _reset_queue(self):
+    self.queue_track = self.queue_stamp = None
+    self.queue_time = 0.
+
+  def _stopped_queue(self, signal, now, speed, lead, other, stamp):
+    # KYD: only remove the optional red-light headway behind a stable in-path car.
+    # Signal coordinates are a coarse exclusion gate, never a stop-line estimate.
+    if (stamp is None or other is None or not 0. <= now-stamp <= .2 or speed > 8.33 or
+        not lead.radar or lead.radarTrackId < 0 or not .95 <= lead.modelProb <= 1. or
+        not abs(lead.dPath) <= .7 or not abs(lead.vLead) <= .3 or abs(lead.vRel+speed) > .8 or
+        not 3. < lead.dRel <= 30. or abs(lead.aLeadK) > .8):
+      self._reset_queue()
+      return False
+
+    if other.present:
+      duplicate = (other.radar and other.radarTrackId == lead.radarTrackId and
+                   abs(other.dRel-lead.dRel) < .5 and abs(other.vRel-lead.vRel) < .3)
+      if not duplicate and not other.dRel >= lead.dRel+5.:
+        self._reset_queue()
+        return False
+
+    gps = signal['gps']
+    north, east = _offset(float(gps['lat']), float(gps['lon']), float(signal['lat']), float(signal['lon']))
+    heading = math.radians(float(gps['bearing']))
+    ahead = north*math.cos(heading) + east*math.sin(heading)
+    reported = float(signal['distance']) - speed*(now-float(signal['ts']))
+    if min(ahead, reported) < lead.dRel + 10. + float(gps['accuracy']):
+      self._reset_queue()
+      return False
+
+    elapsed = stamp-self.queue_stamp if self.queue_stamp is not None else 0.
+    if (lead.radarTrackId != self.queue_track or not 0. <= elapsed <= .2 or
+        self.last_distance is None or abs(lead.dRel-self.last_distance-lead.vRel*elapsed) > .5):
+      self.queue_time = 0.
+    else:
+      self.queue_time += elapsed
+    self.queue_track, self.queue_stamp = lead.radarTrackId, stamp
+    return self.queue_time >= .5
+
+  def update(self, signal, now, dt, v_ego, lead, active, override=False, *, other=None, radar_stamp=None):
     if not self.enabled or not active or override or not 2.0 < v_ego < 22.2:
       self.strength = self.gap_extra = self.confirm_time = 0.0
       self.last_distance = None
       self.reason = 'inactive'
+      self._reset_queue()
       return
     valid, self.reason = red_approach(signal, now, v_ego)
     try:
@@ -161,10 +202,14 @@ class SignalFollowAssist:
         math.isfinite(float(x)) for x in (lead.dRel, lead.vRel, lead.aLeadK, lead.vLead)) and 0 < lead.dRel < min(100.0, max(30.0, v_ego * 4.5))
       if lead_valid and self.last_distance is not None and abs(lead.dRel - self.last_distance) > max(3.0, v_ego * .3):
         lead_valid = False
-      self.last_distance = float(lead.dRel) if lead.present else None
     except (AttributeError, TypeError, ValueError):
       lead_valid = False
-      self.last_distance = None
+    if valid and lead_valid:
+      queued = self._stopped_queue(signal, now, v_ego, lead, other, radar_stamp)
+    else:
+      self._reset_queue()
+      queued = False
+    self.last_distance = float(lead.dRel) if lead_valid else None
     self.confirm_time = min(1.0, self.confirm_time + dt) if valid else 0.0
     # A verified red signal can suppress acceleration without a lead.
     target = 1.0 if self.confirm_time >= .3 else 0.0
@@ -172,9 +217,13 @@ class SignalFollowAssist:
     slowing = lead_valid and (lead.aLeadK < -.4 or lead.vRel < -.5 or lead.vLead < 2.0)
     # Extra distance is v_ego * gap_extra, vanishing near standstill.
     fade = max(0.0, min(1.0, (v_ego - 2.0) / 2.0))
-    gap_target = .25 * self.strength * fade if valid and slowing else 0.0
-    self.gap_extra += max(-.1 * dt, min(.075 * dt, gap_target - self.gap_extra))
-    self.reason = ('active_follow' if slowing else 'active_coast') if target else self.reason
+    gap_target = .25 * self.strength * fade if valid and slowing and not queued else 0.0
+    release_rate = .20 if queued else .10
+    self.gap_extra += max(-release_rate * dt, min(.075 * dt, gap_target - self.gap_extra))
+    if target:
+      self.reason = 'active_follow' if slowing else 'active_coast'
+      if queued:
+        self.reason = 'active_queue'
 
   def cruise_accel(self, normal_max):
     return min(normal_max, normal_max * (1.0 - self.strength) + min(normal_max, 0.0) * self.strength)

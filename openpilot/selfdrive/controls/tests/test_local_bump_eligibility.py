@@ -42,7 +42,7 @@ class TestLocalBumpEligibility(unittest.TestCase):
       m.finish_pass(r,1.,0,100,r['target'],False,True,200.+i*100.)
       applied=m.tick(100.,30.,nav_distance=40.)
       self.assertEqual(applied['target'],r['target'])
-      self.assertEqual(r['target'],min(40,30+5*((i+1)//3)))
+      self.assertEqual(r['target'],min(40,30+5*((i+1)//2)))
 
   def test_manual_cap_and_rough_pass_still_reduce_target(self):
     m=self.make(cap=20);r=m.records[0];r['target']=20

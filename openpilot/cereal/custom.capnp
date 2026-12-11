@@ -57,6 +57,8 @@ struct KisaNavigation @0x81c2f05a394cf4af {
   bumpSpeedCap @43 :Float32; # continuous bump speed ceiling in km/h
   bumpControlDistance @44 :Float32; # distance in meters for the selected cap
   bumpControlTarget @45 :Float32; # crossing speed in km/h for the selected cap
+  sectionAverageKph @46 :Float32; # KYD: observed average, independent of the speed target
+  sectionAverageValid @47 :Bool;
 }
 
 struct SignalDisplay {

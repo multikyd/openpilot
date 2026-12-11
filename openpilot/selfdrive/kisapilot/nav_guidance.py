@@ -16,9 +16,11 @@ from openpilot.selfdrive.kisapilot.bump_approach import BumpApproach
 from openpilot.selfdrive.kisapilot.bump_learning import BumpMemory, BumpPassage
 from openpilot.selfdrive.kisapilot.manual_stop_line import ManualStopLineMemory
 from openpilot.selfdrive.kisapilot.nav_clock import sync_navigation_clock
+from openpilot.selfdrive.kisapilot.nav_source import fresh_section_average
 from openpilot.selfdrive.kisapilot.signal_memory import SignalMemory, GREEN, blank as blank_signal
 from openpilot.selfdrive.kisapilot.tbt_blinker import TbtBlinker
 from openpilot.selfdrive.kisapilot.turn_progress import TurnProgress
+from openpilot.selfdrive.kisapilot.turn_speed import TurnSpeed, lane_numbers, turn_factor, turn_target
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai.values import Buttons
@@ -127,6 +129,7 @@ class NavigationGuidance:
     self.goalPosX = self.goalPosY = 0.0
     self.szGoalName = ""
     self.navigation_packet_stamp = None
+    self.section_average = None
 
   def _initialize_position_tracking(self):
     self.vpPosPointLat = self.vpPosPointLon = self.vpPosPointLatNavi = self.vpPosPointLonNavi = 0.0
@@ -150,6 +153,7 @@ class NavigationGuidance:
     self.left_sec = self.max_left_sec = self.distance_countdown_seconds = 100
     self.sdi_inform = self.atc_paused = self.gas_pressed_state = self.res_speed_override = False
     self.turn_progress = TurnProgress()
+    self.turn_speed = TurnSpeed()
     self.atc_activate_count = self.gas_override_speed = self.cruise_button_last = 0
     self.desired_speed_vcruise = self.desired_speed_vcruise_prev = 0
     self.source_last = "none"
@@ -167,7 +171,8 @@ class NavigationGuidance:
     self.turnSpeedControlMode= self.params.get("CurveSpeedSourceMode")
     self.mapTurnSpeedFactor= self.params.get("MapCurveTargetPct") * 0.01
 
-    self.autoTurnControlSpeedTurn = self.params.get("NavTurnTargetKph")
+    factor = self.params.get("NavTurnSpeedFactor", return_default=True)
+    self.turn_speed_factor = turn_factor(factor)
     self.autoTurnMapChange = self.params.get("NavTurnMapDisplay")
     self.autoTurnControl = self.params.get("NavTurnAssistMode")
     self.autoTurnControlTurnEnd = self.params.get("NavTurnArrivalMarginSec")
@@ -367,6 +372,7 @@ class NavigationGuidance:
         self.xDistToTurn = 0
       self.xTurnInfo = self.xTurnInfoNext = -1
       self.xDistToTurnNext = 0
+      self.turn_speed.reset()
 
   def _live_plus_bump(self, now, v_ego):
     # The secondary navigation notice must be independent of the main camera.
@@ -539,7 +545,17 @@ class NavigationGuidance:
     side = "left" if instruction in (1, 3) else "right"
 
     if approaching_turn:
-      target = self.autoTurnControlSpeedTurn
+      # KYD: the second maneuver has its own direction, but no verified lane geometry yet.
+      code = self.nTBTTurnType if check_steer else self.nTBTTurnTypeNext
+      if instruction == 5:
+        target = 20. * self.turn_speed_factor
+      elif check_steer:
+        now = time.monotonic()
+        target = self.turn_speed.update(sm, now, code, distance, v_ego_kph/3.6, self.turn_speed_factor,
+                                        self.nTBTNextRoadWidth, self.nRoadLimitSpeed,
+                                        0. <= now-self.tbt_blinker_stamp < 2.5)
+      else:
+        target = turn_target(code, self.turn_speed_factor)
       trigger_distance = turn_window if instruction == 5 else fork_window
       label = "straight" if instruction == 5 else f"turn {side}"
     elif approaching_fork:
@@ -551,7 +567,11 @@ class NavigationGuidance:
     else:
       target, trigger_distance, label = 0, 1000, "none"
 
-    if approaching_turn or approaching_fork:
+    if instruction in (1, 2, 5):
+      # KYD: use a fixed approach margin so lowering the factor never raises the approach cap.
+      reference = {1: 30., 2: 25., 5: 20.}[instruction]
+      settle_distance = (self.autoTurnControlTurnEnd + 2.) * reference / 3.6
+    elif approaching_fork:
       settle_distance = self.autoTurnControlTurnEnd * target / 3.6
     else:
       settle_distance = 5 if instruction in (7, 8) else 0
@@ -578,7 +598,8 @@ class NavigationGuidance:
 
     cap = 250
     if target > 0 and distance > 0:
-      cap = min(cap, self.calculate_current_speed(distance - settle_distance, target, 2., self.autoNaviSpeedDecelRate))
+      cap = self.calculate_current_speed(distance - settle_distance, target, 0. if approaching_turn else 2.,
+                                         self.autoNaviSpeedDecelRate)
     return cap, label, target, settle_distance
 
   def _track_turn_window(self, within_window):
@@ -744,6 +765,23 @@ class NavigationGuidance:
       self.left_sec = next_second
     return camera_seconds, turn_seconds
 
+  def _write_section_average(self, nav, now):
+    # KYD: The app average is telemetry only. Never reuse it after passing the end.
+    average = fresh_section_average(self.section_average, now)
+    active = nav.naviSource == "naver-map" and self.guidance_level > 1 and self.xSpdType == 4 and self.xSpdDist > 0
+    nav.sectionAverageValid = active and average is not None
+    nav.sectionAverageKph = average if nav.sectionAverageValid else 0.
+
+  def _apply_speed_overrides(self, desired_speed, source, sdi_speed, sdi_source):
+    # KYD: Stored pedal and RES targets must respect the active camera, section or bump.
+    if self.gas_override_speed > desired_speed:
+      desired_speed, source = self.gas_override_speed, "gas"
+    elif source == "road" and self.desired_speed_vcruise > desired_speed:
+      desired_speed, source = self.desired_speed_vcruise, "road++"
+    if sdi_speed < desired_speed:
+      return sdi_speed, sdi_source
+    return desired_speed, source
+
   def update_navi(self, remote_ip, sm, pm, vturn_speed, coords, distances, route_speed, gps_service):
 
     limit_speed = 200
@@ -821,7 +859,7 @@ class NavigationGuidance:
                            not (self.xTurnInfo >= 0 and -10 < self.xDistToTurn < 80) and
                            not (self.xSpdType not in [-1, 22] and 0 < self.xSpdDist < 150))
       override_eligible = (pedal_context and sm['carControl'].enabled and not CS.brakePressed and
-                           self.nRoadLimitSpeed > self.autoNaviSpeedBumpSpeed)
+                           self.nRoadLimitSpeed > 0)
       self.bump_display = self.bump_memory.tick(bump_now, v_ego_kph, nav_bump, manual, eligible,
                                                CS.gasPressed, override_eligible, CS.brakePressed,
                                                self.nRoadLimitSpeed, self.bump_passage.candidate is not None,
@@ -1051,17 +1089,7 @@ class NavigationGuidance:
       if self.res_speed_override and self.desired_speed_vcruise != 0:
         self.desired_speed_vcruise = CS.vCruiseCluster
 
-      if desired_speed < self.gas_override_speed:
-        source = "gas"
-        desired_speed = self.gas_override_speed
-      elif source == "road" and desired_speed < self.desired_speed_vcruise:
-        source = "road++"
-        desired_speed = self.desired_speed_vcruise
-
-      # Road-limit override must still respect a camera/section/bump target.
-      if source == "road++" and sdi_speed < desired_speed:
-        desired_speed = sdi_speed
-        source = sdi_source
+      desired_speed, source = self._apply_speed_overrides(desired_speed, source, sdi_speed, sdi_source)
 
       self.debugText += f"route={route_speed:.1f}"#f"desired={desired_speed:.1f},{source},g={self.gas_override_speed:.0f}"
 
@@ -1094,6 +1122,7 @@ class NavigationGuidance:
     navigation_stamp = getattr(self, 'navigation_packet_stamp', None)
     msg.kisaNavigation.naviConnected = navigation_stamp is not None and 0. <= time.monotonic()-navigation_stamp < 3.
     msg.kisaNavigation.naviSource = getattr(self, "navi_source", "") if msg.kisaNavigation.naviConnected else ""
+    self._write_section_average(msg.kisaNavigation, tbt_now)
     msg.kisaNavigation.nRoadLimitSpeed = int(self.nRoadLimitSpeed)
     msg.kisaNavigation.roadLimitSpeedRaw = int(self.road_limit_raw)
     limit_stamp = self.road_limit_stamp
@@ -1169,6 +1198,7 @@ class NavigationGuidance:
     def text_or_default(value):
       return "" if value is None else str(value)
 
+    self.section_average = payload.get("_section_average")
     self.navigation_packet_stamp = now
     self.active_sdi_count = self.active_sdi_count_max
     encoded_limit = int(payload.get("nRoadLimitSpeed", 20))
@@ -1203,6 +1233,7 @@ class NavigationGuidance:
 
     from openpilot.selfdrive.kisapilot.signal_follow import lane_guidance
     self.signal_lane_points = lane_guidance(payload)
+    self.turn_speed.lanes, self.turn_speed.current = lane_numbers(payload)
     self.vpPosPointLatNavi = float(payload.get("vpPosPointLat", 0.0))
     self.vpPosPointLonNavi = float(payload.get("vpPosPointLon", 0.0))
     if self.vpPosPointLatNavi != 0.0:
@@ -1236,9 +1267,11 @@ class NavigationGuidance:
 
   def select_source(self, source):
     """Clear guidance tied to the previous app when the selected source changes."""
+    self.turn_speed.reset()
     self.navi_source = source if source in ("tmap", "naver-map") else ""
     self.navi_highway_stamp = None
     self.navigation_packet_stamp = None
+    self.section_average = None
     self.active_count = self.active_sdi_count = 0
     self.nSdiType = self.nSdiPlusType = self.nSdiBlockType = self.nSdiPlusBlockType = -1
     self.nSdiDist = self.nSdiPlusDist = self.nSdiBlockDist = self.nSdiPlusBlockDist = 0

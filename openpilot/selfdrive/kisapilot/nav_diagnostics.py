@@ -3,6 +3,7 @@
 import math
 
 from openpilot.selfdrive.kisapilot.nav_signal_input import SIGNAL_MOVEMENTS, movement_phase
+from openpilot.selfdrive.kisapilot.nav_source import fresh_section_average
 
 
 def finite_number(value, minimum=None, maximum=None, *, integer=False):
@@ -108,6 +109,9 @@ def debug_record(kind, packet, timestamp, now, normalize_guidance, read_route, d
     rows = [("Keys", ", ".join(list(packet)[:10]) if isinstance(packet, dict) else "")]
   elif kind == "rgdata":
     severity, rows, speed = _road_panel(normalize_guidance(payload, packet.get("raw_rgdata")), describe_notice)
+    average = fresh_section_average(payload.get("_section_average"), now())
+    if average is not None:
+      rows.append(("Section average", f"{average:.1f} km/h"))
   elif kind in ("sinf", "ssinf"):
     is_legacy = kind == "sinf"
     title = "Traffic light" if is_legacy else "Traffic light detail"

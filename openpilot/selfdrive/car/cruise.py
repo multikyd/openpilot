@@ -309,8 +309,10 @@ class VCruiseHelper:
   def _step_kyd_speed(self, speed, button):
     unit_scale = 1.0 if self._metric_buttons else CV.MPH_TO_KPH
     if button == ButtonType.accelCruise:
-      step = self._button_step * unit_scale
-      return math.ceil((speed + 0.01) / step) * step
+      # KYD: Half steps only for short physical RES taps at low set speeds.
+      if self._metric_buttons and self._button_step == 10 and 30 <= speed < 50:
+        return min(50., speed + 5.)
+      return speed + self._button_step * unit_scale
     if button == ButtonType.decelCruise:
       step = (self._extended_step if self._set_button_policy in (1, 2, 3) else self._button_step) * unit_scale
       return math.floor((speed - 0.01) / step) * step
@@ -343,7 +345,12 @@ class VCruiseHelper:
 
   def _dispatch_kyd_switch(self, car_state, control, target):
     button_speed, button, held = self._read_kyd_switch(car_state.buttonEvents, target)
+    manual_res = self._metric_buttons and button == ButtonType.accelCruise and not held
+    previous_target = target
     target, button, held = self._take_nav_command(target, button, held)
+    if manual_res and target != previous_target:
+      # KYD: A simultaneous navigation speed command supersedes the tap.
+      button_speed = target
     if button in (ButtonType.accelCruise, ButtonType.decelCruise):
       self._paddle_slowdown = False
       self._resume_inhibit_ticks = 0
@@ -352,7 +359,7 @@ class VCruiseHelper:
     if held:
       target = self._handle_kyd_hold(button, target, button_speed)
     else:
-      target = self._handle_kyd_tap(car_state, control, button, target, button_speed)
+      target = self._handle_kyd_tap(car_state, control, button, target, button_speed, manual_res)
 
     if self._paddle_policy > 0 and button in (ButtonType.paddleLeft, ButtonType.paddleRight):
       if self._paddle_policy == 3:
@@ -365,15 +372,19 @@ class VCruiseHelper:
       self._queue_cruise_request(1)
     return target
 
-  def _handle_kyd_tap(self, car_state, control, button, target, button_speed):
+  def _handle_kyd_tap(self, car_state, control, button, target, button_speed, manual_res):
     if button == ButtonType.accelCruise:
       self._steering_assist_requested = True
       self._block_speed_raise = False
       if self._brake_hold_stage > 0:
         self._brake_hold_stage = 0
       elif control.enabled and not (self._resume_pending or car_state.cruiseState.standstill or self._traffic_speed_assist):
-        step = self._button_step * (1.0 if self._metric_buttons else CV.MPH_TO_KPH)
-        target += self._limit_offset_kph if self._limit_offset_kph > 0 else step
+        if manual_res:
+          target = button_speed
+        else:
+          # Keep navigation GO and imperial controls on their original increment.
+          step = self._button_step * (1.0 if self._metric_buttons else CV.MPH_TO_KPH)
+          target += self._limit_offset_kph if self._limit_offset_kph > 0 else step
       self._traffic_speed_assist = False
     elif button == ButtonType.decelCruise:
       target = self._apply_kyd_set(car_state, control, target, button_speed)

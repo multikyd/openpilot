@@ -26,6 +26,14 @@ class FakeProcess:
 
 
 class VehicleModelTest(unittest.TestCase):
+  def test_small_model_preserves_distant_lead_detail_and_clamps_to_camera(self):
+    roi = (628, 372, 44, 39)
+    self.assertEqual(model.vehicle_crop(1344, 760, roi, 160), (562, 303, 176, 176))
+    self.assertEqual(model.vehicle_crop(1344, 760, (1300, 721, 44, 39), 160), (1168, 584, 176, 176))
+    self.assertEqual(model.vehicle_crop(1344, 760, (0, 0, 200, 170), 160), (0, 0, 470, 374))
+    for size in (320, 640):
+      self.assertEqual(model.vehicle_crop(1344, 760, roi, size), (0, 0, 1344, 760))
+
   def helper(self):
     with patch.dict('os.environ', {'LEAD_BRAKE_MODEL': '0'}):
       helper = model.BrakeVehicleModel()

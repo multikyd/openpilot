@@ -15,6 +15,42 @@ PACKET_FIELDS = frozenset((
 ))
 
 
+def naver_section_average(packet, info):
+  # KYD: Match the active section selected by NaverBridge, not a future end marker.
+  if packet.get("source") != "naver-map" or packet.get("simulation") or info.get("nSdiBlockType") not in (2, 3):
+    return None
+  limit, distance = info.get("nSdiBlockSpeed"), info.get("nSdiBlockDist")
+  if type(limit) is not int or not 0 < limit <= 300 or type(distance) is not int or not 0 < distance <= 1_000_000:
+    return None
+  raw = packet.get("raw_naver")
+  rows = raw.get("safety") if isinstance(raw, dict) else None
+  if not isinstance(rows, list):
+    return None
+  match = None
+  for row in rows:
+    if not isinstance(row, dict) or row.get("type") != 4 or row.get("limit") != limit:
+      continue
+    section = row.get("section")
+    if not isinstance(section, dict):
+      continue
+    remaining = section.get("remaining_m")
+    if type(remaining) not in (int, float) or not 0 < remaining <= 1_000_000 or max(1, int(remaining + .5)) != distance:
+      continue
+    average = section.get("average_kph")
+    if (match is not None or section.get("average_valid") is not True or
+        type(average) not in (int, float) or not 0 <= average <= 300):
+      return None
+    match = float(average)
+  return match
+
+
+def fresh_section_average(sample, now):
+  if not isinstance(sample, tuple) or len(sample) != 2:
+    return None
+  stamp, average = sample
+  return average if 0 <= now-stamp < 2.5 else None
+
+
 def valid_position(value):
   if not isinstance(value, dict):
     return False
@@ -112,6 +148,10 @@ class NaviSourceMux:
           if not valid_position(value):
             continue
           session.position_at = now
+          # Stamp before caching so a source switch cannot refresh an old observation.
+          average = naver_section_average(payload, value)
+          if average is not None:
+            value = dict(value, _section_average=(now, average))
         packet = {**metadata, kind: value}
         session.guidance[kind] = (now, packet)
         outgoing[kind] = packet

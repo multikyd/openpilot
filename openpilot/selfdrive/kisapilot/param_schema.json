@@ -835,8 +835,8 @@
     "decimal_places": 0,
     "value_type": "INT",
     "description": {
-      "ko": "크루즈 속도 버튼의 기본 증감 폭입니다. 미터법에서는 km/h 단위이며, 비미터법에서는 버튼 계산에서 mph에 맞춰 환산합니다. 길게 누름·확장 동작은 CruiseSpeedUnit과 버튼 모드도 함께 사용합니다.",
-      "en": "Basic cruise-speed button increment. In metric mode the unit is km/h; nonmetric button calculations convert for mph. Long-press/extended behavior also uses CruiseButtonExtendedStep and the button mode."
+      "ko": "RES+를 짧게 누를 때의 증속 단위입니다. 10km/h로 설정하면 설정속도 30km/h 이상 50km/h 미만에서는 5km/h씩 최대 50km/h까지 올립니다. 50km/h부터는 다시 10km/h씩 올립니다. 길게 누르기와 SET 동작은 별도로 처리합니다.",
+      "en": "Short RES+ increment in km/h or mph. With a 10 km/h step, set speeds from 30 to below 50 km/h increase by 5 km/h up to 50. Long presses and SET are handled separately."
     }
   },
   {
@@ -1419,8 +1419,8 @@
     "step": 5,
     "decimal_places": 0,
     "description": {
-      "ko": "기본 방지턱 속도보다 학습으로 높일 수 있는 최대 증가량입니다(단위 km/h). 0은 기본 속도 초과 증속을 막습니다. 부드러운 통과 3회 또는 조건을 만족한 독립적인 페달 개입 3회 이상을 확인하며, 위치별 수동 상한과 학습 속도 상한 40km/h도 적용합니다.",
-      "en": "Maximum learned increase above the base bump speed, in km/h. Zero prevents increases above the base. Requires three smooth passes or at least three eligible independent accelerator overrides; the local manual cap and 40 km/h learned-speed ceiling also apply."
+      "ko": "기본 방지턱 속도보다 학습으로 높일 수 있는 최대 증가량(km/h)입니다. 0이면 기본 속도를 초과하지 않습니다. 자동으로 2회 연속 부드럽게 통과하거나 통과 전 가속 조건을 2회 충족하면 목표를 높입니다. 브레이크로 낮춘 상한은 가속 학습으로만 다시 높이며 최대 학습 속도는 40km/h입니다.",
+      "en": "Maximum learned increase above the base bump speed in km/h. Zero prevents increases above the base. Two consecutive smooth automatic crossings or two qualifying accelerator approaches can raise the target. Only accelerator feedback can raise a brake-set cap. The maximum learned speed is 40 km/h."
     }
   },
   {
@@ -1567,18 +1567,18 @@
   {
     "group": "Curv/Safety/Nav",
     "title": {
-      "ko": "자동 회전 목표 속도",
-      "en": "Auto Turn Speed"
+      "ko": "자동 회전 속도 배율",
+      "en": "Turn Speed Factor"
     },
-    "param": "NavTurnTargetKph",
+    "param": "NavTurnSpeedFactor",
     "min_value": 0,
-    "max_value": 100,
-    "step": 5,
-    "decimal_places": 0,
-    "value_type": "INT",
+    "max_value": 1.2,
+    "step": 0.05,
+    "decimal_places": 2,
+    "value_type": "FLOAT",
     "description": {
-      "ko": "TBT 좌·우회전의 기본 목표 속도입니다(단위 km/h). 유효한 회전 진행각이 약 45도 이상이고 커브 조건이 허용하면 해당 회전의 TBT 속도 제한을 최대 9km/h까지 점진 완화합니다. 원래 설정 속도·다음 회전·앞차·신호·단속 등 다른 제한은 유지합니다. AutoTurnControl의 속도 제어 모드에서 사용합니다.",
-      "en": "Base TBT left/right-turn target speed in km/h. After about 45 degrees of estimated heading change, eligible curve conditions allow progressive relaxation of this turn cap by up to 9 km/h. The original set speed, next turn, leads, signals and enforcement constraints remain. Used in NavTurnAssistMode speed-control modes."
+      "ko": "1.00배가 기준이며 0.90배는 10% 낮게, 1.10배는 10% 높게 계산합니다. 좌회전 30, 우회전 25km/h를 기준으로 차로 수, 도로 폭, 끝차로 여부와 회전 각도에 따라 조정합니다. 회전교차로는 20km/h가 기준입니다. 곡률과 도로 제한속도 등으로 실제 목표는 더 낮을 수 있습니다. 0은 회전 속도 제어를 끄며 0 초과 0.80 미만은 0.80배로 적용합니다.",
+      "en": "1.00 is neutral. 0.90 lowers the target by 10% and 1.10 raises it by 10%. Left and right turns start at 30 and 25 km/h, adjusted for lane count, width, lane position and turn severity. Roundabouts start at 20 km/h. Curvature and road limits can reduce the result. Zero disables turn speed control. Positive values below 0.80 use 0.80."
     }
   },
   {

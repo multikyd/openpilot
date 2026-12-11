@@ -237,8 +237,21 @@ class KisaLongitudinalPolicy:
     active = bool(sm.alive['carControl'] and sm.alive['radarState'] and sm.alive['kisaNavigation'] and
                   sm['carControl'].longActive and self.trafficLightDetectMode > 0)
     override = cs.gasPressed or cs.brakePressed or cs.leftBlinker or cs.rightBlinker or self.desireState > .1
-    self.signal_follow.update(self._signal_snapshot, now, DT_MDL, cs.vEgo,
-                              sm['radarState'].leadOne, active, override)
+    # KYD: leave explicit stops and holds in charge. Only a moving lead-follow
+    # approach with fresh observations may shed the additional signal gap.
+    radar = sm['radarState']
+    path = sm['modelV2'].position.x
+    # A model stop substantially before the normal following gap can be a nearer stop line.
+    queue_allowed = (active and self.xState == XState.lead and not cs.standstill and
+                     not self.soft_hold_active and not self.navigation_hold_stop and self.user_stop_distance < 0. and
+                     not cs.steeringPressed and abs(cs.steeringAngleDeg) < 20. and
+                     len(path) >= 32 and np.isfinite(path[-1]) and path[-1] > 0. and
+                     radar.leadOne.dRel-path[-1] <= min(5., self.stop_distance+1.5) and
+                     sm.all_checks(['carState', 'radarState', 'modelV2', 'carControl']) and
+                     0. <= now-sm.logMonoTime['carState']*1e-9 <= .15 and
+                     0. <= now-sm.logMonoTime['modelV2']*1e-9 <= .2)
+    self.signal_follow.update(self._signal_snapshot, now, DT_MDL, cs.vEgo, radar.leadOne, active, override,
+                              other=radar.leadTwo, radar_stamp=sm.logMonoTime['radarState']*1e-9 if queue_allowed else None)
     is_active = self.signal_follow.strength > 0 or self.signal_follow.gap_extra > 0
     signal_seen = bool(self._signal_snapshot) and active
     if ((is_active or signal_seen) and now - self._signal_log_time >= 1.0) or (self._signal_was_active and not is_active):

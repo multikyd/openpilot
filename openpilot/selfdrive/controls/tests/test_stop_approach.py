@@ -119,11 +119,8 @@ class TestMpcIntegration(unittest.TestCase):
     from unittest.mock import MagicMock
     path=Path(__file__).parents[1]/'lib/longitudinal_mpc_lib/long_mpc.py'
     tree=ast.parse(path.read_text(encoding='utf8'));cls=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='LongitudinalMpc')
-    update=next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=='update')
-    start=next(i for i,n in enumerate(update.body) if isinstance(n,ast.Assign) and isinstance(n.targets[0],ast.Name) and n.targets[0].id=='approach_bias')
-    end=next(i for i,n in enumerate(update.body[start:],start) if isinstance(n,ast.Assign) and
-             isinstance(n.targets[0],ast.Subscript) and ast.unparse(n.targets[0])=='self.yref[:, 1]')
-    block=compile(ast.Module(body=update.body[start:end],type_ignores=[]),'actual_stop_approach_integration','exec')
+    update=next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=='_update_soft_stop_reference')
+    block=compile(ast.Module(body=update.body,type_ignores=[]),'actual_stop_approach_integration','exec')
     helper=MagicMock();helper.update.return_value=.5;helper.same_lead.return_value=False
     planner=NS(stop_approach=helper,yref=np.zeros((4,6)),v_solution=np.full(4,5.),desired_distance=10.,turn_loss_limit=None,
                max_a=1.,_stop_approach_active=False,params=np.ones((4,8)))
@@ -131,7 +128,7 @@ class TestMpcIntegration(unittest.TestCase):
              stop_distance=3.6,radar_stamp=10.,observation_time=10.,allow_stop_approach=True,mode='acc',reset_state=False,
              driving_policy=NS(xState=0,signal_follow=NS(strength=0.),signal_stop_approach=NS(accel_cap=None)),
              XState=NS(e2eStop=1,e2eStopped=2,e2ePrepare=3),cutin_accel_limit=None,jam_accel=1.,
-             lead_xv_0=np.column_stack([np.arange(4),np.full(4,5.)]),lead_0_obstacle=np.full(4,20.),
+             lead_speed_trajectory=np.full(4,5.),lead_0_obstacle=np.full(4,20.),
              lead_1_obstacle=np.full(4,100.),cruise_obstacle=np.full(4,50.),x2=np.full(4,1000.),N=3,cloudlog=MagicMock(),
              stop_approach_reference=m.stop_approach_reference)
     exec(block,env)
@@ -337,11 +334,15 @@ class TestTerminalStopRelease(unittest.TestCase):
               isinstance(n.func.value,ast.Attribute) and n.func.value.attr=='terminal_stop_release')
     expression=next(k.value for k in call.keywords if k.arg=='enabled')
     code=compile(ast.Expression(body=expression),'actual_terminal_stop_gate','eval')
+    gate=next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name=='_stop_assist_allowed')
+    scope={}
+    exec(compile(ast.Module(body=[gate],type_ignores=[]),'actual_stop_assist','exec'),scope)
     controller=NS(CP=NS(brand='hyundai'),long_control_state='pid')
+    controller._stop_assist_allowed=scope['_stop_assist_allowed'].__get__(controller)
     plan=NS(fcw=False,xState=0,longitudinalPlanSource='lead0')
     cs=NS(gasPressed=False,brakePressed=False,steeringPressed=False,leftBlinker=False,rightBlinker=False)
     env=dict(self=controller,CS=cs,long_plan=plan,LongCtrlState=NS(pid='pid'),
-             terminal_stop_ready=True,active=True,soft_hold_active=False)
+             terminal_stop_ready=True,active=True,holding=False)
     self.assertTrue(eval(code,env))
     for obj,key,value in [(controller.CP,'brand','toyota'),(controller,'long_control_state','stopping'),
                           (plan,'fcw',True),(plan,'xState',1),(plan,'longitudinalPlanSource','cruise'),
@@ -350,7 +351,7 @@ class TestTerminalStopRelease(unittest.TestCase):
       old=getattr(obj,key);setattr(obj,key,value)
       self.assertFalse(eval(code,env),key)
       setattr(obj,key,old)
-    for key,value in (('terminal_stop_ready',False),('active',False),('soft_hold_active',True)):
+    for key,value in (('terminal_stop_ready',False),('active',False),('holding',True)):
       old=env[key];env[key]=value;self.assertFalse(eval(code,env),key);env[key]=old
 
 

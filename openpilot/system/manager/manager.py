@@ -108,6 +108,14 @@ def manager_init() -> None:
   build_metadata = get_build_metadata()
 
   params = Params()
+  # KYD: preserve an explicit opt-out before the old speed key is cleared.
+  if params.get("NavTurnSpeedFactor") is None:
+    try:
+      with open(params.get_param_path("NavTurnTargetKph"), "rb") as previous:
+        if previous.read().strip() == b"0":
+          params.put("NavTurnSpeedFactor", 0.0, block=True)
+    except FileNotFoundError:
+      pass
   params.clear_all(ParamKeyFlag.CLEAR_ON_MANAGER_START)
   params.clear_all(ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION)
   params.clear_all(ParamKeyFlag.CLEAR_ON_OFFROAD_TRANSITION)

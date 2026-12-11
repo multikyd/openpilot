@@ -386,6 +386,23 @@ class CenterLampTransitions:
     chroma = float(np.percentile(excess, 80))
     return np.array([raw, chroma, max(25., background)])
 
+  @staticmethod
+  def _center_strips(components, w, h):
+    # KYD: Some high-mounted LEDs have a small central gap. Join only one
+    # aligned pair of short segments, leaving the side detector unchanged.
+    parts = sorted(b for b in components if .30*w < b[0]+b[2]/2 < .70*w and
+                   .01*h < b[1]+b[3]/2 < .50*h and 3 <= b[2] < .07*w and b[2] >= 1.5*b[3])
+    if len(parts) != 2:
+      return components
+    (x, y, a, b), (u, v, c, d) = parts
+    width = u+c-x
+    if not (0 < u-x-a <= min(.04*w, a, c) and .07*w <= width < .18*w and
+            abs(y+b/2-v-d/2) <= max(1., .4*min(b, d)) and min(a, c) >= .6*max(a, c) and
+            abs(x+width/2-w/2) < .10*w):
+      return components
+    top = min(y, v)
+    return [box for box in components if box not in parts] + [(x, top, width, max(y+b, v+d)-top)]
+
   def update(self, rgb, now, components, body_box=None):
     if self.last_time is not None and (now <= self.last_time or now-self.last_time > .4):
       self.__init__()
@@ -394,6 +411,7 @@ class CenterLampTransitions:
       self.clear_candidate()
     h, w = rgb.shape[:2]
     background = float(np.median(rgb[:, :, 0]))
+    components = self._center_strips(components, w, h)
     expected = self.geometry
     body = None
     if body_box is not None and all(math.isfinite(v) for v in body_box):
@@ -503,12 +521,14 @@ class AdaptiveLamps:
     self._reset_relative()
 
   def _reset_relative(self):
+    self.reference_frames = 4
     self.history = deque(maxlen=40)
     self.raw_history = deque(maxlen=40)
     self.prev_geometry = None
     self.last_time = None
     self.last_valid_time = None
     self.confirmed_on = False
+    self.pair_missed = False
     self.count = 0
     self.off_count = 0
     self.baseline = None
@@ -537,6 +557,39 @@ class AdaptiveLamps:
       return Observation("UNKNOWN", "CENTER_LAMP_UNOBSERVED", relative.lamps, relative.gains)
     return relative
 
+  def _recover_side_reference(self, rgb, now, lamps):
+    # KYD: A dim tail lamp may first cross the component threshold when braking.
+    # Recheck both locations in the existing pre-onset crops, never a new target.
+    if len(self.center.history) < 3 or not 0 < now-self.center.last_time <= .2:
+      return
+    h, w = rgb.shape[:2]
+    boxes = np.array(lamps[:2]) / [w, h, w, h]
+    background = float(np.median(rgb[:, :, 0]))
+    current = np.array([self.center.stats(rgb, box, background) for box in boxes])
+    if np.min(current[:, 0]) < 155 or np.min(current[:, 1]) < 80:
+      return
+    history = []
+    for frame, bg in self.center.history:
+      fh, fw = frame.shape[:2]
+      if abs(fh/h-1) > .06 or abs(fw/w-1) > .06 or not .75*bg <= background <= 1.33*bg:
+        return
+      prior = np.array([self.center.stats(frame, box, bg) for box in boxes])
+      # Require dim red lenses on BOTH sides before the rise. A blank image,
+      # exposure change or a single flashing indicator is insufficient.
+      delta = current[:, :2] - prior[:, :2] * (background / max(25., bg))
+      if np.min(prior[:, 1]) < 15 or np.min(delta[:, 0]) < 45 or np.min(delta[:, 1]) < 45:
+        return
+      pair = np.rint(boxes * [fw, fh, fw, fh]).astype(int)
+      scores = lamp_scores(frame, pair)
+      if scores is None:
+        return
+      history.append((np.append(scores, 0.), np.append(lamp_intensities(frame, pair), 0.)))
+    for scores, raw in history:
+      self.history.append(scores)
+      self.raw_history.append(raw)
+    self.reference_frames = len(history)
+    self.baseline = np.median(self.history, axis=0)
+
   def _update_relative(self, rgb, now, components):
     if self.last_time is not None and (now <= self.last_time or now-self.last_time > .6):
       self._reset_relative()
@@ -548,8 +601,12 @@ class AdaptiveLamps:
     if not lamps:
       # Hide ON immediately, but preserve the same target's reference over a brief
       # missed observation. No old lamp locations are returned or drawn.
+      # KYD: Allow one missing pair during onset, but never publish that frame.
+      if self.confirmed_on or self.pair_missed or self.last_valid_time is None or now-self.last_valid_time > .2:
+        self.count = 0
+      self.pair_missed = self.count > 0
       self.confirmed_on = False
-      self.count = self.off_count = 0
+      self.off_count = 0
       return Observation(reason="NO_LAMP_PAIR")
     if any(tuple(lamps[:2]) == connected_lamp_ends(box, rgb.shape) for box in components):
       # A connected bar is also a normal tail light. Its endpoints are useful
@@ -560,6 +617,8 @@ class AdaptiveLamps:
     geometry = np.array([((x+bw/2)/w, (y+bh/2)/h) for x, y, bw, bh in lamps])
     if self.prev_geometry is not None and np.max(np.abs(geometry[:2]-self.prev_geometry[:2])) > .12:
       self._reset_relative()
+    if self.pair_missed and self.last_valid_time is not None and now-self.last_valid_time > .3:
+      self.count = 0
     self.prev_geometry = geometry
     self.last_time = self.last_valid_time = now
     scores = lamp_scores(rgb, lamps)
@@ -570,7 +629,9 @@ class AdaptiveLamps:
     sides = np.array([scores[0], scores[1], scores[2] if len(scores) > 2 else 0.])
     raw = lamp_intensities(rgb, lamps)
     raw = np.array([raw[0], raw[1], raw[2] if len(raw) > 2 else 0.])
-    if len(self.history) < 4:
+    if not self.history:
+      self._recover_side_reference(rgb, now, lamps)
+    if len(self.history) < self.reference_frames:
       self.history.append(sides)
       self.raw_history.append(raw)
       self.baseline = np.percentile(np.array(self.history), 15, axis=0)
@@ -591,6 +652,8 @@ class AdaptiveLamps:
                         (raw_edge[2] > .12 and np.min(raw_edge[:2]) > -.02))
     rise = rise and onset and emitted_rise
     self.count = self.count+1 if rise else 0
+    if self.count == 0 or self.count >= 3:
+      self.pair_missed = False
     if self.count >= 3:
       self.confirmed_on = True
     if self.confirmed_on:
@@ -599,6 +662,7 @@ class AdaptiveLamps:
       if self.off_count >= 3:
         self.confirmed_on = False
         self.reference_confirmed = True
+        self.reference_frames = 4
         self.history.clear()
         self.raw_history.clear()
       else:

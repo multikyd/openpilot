@@ -59,6 +59,10 @@ class BrakeLightOverlay:
     if self.brake_observation_active:
       self._publish_brake_observation()
 
+  @staticmethod
+  def _aligned(found, roi):
+    return abs(found[0]-roi[0]) <= roi[2]*.18 and abs(found[1]-roi[1]) <= roi[3]*.18
+
   def _publish_brake_observation(self, sample=None, observation=None):
     from openpilot.common.hardware import PC
     if PC:
@@ -176,6 +180,10 @@ class BrakeLightOverlay:
     if self.pending is not None and self.pending.done():
       epoch, captured, result_roi, result_step, observation, frame_id, duration, rgb, body = self.pending.result()
       self.pending = None
+      # KYD: Reject a shifted crop before it can publish or color the new lead.
+      if epoch == self.epoch and not self._aligned(result_roi, roi):
+        self.clear()
+        return
       if epoch == self.epoch and now-captured < .35:
         self.display = (captured, result_roi, result_step, observation, body)
         shown = self.latest_observation(now)
@@ -194,6 +202,11 @@ class BrakeLightOverlay:
                            vehicle_box=body,
                            display_only=True)
             self.last_log, self.last_event = event, now
+    if self.display is not None and not self._aligned(self.display[1], roi):
+      self.display = None
+      self.label_cache = None
+      if self.brake_observation_active:
+        self._publish_brake_observation()
     if self.pending is None and now-self.last_submit >= .1-1e-6 and self.last_frame != camera_key:
       copied, local_roi = copy_nv12_roi(frame, roi)
       state, epoch, frame_id = self.adaptive, self.epoch, int(frame.frame_id)
@@ -245,10 +258,6 @@ class BrakeLightOverlay:
     if self.display is None or now-self.display[0] > .35:
       return
     captured, found_roi, display_step, observation = self.display[:4]
-    # Keep older detections from sliding onto another target after a sudden position change.
-    if abs(found_roi[0]-roi[0]) > roi[2]*.18 or abs(found_roi[1]-roi[1]) > roi[3]*.18:
-      self.display = None
-      return
     x, y, w, h = found_roi
     body = self.display[4] if len(self.display) > 4 else None
     if body is not None and model_body is None:

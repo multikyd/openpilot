@@ -67,3 +67,107 @@ class TestEarlierNavigationSignal(unittest.TestCase):
       for _ in range(40):h.update(signal(),100.,.05,50/3.6,lead(),True)
       h.update(signal(),100.,.05,speed,lead(),True,override)
       self.assertEqual((h.strength,h.gap_extra),(0.,0.))
+
+
+class TestStoppedSignalQueue(unittest.TestCase):
+  def setUp(self):
+    self.assist = SignalFollowAssist()
+    self.front = NS(present=True, radar=True, radarTrackId=7, modelProb=.99, dPath=.1,
+                    vLead=0., vRel=-5., aLeadK=0., dRel=24.)
+    self.other = NS(present=False)
+    self.now = 100.
+
+  def tick(self, count=1, *, distance=48., fresh=True, speed=5.):
+    for _ in range(count):
+      self.now += .05
+      self.front.dRel -= speed*.05
+      light = signal(distance, speed)
+      light['ts'] = light['context_ts'] = self.now
+      self.assist.update(light, self.now, .05, speed, self.front, True, other=self.other,
+                         radar_stamp=self.now if fresh else self.now-.3)
+
+  def test_queue_removes_only_extra_gap(self):
+    self.tick(8)
+    self.assertGreater(self.assist.gap_extra, 0.)
+    self.assertNotEqual(self.assist.reason, 'active_queue')
+    self.tick(34)
+    self.assertEqual(self.assist.reason, 'active_queue')
+    self.assertEqual(self.assist.gap_extra, 0.)
+    self.assertEqual(self.assist.cruise_accel(1.5), 0.)
+    self.assertEqual(self.assist.cruise_accel(-.6), -.6)
+    self.front.present = False
+    self.tick()
+    self.assertEqual(self.assist.reason, 'active_coast')
+    self.assertEqual(self.assist.queue_time, 0.)
+    self.assertEqual(self.assist.cruise_accel(1.5), 0.)
+
+  def test_stale_adjacent_or_conflicting_lead_keeps_signal_gap(self):
+    for case in ('stale', 'adjacent', 'moving', 'conflict', 'near_signal', 'vision', 'weak'):
+      with self.subTest(case=case):
+        self.setUp()
+        if case == 'adjacent':
+          self.front.dPath = 2.
+        if case == 'moving':
+          self.front.vLead = 1.
+        if case == 'conflict':
+          self.other = NS(present=True, radar=True, radarTrackId=8, dRel=10.)
+        if case == 'vision':
+          self.front.radar = False
+        if case == 'weak':
+          self.front.modelProb = .6
+        self.tick(30, distance=23. if case == 'near_signal' else 48., fresh=case != 'stale')
+        self.assertGreater(self.assist.gap_extra, 0.)
+        self.assertNotEqual(self.assist.reason, 'active_queue')
+
+  def test_track_switch_and_duplicate_frames_do_not_confirm(self):
+    self.tick(9)
+    self.front.radarTrackId += 1
+    self.tick(6)
+    for _ in range(30):
+      light = signal(48., 5.)
+      self.assist.update(light, self.now, .05, 5., self.front, True, other=self.other, radar_stamp=self.now)
+    self.assertLess(self.assist.queue_time, .5)
+    self.assertGreater(self.assist.gap_extra, 0.)
+    self.tick(12)
+    self.assertEqual(self.assist.reason, 'active_queue')
+    self.tick(speed=0.)
+    self.assertEqual(self.assist.reason, 'inactive')
+    self.assertIsNone(self.assist.queue_track)
+
+
+  def test_driving_policy_preserves_nearer_stop_or_hold(self):
+    import ast
+    from pathlib import Path
+    from unittest.mock import Mock
+    import numpy as np
+    path = Path(__file__).parents[2]/'kisapilot/driving_policy.py'
+    tree = ast.parse(path.read_text(encoding='utf8'))
+    method = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == '_update_signal_follow')
+    env = dict(time=NS(monotonic=lambda: 100.), np=np, DT_MDL=.05, XState=NS(lead=0))
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), 'exec'), env)
+
+    class Messages(dict):
+      def all_checks(self, services):
+        return True
+
+    cs = NS(vEgo=5., gasPressed=False, brakePressed=False, steeringPressed=False, leftBlinker=False,
+            rightBlinker=False, steeringAngleDeg=0., standstill=False)
+    sm = Messages(carState=cs, radarState=NS(leadOne=self.front, leadTwo=self.other),
+                  carControl=NS(longActive=True), modelV2=NS(position=NS(x=[21.]*33)), kisaNavigation=NS())
+    sm.alive = dict.fromkeys(sm, True)
+    sm.logMonoTime = dict.fromkeys(sm, 100_000_000_000)
+    assist = NS(enabled=True, strength=0., gap_extra=0., update=Mock())
+    policy = NS(signal_follow=assist, _signal_snapshot={}, _signal_read_time=100., _signal_log_time=100.,
+                _signal_was_active=False, trafficLightDetectMode=1, desireState=0., xState=0, stop_distance=3.,
+                user_stop_distance=-1., soft_hold_active=False, navigation_hold_stop=False)
+    def stamp():
+      env['_update_signal_follow'](policy, sm)
+      return assist.update.call_args.kwargs['radar_stamp']
+    self.assertEqual(stamp(), 100.)
+    for obj, key, value in ((sm['modelV2'].position, 'x', [10.]*33), (cs, 'standstill', True),
+                            (policy, 'xState', 3), (policy, 'soft_hold_active', True),
+                            (policy, 'user_stop_distance', 10.), (policy, 'navigation_hold_stop', True)):
+      old = getattr(obj, key)
+      setattr(obj, key, value)
+      self.assertIsNone(stamp(), key)
+      setattr(obj, key, old)

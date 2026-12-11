@@ -33,6 +33,24 @@ class CenterTransitionTest(unittest.TestCase):
     image[20:25,68:92] = (240,70,30)
     return image
 
+  def test_split_center_strip_requires_both_aligned_halves_and_an_onset(self):
+    def split(right_y):
+      image = scene()
+      image[20:23, 69:78] = (235, 45, 25)
+      image[right_y:right_y+3, 82:91] = (235, 45, 25)
+      return image
+
+    for y in (20, 28):
+      state = core.AdaptiveLamps()
+      self.run_frames(state, scene(), 0., 6)
+      self.assertNotEqual(self.run_frames(state, split(y), .6, 2).state, 'ON')
+      result = state.update(split(y), .8)
+      self.assertEqual(result.state == 'ON', y == 20)
+      if y == 20:
+        self.assertEqual(result.reason, 'CENTER_LAMP_RISE')
+        self.assertNotEqual(state.update(scene(), .9).state, 'ON')
+    self.assertNotEqual(self.run_frames(core.AdaptiveLamps(), split(20), 0., 8).state, 'ON')
+
   def test_center_onset_does_not_require_side_brightness_change_or_pair_fit(self):
     state = core.AdaptiveLamps()
     # Side lamps exist, but their pair fit can be ambiguous at close range.
@@ -203,6 +221,44 @@ class AdaptiveTest(unittest.TestCase):
     for i in range(n):result=state.update(image,start+i*.2)
     return result
 
+  @staticmethod
+  def sides(left, right):
+    image = scene()
+    image[60:78, 12:22, 0] = left
+    image[60:78, 136:146, 0] = right
+    return image
+
+  def test_dim_lenses_before_first_pair_are_not_learned_as_lit(self):
+    state = core.AdaptiveLamps()
+    dim, lit = self.sides(70, 70), self.sides(220, 220)
+    self.assertFalse(core.locate_lamps(dim))
+    for i, image in enumerate([dim]*5 + [lit]*5):
+      result = state.update(image, i*.1)
+      self.assertEqual(result.state == 'ON', i >= 7)
+    self.assertEqual(result.reason, 'BRIGHTNESS_RISE')
+    self.assertNotEqual(state.update(dim, 1.).state, 'ON')
+
+  def test_side_recovery_rejects_exposure_blank_indicator_and_target_changes(self):
+    dim, lit = self.sides(70, 70), self.sides(220, 220)
+    for before, after, delay in ((np.full_like(dim, 80), lit, 0.), (dim, self.sides(220, 100), 0.),
+                                 (dim, lit, .5), (dim, np.clip(dim.astype(float)*2.5, 0, 255).astype(np.uint8), 0.),
+                                 (np.roll(dim, 24, axis=0), lit, 0.)):
+      state = core.AdaptiveLamps()
+      for i, image in enumerate([before]*5 + [after]*5):
+        self.assertNotEqual(state.update(image, i*.1 + (delay if i >= 5 else 0.)).state, 'ON')
+    state = core.AdaptiveLamps()
+    self.advance(state, dim, 0., 5)
+    state.reset()
+    self.assertNotEqual(self.advance(state, lit, 1., 6).state, 'ON')
+
+  def test_side_onset_needs_three_observations_even_with_a_missing_pair(self):
+    for missing in (1, 2):
+      state = core.AdaptiveLamps()
+      lit, occluded = self.sides(220, 220), self.sides(220, 60)
+      for i, image in enumerate([scene()]*5 + [lit]*2 + [occluded]*missing):
+        self.assertNotEqual(state.update(image, i*.1).state, 'ON')
+      self.assertEqual(state.update(lit, (7+missing)*.1).state == 'ON', missing == 1)
+
   def test_initially_lit_is_unknown(self):
     result=self.advance(core.AdaptiveLamps(),scene(True),0,12)
     self.assertEqual(result.state,'UNKNOWN')
@@ -370,6 +426,17 @@ class OverlayLifecycleTest(unittest.TestCase):
       if kind=='camera':self.view.client.timestamp_sof=99e9
       if kind=='calibration':self.sm['extrinsicsCalibration'].calStatus=0
       self.run_render();self.assertIsNone(self.o.display);self.assertIsNone(self.o.previous)
+
+  def test_shifted_crop_cannot_publish_or_color_the_new_target(self):
+    self.o.pending_sample = dict(mono=99.9, source_sof=99.9, frame_id=99)
+    self.o.pending = Future()
+    self.o.pending.set_result((0, 99.9, (20, 0, 80, 60), 1, core.Observation('ON', 'BRIGHTNESS_RISE'),
+                               99, 1., np.zeros((60, 80, 3), np.uint8), None))
+    with patch.object(self.o, '_publish_brake_observation') as publish:
+      self.run_render()
+      publish.assert_not_called()
+    self.assertIsNone(self.o.display)
+    self.assertIsNone(self.o.label_cache)
 
   def test_track_switch_discards_old_worker_result(self):
     self.o.previous=(99.9,21.52,0.,0.,2,0)

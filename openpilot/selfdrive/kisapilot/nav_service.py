@@ -711,7 +711,8 @@ class NavigationService:
     # KYD: Flat fields take precedence over raw lane details and then nested fields.
     merged = dict(rgdata)
     if isinstance(raw_rgdata, dict):
-      lane_fields = ('aheadLaneInfoData', 'nLaneDist', 'nLaneTurnCode', 'vpLanePointLat', 'vpLanePointLon', 'roadCate')
+      lane_fields = ('aheadLaneInfoData', 'nLaneDist', 'nLaneTurnCode', 'vpLanePointLat', 'vpLanePointLon', 'roadCate',
+                     'nLaneCount', 'currentLane', 'nTBTNextRoadWidth')
       merged.update((field, raw_rgdata[field]) for field in lane_fields if field not in merged and field in raw_rgdata)
     groups = (rgdata.get(key) for key in ("guidance", "sdi", "lane"))
     for group in groups:

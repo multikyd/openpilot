@@ -247,7 +247,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"NavTurnAssistMode", {PERSISTENT, INT, "0"}},
     {"NavTurnMapDisplay", {PERSISTENT, INT, "0"}},
     {"NavTurnSignalExperiment", {PERSISTENT, BOOL, "0"}},
-    {"NavTurnTargetKph", {PERSISTENT, INT, "20"}},
+    {"NavTurnSpeedFactor", {PERSISTENT, FLOAT, "1.0"}},
     {"OvertakeBlinkerSignalTest", {PERSISTENT, BOOL, "0"}},
     {"PutPrebuiltOn", {PERSISTENT, BOOL, "0"}},
     {"RadarCutInLateralFactor", {PERSISTENT, FLOAT, "2.0"}},

@@ -4,6 +4,7 @@ import time
 from collections import deque
 
 MAX_RECORDS = 256
+SPEED_LEARNING_PASSES = 2
 SMOOTH_PEAK = 1.5  # m/s^2, gravity-projected, high-pass acceleration
 ROUGH_PEAK = 3.0
 UNKNOWN_PEAK = 3.5
@@ -40,7 +41,7 @@ class BumpMemory:
           clean.update(zip(('lat', 'lon', 'heading', 'target'), vals))
           clean['target'] = max(10, min(MAX_LEARNED_SPEED, clean['target']))
           clean['passes'] = max(0, int(r.get('passes', 0)))
-          clean['smooth'] = max(0, min(2, int(r.get('smooth', 0))))
+          clean['smooth'] = max(0, min(SPEED_LEARNING_PASSES - 1, int(r.get('smooth', 0))))
           clean['confirmed'] = bool(r.get('confirmed', False))
           # Old aggregate pass counts cannot prove repeated physical impacts.
           clean['physical_passes'] = max(0,min(100,int(r.get('physical_passes',0))))
@@ -72,7 +73,6 @@ class BumpMemory:
     self.raise_limit = 10
     self.last_peak = self.last_pass_speed = 0.0
     self.override_events = []
-    self.override_brake_until = 0.
 
   def export(self):
     return {'version': 1, 'records': self.records}
@@ -177,9 +177,9 @@ class BumpMemory:
   def _notify(self, now, text):
     self.notice, self.notice_until = text, now + 5
 
-  def _override_candidate(self, record, peak, speed, seconds, eligible, now):
+  def _override_candidate(self, record, peak, speed, seconds, eligible, now, ceiling):
     # Only repeated, independent, smooth pedal overrides may raise this site's target.
-    if seconds < .3:
+    if seconds + 1e-9 < .3:
       return
     event = dict(lat=record['lat'], lon=record['lon'], heading=record['heading'],
                  speed=round(speed, 1), peak=round(peak, 3), pedal_seconds=round(seconds, 2))
@@ -188,36 +188,36 @@ class BumpMemory:
     stamp = time.time()
     history = [p for p in history if isinstance(p, dict) and
                all(isinstance(p.get(k), (int, float)) and math.isfinite(p[k]) for k in ('time', 'speed', 'peak')) and
-               0 <= stamp-p['time'] <= 90*86400 and 10 <= p['speed'] <= 80 and 0 <= p['peak'] < SMOOTH_PEAK][-7:]
-    # Earlier 35 km/h passes must not block a later group of 40 km/h passes.
-    history = [p for p in history if p['speed'] >= record['target'] + 5.]
-    if peak >= SMOOTH_PEAK:
-      record.pop('override_passes', None)
-      history = []
-      self.dirty = True
+               0 <= stamp-p['time'] <= 90*86400 and 10 <= p['speed'] <= 80 and 0 <= p['peak'] < SMOOTH_PEAK]
+    # KYD: only the latest independent approach can pair with this one.
+    history = [p for p in history if p['speed'] >= record['target'] + 5.][1-SPEED_LEARNING_PASSES:]
     reason = ('context_excluded' if not eligible else 'impact_not_smooth' if peak >= SMOOTH_PEAK else
               'not_faster_than_target' if speed < record['target']+5 else
               'same_encounter' if history and stamp-history[-1]['time'] < 60 else '')
+    adjustment = None
     if not reason:
       history.append(dict(time=stamp, speed=round(speed, 1), peak=round(peak, 3)))
       record['override_passes'] = history
-      speeds = sorted(p['speed'] for p in history)
-      median = (speeds[(len(speeds)-1)//2]+speeds[len(speeds)//2])/2
-      proposed = min(MAX_LEARNED_SPEED, self.base + self.raise_limit,
-                     record['manual_cap'], math.floor(median/5)*5)
-      # At least three independent passes with similar crossing speeds.
-      if len(history) >= 3 and speeds[-1]-speeds[0] <= 5 and proposed >= record['target']+5:
-        record['override_adjustment'] = dict(speed=proposed, previous_target=record['target'],
-                                             passes=len(history), time=stamp, observed_speed=round(median, 1))
-        record['target'] = proposed
-        self._notify(now, f"방지턱 목표 {proposed:.0f} 적용 · 반복 페달 {len(history)}회")
+      speeds = [p['speed'] for p in history]
+      if len(history) == SPEED_LEARNING_PASSES and max(speeds)-min(speeds) <= 5:
+        median = sum(speeds) / len(speeds)
+        # A brake target such as 23 must also be able to recover after two 28 km/h passes.
+        observed = max(record['target'] + 5, math.floor(median/5)*5)
+        proposed = min(ceiling, observed)
+        if proposed >= record['target'] + 5:
+          adjustment = dict(speed=proposed, previous_target=record['target'],
+                            passes=len(history), time=stamp, observed_speed=round(median, 1))
+          record['override_adjustment'] = adjustment
+          record['manual_cap'] = max(record['manual_cap'], proposed)
+          record['target'] = proposed
+          record.pop('override_passes')
+          self._notify(now, f"방지턱 목표 {proposed:.0f} 적용 · 반복 페달 {len(history)}회")
       self.dirty = True
-    event.update(reason=reason or 'recorded', passes=len(history),
-                 adjustment=record.get('override_adjustment') if not reason else None)
+    event.update(reason=reason or 'recorded', passes=len(history), adjustment=adjustment)
     self.override_events.append(event)
 
   def finish_pass(self, record, peak, above, samples, speed, manual, eligible, now,
-                  override_seconds=0., override_eligible=False, *, brake_override=False):
+                  override_seconds=0., override_eligible=False, *, brake_override=False, road_limit=None):
     # Missing/undersampled IMU must never count as a smooth pass.
     if samples < 15 or speed < 10 or not all(math.isfinite(v) for v in (peak, speed)):
       return
@@ -225,6 +225,9 @@ class BumpMemory:
     if record['passes'] >= 2:
       record['confirmed'] = True
     old = record['target']
+    ceiling = min(MAX_LEARNED_SPEED, self.base + self.raise_limit)
+    if road_limit is not None and math.isfinite(road_limit) and road_limit > 0:
+      ceiling = min(ceiling, road_limit)
     physical = peak >= ROUGH_PEAK and above >= 2
     if physical:
       record['physical_passes'] = min(100,record.get('physical_passes',0)+1)
@@ -234,14 +237,15 @@ class BumpMemory:
       # Do not count a crawl as proof that a real bump has disappeared.
       record['clear_passes'] = min(2,record.get('clear_passes',0)+1)
     lowered_by_brake = brake_override and speed < old - 1.
+    # KYD: brake feedback or a non-smooth crossing invalidates earlier acceleration evidence.
+    if brake_override or peak >= SMOOTH_PEAK:
+      record.pop('override_passes', None)
     if lowered_by_brake:
       record['manual_cap'] = min(record['manual_cap'], max(10, round(speed)))
       record['target'] = min(old, record['manual_cap'])
-      record.pop('override_passes', None)
       record['smooth'] = 0
     # A sustained hard impact reduces the target even after a driver's slowdown.
     if peak >= ROUGH_PEAK and above >= 2:
-      record.pop('override_passes', None)
       record['impact_learned'] = True
       record['target'] = max(10, min(record['target'] - 5, math.floor((speed - 5)/5)*5))
       record['smooth'] = 0
@@ -250,8 +254,8 @@ class BumpMemory:
       self._notify(now, f"브레이크 개입 · 다음 {record['target']:.0f}")
     elif peak < SMOOTH_PEAK and eligible and not manual and abs(speed-old) <= 2:
       record['smooth'] += 1
-      if record['smooth'] >= 3:
-        record['target'] = min(old + 5, self.base + self.raise_limit, record['manual_cap'], MAX_LEARNED_SPEED)
+      if record['smooth'] >= SPEED_LEARNING_PASSES:
+        record['target'] = max(old, min(old + 5, ceiling, record['manual_cap']))
         record['smooth'] = 0
       self._notify(now, f"부드러움 · 다음 {record['target']:.0f}")
     else:
@@ -263,14 +267,11 @@ class BumpMemory:
     record['last_time'] = now  # diagnostic monotonic only; never persisted as a cooldown
     self.dirty = True
     self.last_peak, self.last_pass_speed = peak, speed
-    self._override_candidate(record, peak, speed, override_seconds, override_eligible and not brake_override, now)
+    self._override_candidate(record, peak, speed, override_seconds, override_eligible and not brake_override, now, ceiling)
 
   def tick(self, now, speed, nav_distance=None, manual=False, eligible=False,
            gas_pressed=False, override_eligible=False, brake_pressed=False, road_limit=None, passage_active=False,
            *, brake_learning_eligible=False):
-    if brake_pressed:
-      self.override_brake_until = now + 30.
-    override_eligible = override_eligible and now >= self.override_brake_until
     if manual:
       self.manual_until = now + 12
     if self.position is None or not (0 <= now-self.position[0] <= 1) or not math.isfinite(speed) or speed < 3:
@@ -327,8 +328,9 @@ class BumpMemory:
       # KYD: Only pedals near the crossing count as a request to change this target.
       during_crossing = -5 <= d <= 35 and (p['crossing'] is None or now - p['crossing'] <= .5)
       if during_crossing:
-        p['override_eligible'] &= override_eligible
-        if gas_pressed:
+        # KYD: a brake in this encounter vetoes acceleration, even with both pedals down.
+        p['override_eligible'] &= override_eligible and not brake_pressed
+        if gas_pressed and d > 0. and p['crossing'] is None:
           p['override_seconds'] += max(0., min(.1, now-p['last_tick']))
         if brake_pressed and brake_learning_eligible and not gas_pressed:
           p['brake_override'] = True
@@ -349,7 +351,7 @@ class BumpMemory:
                              len(window), p['speed'], p['manual'], p['eligible'], now,
                              p['override_seconds'], p['override_eligible'] and
                              (road_limit is None or 0 < p['speed'] <= road_limit),
-                             brake_override=p['brake_override'])
+                             brake_override=p['brake_override'], road_limit=road_limit)
           self.cooldowns[id(p['record'])] = now
           self.pending = None
     # Keep the corrected point briefly if navigation clears its original map anchor.

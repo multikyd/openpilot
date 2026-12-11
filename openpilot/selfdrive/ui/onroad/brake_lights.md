@@ -1,3 +1,12 @@
+## 2026-12-11 KYD lead brake lights
+
+- When a pair first becomes visible, the observer checks the same two positions in three earlier crops for dim red lenses. Both sides must brighten after exposure compensation. One missing pair may interrupt the three observations required for onset. The missing frame never reports a positive observation.
+- Two short, aligned upper LED segments can form one center lamp. A steady light present from the first frame remains unconfirmed by the transition detector.
+- The 160-pixel model uses a tighter square crop for distant leads. It supplies vehicle geometry only. A shifted crop is rejected before publication.
+- The C4 overlay publishes confirmed optical transitions through `leadBrakeObservation`. Model-only display hints are excluded. The planner can limit positive acceleration for a matching radar lead at 1 m/s to 20 km/h and 3–14 m, subject to freshness and driver overrides. A lamp observation alone cannot request negative acceleration.
+
+Earlier notes below describe previous versions.
+
 ## 2026-10-28 test6 보완
 
 - 동일 앞차의 중앙 제동등이 기존 비점등 기준으로 돌아왔으면 좌우 밝기 관측의 이전 ON을 표시하지 않습니다. 기존 좌우 관측이 OFF를 확인하거나 새로운 중앙 점등이 확인되면 해제합니다. 가림/기준 불명은 OFF로 단정하지 않습니다.
