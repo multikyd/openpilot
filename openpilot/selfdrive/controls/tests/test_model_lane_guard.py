@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import numpy as np
 
-from openpilot.selfdrive.controls.lib.model_lane_guard import ModelLaneGuard, LanePositionGuard
+from openpilot.selfdrive.controls.lib.model_lane_guard import LaneCurveExitGuard, ModelLaneGuard, LanePositionGuard
 
 
 def fixture(side=1, offset=.65):
@@ -18,6 +18,61 @@ def fixture(side=1, offset=.65):
              position=NS(x=x, y=.5*curvature*x*x), meta=NS(laneChangeState='off', desire='none'))
   cs = NS(vEgo=speed, steeringPressed=False, leftBlinker=False, rightBlinker=False)
   return model, cs, curvature
+
+
+class TestLaneCurveExitGuard(unittest.TestCase):
+  def setup_bend(self, side=1):
+    self.model, self.cs, k = fixture(side, offset=.55)
+    self.model.action = NS(desiredCurvature=.45*k)
+    self.plan = NS(mpcSolutionValid=True, curvatures=np.linspace(k, .5*k, 9), dPathPoints=[-.3*side])
+    self.guard = LaneCurveExitGuard()
+
+  def sample(self, stamp, fresh=True):
+    return self.guard.limit(self.model, self.plan, self.cs, stamp, fresh=fresh, camera_offset=0.)
+
+  def test_mirrored_exit_requires_distinct_frames_and_agreeing_previews(self):
+    for side in (-1, 1):
+      self.setup_bend(side)
+      for _ in range(50):
+        self.assertIsNone(self.sample(0.))
+      for i in range(1, 8):
+        result = self.sample(i*.05)
+      self.assertEqual(result, (side, .004, 1.))
+      self.model.action.desiredCurvature = side*.009
+      self.assertIsNone(self.sample(.4))
+      self.model.action.desiredCurvature = side*.003
+      self.plan.curvatures[8] = side*.009
+      for i in range(9, 18):
+        self.assertIsNone(self.sample(i*.05))
+
+  def test_weak_paint_can_only_continue_a_confirmed_exit_briefly(self):
+    self.setup_bend()
+    self.model.laneLineProbs[2] = .25
+    for i in range(10):
+      self.assertIsNone(self.sample(i*.05))
+    self.model.laneLineProbs[2] = .9
+    for i in range(10, 18):
+      self.sample(i*.05)
+    self.model.laneLineProbs[2] = .2
+    self.assertTrue(0. < self.sample(1.35)[2] < 1.)
+    self.assertIsNone(self.sample(1.55))
+
+  def test_override_stale_or_centered_resets_confirmation(self):
+    for change in ('steeringPressed', 'rightBlinker', 'leftBlinker', 'stale', 'centered', 'laneChange', 'invalid'):
+      self.setup_bend()
+      for i in range(8):
+        result = self.sample(i*.05)
+      self.assertIsNotNone(result)
+      if change == 'centered':
+        self.model.laneLines = fixture(offset=0.)[0].laneLines
+      elif change == 'laneChange':
+        self.model.meta.laneChangeState = 'laneChangeStarting'
+      elif change == 'invalid':
+        self.plan.curvatures[8] = math.nan
+      elif change != 'stale':
+        setattr(self.cs, change, True)
+      self.assertIsNone(self.sample(.4, fresh=change != 'stale'))
+      self.assertIsNone(self.guard.last_seen)
 
 
 class TestModelLaneGuard(unittest.TestCase):
@@ -374,6 +429,13 @@ class TestLanePositionGuard(unittest.TestCase):
     for _ in range(500):
       previous,_=fn(None,17.,[],[],[],.4,.1,previous,False)
     self.assertAlmostEqual(previous,.008,places=8)
+    for side in (-1, 1):
+      env['get_lag_adjusted_curvature'] = lambda *args: side*.008
+      for direction, expected in ((side, .008-.65/17.**2), (-side, .008)):
+        value, _ = fn(None,17.,[],[],[],.4,0.,0.,False,exit_limit=(direction, .004, 1.))
+        self.assertAlmostEqual(value, side*expected)
+      value, _ = fn(None,17.,[],[],[],.4,0.,0.,False,exit_limit=(side, .0079, 1.))
+      self.assertAlmostEqual(value, side*.0079)
 
 
 class TestPositionGuardRouting(unittest.TestCase):
@@ -403,7 +465,7 @@ class TestPositionGuardRouting(unittest.TestCase):
                     sm=Messages(sm),lanefull_mode_enabled=True,curvature=.001,
                     CP=None,lat_smooth_seconds=.1,desired_curvature=.002,
                     lane_center_preference=-.03,camera_offset=.04,narrow_guard_used=False)
-    self.env=dict(self=self.controls,CC=NS(latActive=True),
+    self.env=dict(self=self.controls,exit_limit=None,CC=NS(latActive=True),
                   CS=NS(vEgo=17.,steeringPressed=False,leftBlinker=False,rightBlinker=False,
                         leftBlindspot=False,rightBlindspot=False),
                   model_v2=NS(action=NS(desiredCurvature=.004),

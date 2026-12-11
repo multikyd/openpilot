@@ -8,6 +8,63 @@ import math
 import numpy as np
 
 
+class LaneCurveExitGuard:
+  """KYD: unwind an inside-line approach when both previews show the bend opening."""
+
+  def __init__(self):
+    self.reset()
+
+  def reset(self):
+    self.side = 0
+    self.since = self.last_seen = None
+    self.strength = 0.
+
+  def limit(self, model, plan, cs, stamp, *, fresh, camera_offset):
+    if (not fresh or not plan.mpcSolutionValid or not 8. <= cs.vEgo <= 35. or
+        cs.steeringPressed or cs.leftBlinker or cs.rightBlinker or
+        str(model.meta.laneChangeState) != 'off' or str(model.meta.desire) != 'none' or
+        len(plan.curvatures) <= 8 or not len(plan.dPathPoints) or
+        min(len(model.laneLines), len(model.laneLineProbs), len(model.laneLineStds)) < 4 or
+        not len(model.laneLines[1].y) or not len(model.laneLines[2].y)):
+      self.reset()
+      return None
+
+    initial = plan.curvatures[0]
+    side = 1 if initial > 0. else -1
+    left = model.laneLines[1].y[0] + camera_offset
+    right = model.laneLines[2].y[0] + camera_offset
+    clearance = right if side > 0 else -left
+    offset = -side * (left + right) / 2.
+    if not all(0. <= model.laneLineProbs[i] <= 1. and 0. <= model.laneLineStds[i] < .35 for i in (1, 2)):
+      self.reset()
+      return None
+    prob = min(model.laneLineProbs[1], model.laneLineProbs[2])
+    # MPC sample 8 is 0.625 s ahead. Keep the stronger of the two turn requests.
+    preview = side * plan.curvatures[8]
+    action = side * model.action.desiredCurvature
+    if (not all(math.isfinite(v) for v in (initial, preview, action, stamp, plan.dPathPoints[0])) or
+        not (2.45 <= right-left <= 4.2 and .2 < clearance < 1.35 and offset > .10 and
+             abs(camera_offset) <= .2) or
+        -side * plan.dPathPoints[0] < .10 or abs(initial) < .0012 or
+        max(preview, action) >= abs(initial) - .0003):
+      self.reset()
+      return None
+
+    if side != self.side or self.last_seen is None or not 0. <= stamp-self.last_seen <= .65:
+      self.reset()
+    if prob >= .65:
+      if self.last_seen is None or stamp-self.last_seen > .12:
+        self.since = stamp
+      self.side, self.last_seen = side, stamp
+      self.strength = min(1., (offset-.10)/.16, (stamp-self.since-.09)/.20)
+    if self.last_seen is None or self.strength <= 0.:
+      return None
+
+    # A brief loss of paint may only fade an already confirmed correction.
+    fade = min(1., (.65-(stamp-self.last_seen))/.30)
+    return side, max(0., preview, action), self.strength * fade
+
+
 class ModelLaneGuard:
   def __init__(self):
     self.reset()

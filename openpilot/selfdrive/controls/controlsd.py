@@ -17,7 +17,7 @@ from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, get_lag_adjusted_curvature, smooth_value
 from openpilot.selfdrive.controls.lib.close_lead_mode import CloseLeadModelMode
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
-from openpilot.selfdrive.controls.lib.model_lane_guard import ModelLaneGuard, LanePositionGuard
+from openpilot.selfdrive.controls.lib.model_lane_guard import LaneCurveExitGuard, ModelLaneGuard, LanePositionGuard
 from openpilot.selfdrive.controls.lib.model_narrow_road_guard import ModelNarrowRoadGuard
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, STEER_ANGLE_SATURATION_THRESHOLD
@@ -37,7 +37,7 @@ ACTUATOR_FIELDS = tuple(car.CarControl.Actuators.schema.fields.keys())
 
 
 def lane_curve_command(CP, v_ego, psis, curvatures, distances, actuator_delay,
-                       smoothing_seconds, previous_curvature, steering_pressed):
+                       smoothing_seconds, previous_curvature, steering_pressed, *, exit_limit=None):
   # Preview compensation must use the same smoothing time as the final filter.
   curvature = get_lag_adjusted_curvature(CP, v_ego, psis, curvatures,
                                         actuator_delay + smoothing_seconds, distances)
@@ -50,6 +50,12 @@ def lane_curve_command(CP, v_ego, psis, curvatures, distances, actuator_delay,
     tau -= turn * entry * (smoothing_seconds - 0.15)
     curvature = get_lag_adjusted_curvature(CP, v_ego, psis, curvatures,
                                           actuator_delay + tau, distances)
+  # KYD: limit the unfiltered request once, before smoothing and normal jerk limits.
+  if exit_limit is not None:
+    side, remaining_turn, strength = exit_limit
+    excess = side * curvature - remaining_turn
+    if excess > 0.:
+      curvature -= side * strength * min(excess, .65 / v_ego**2)
   alpha = 1 - np.exp(-DT_CTRL / tau) if tau > 0 else 1.0
   return float(alpha * curvature + (1 - alpha) * previous_curvature), tau
 
@@ -72,6 +78,7 @@ class Controls:
     self.steer_limited_by_safety = False
     self.curvature = 0.0
     self.desired_curvature = 0.0
+    self.lane_curve_exit = LaneCurveExitGuard()
     self.model_lane_guard = ModelLaneGuard()
     self.lane_position_guard = LanePositionGuard()
     self.model_narrow_road_guard = ModelNarrowRoadGuard()
@@ -218,6 +225,16 @@ class Controls:
     position_guard_used = False
     self.narrow_guard_used = False
     position_now = time.monotonic()
+    exit_limit = None
+    if CC.latActive and self.lanefull_mode_enabled and not self.sm.valid['lateralManeuverPlan']:
+      fresh = (self.sm.all_checks(['carState', 'modelV2', 'lateralPlan']) and
+               all(0. <= position_now-self.sm.logMonoTime[name]*1e-9 <= age
+                   for name, age in (('carState', .1), ('modelV2', .15), ('lateralPlan', .15))))
+      exit_limit = self.lane_curve_exit.limit(model_v2, lat_plan, CS, self.sm.logMonoTime['modelV2']*1e-9,
+                                              fresh=fresh, camera_offset=self.camera_offset)
+    else:
+      self.lane_curve_exit.reset()
+
     def position_curvature(curvature, guarded=None):
       return self.lane_position_guard.update(
         model_v2, CS, curvature, curvature if guarded is None else guarded,
@@ -248,7 +265,8 @@ class Controls:
         # Do not add the model-mode left recovery on top of that planned path.
         new_desired_curvature, effective_lat_smoothing = lane_curve_command(
           self.CP, CS.vEgo, lat_plan.psis, lat_plan.curvatures, lat_plan.distances,
-          steer_actuator_delay, self.lat_smooth_seconds, self.desired_curvature, CS.steeringPressed)
+          steer_actuator_delay, self.lat_smooth_seconds, self.desired_curvature, CS.steeringPressed,
+          exit_limit=exit_limit)
     else:
       # Constrain the model action before smoothing; adding a correction after
       # this filter would feed it back as a new baseline every control tick.
