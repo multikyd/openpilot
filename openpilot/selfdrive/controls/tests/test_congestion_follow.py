@@ -51,7 +51,7 @@ class TestCongestionFollow(unittest.TestCase):
     self.assertEqual(self.tick(11., 15.), (.9, 1.6))
     self.assertEqual(self.tick(3., 2.), (.9, 1.6))
 
-  def test_missing_lead_does_not_limit_acceleration(self):
+  def test_persistent_lead_loss_releases_acceleration_cap(self):
     self.arm()
     self.lead.present = False
     self.assertEqual(self.tick(3., 4.), (.9, 1.6))
@@ -60,12 +60,18 @@ class TestCongestionFollow(unittest.TestCase):
   def test_cut_in_requires_confirmation(self):
     self.arm()
     self.lead.radarTrackId = 8
-    self.assertEqual(self.tick(3., .5), (.9, 1.6))
+    follow, accel = self.tick(3., .5)
+    self.assertEqual(follow, .9)
+    self.assertLess(accel, 1.6)
+    self.assertEqual(self.helper.requested_accel_limit, 1.6)
 
   def test_invalid_lead_rejected(self):
     self.arm()
     self.lead.dRel = float('nan')
-    self.assertEqual(self.tick(3., 1.), (.9, 1.6))
+    follow, accel = self.tick(3., 1.)
+    self.assertEqual(follow, .9)
+    self.assertLess(accel, 1.6)
+    self.assertEqual(self.helper.requested_accel_limit, 1.6)
 
   def test_highway_creeping_waves_use_gentler_acceleration(self):
     self.tick(1.6, 3., highway=True)
@@ -74,6 +80,32 @@ class TestCongestionFollow(unittest.TestCase):
     follow, accel = self.tick(3., 2., highway=True)
     self.assertAlmostEqual(follow, 1.15)
     self.assertAlmostEqual(accel, .5+.25*3./8.)
+
+  def test_highway_accel_limit_releases_gradually_after_signal_loss(self):
+    for lost_lead, lost_highway in ((True, False), (False, True), (True, True)):
+      with self.subTest(lost_lead=lost_lead, lost_highway=lost_highway):
+        self.setUp()
+        self.tick(1.6, 3., highway=True)
+        self.tick(3.5, 4., highway=True)
+        self.tick(1.6, 4., highway=True)
+        _, before = self.tick(3., 2., highway=True)
+        self.lead.present = not lost_lead
+        follow, after = self.tick(3., .05, highway=not lost_highway)
+        self.assertAlmostEqual(follow, .9 if lost_lead else 1.15)
+        self.assertAlmostEqual(self.helper.requested_accel_limit, 1.6 if lost_lead else .88125)
+        self.assertLessEqual(after - before, .015 + 1e-9)
+        self.lead.present = True
+        for _ in range(56):
+          _, restored = self.tick(3., .05, highway=True)
+          self.assertLessEqual(restored - after, .015 + 1e-9)
+          after = restored
+        self.assertAlmostEqual(restored, before)
+
+  def test_upper_limit_never_overrides_braking_or_driver_input(self):
+    self.arm()
+    self.lead.present = False
+    self.assertEqual(self.tick(0., .05, normal=-1.5), (.9, -1.5))
+    self.assertEqual(self.tick(0., .05, enabled=False), (.9, 1.6))
 
   def test_highway_single_wave_does_not_limit_departure(self):
     self.tick(1.6, 8., highway=True)

@@ -740,7 +740,8 @@ class LongitudinalMpc:
 
     self._update_soft_stop_reference(
       radarstate, v_ego, a_ego, stop_distance, radar_stamp, observation_time, allow_stop_approach,
-      mode, reset_state, driving_policy, cutin_accel_limit, jam_accel, lead_xv_0[:, 1],
+      # KYD: Keep the stop reference on its original cap during gradual acceleration release.
+      mode, reset_state, driving_policy, cutin_accel_limit, self.congestion_follow.requested_accel_limit, lead_xv_0[:, 1],
       lead_0_obstacle, lead_1_obstacle, cruise_obstacle if mode == 'acc' else None, x2 if mode == 'acc' else None)
 
     self.yref[:,1] = x

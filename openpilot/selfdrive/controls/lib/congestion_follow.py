@@ -1,6 +1,9 @@
 import math
 
 
+ACCEL_LIMIT_RELEASE_RATE = 0.30  # m/s³
+
+
 class CongestionFollow:
   """Recognize repeated short stop/go waves; never change standstill clearance."""
 
@@ -15,10 +18,13 @@ class CongestionFollow:
     self.lead_id = None
     self.lead_time = 0.
     self.strength = 0.
+    self.requested_accel_limit = None
+    self._applied_accel_limit = None
 
   def update(self, lead, speed, normal_accel, t_follow, enabled, dt, highway=False):
     if not enabled or not all(math.isfinite(x) for x in (speed, normal_accel, t_follow, dt)) or not 0. < dt <= .25:
       self.reset()
+      self.requested_accel_limit = normal_accel
       return t_follow, normal_accel
     self.time += dt
     self.stops = [t for t in self.stops if self.time-t < 90.]
@@ -49,10 +55,17 @@ class CongestionFollow:
     if self.flow_time >= 8. or self.missing_time >= 3.:
       self.stops.clear()
     target = float(len(self.stops) >= 2 and trusted and speed < 10. and lead.vLead < 10.)
-    # Two-second entry, four-second release. Missing/cut-in leads receive no cap.
+    # Two-second entry, four-second release. Only trusted leads affect following distance.
     self.strength += max(-dt/4., min(dt/2., target-self.strength))
     weight = self.strength * max(0., min(1., (10.-speed)/2.)) if trusted else 0.
     extra_follow = .25 * weight * max(0., min(1., speed/2.))
     speed_weight = max(0., min(1., speed/8.))
     accel_cap = (.5 + .25*speed_weight) if highway else (.75 + .35*speed_weight)
-    return t_follow+extra_follow, min(normal_accel, normal_accel+weight*(accel_cap-normal_accel))
+    self.requested_accel_limit = min(normal_accel, normal_accel + weight*(accel_cap-normal_accel))
+    applied_limit = self.requested_accel_limit
+    if normal_accel > 0.:
+      # KYD: Release an active cap gradually even when the lead or highway flag disappears.
+      if self._applied_accel_limit is not None:
+        applied_limit = min(applied_limit, self._applied_accel_limit + ACCEL_LIMIT_RELEASE_RATE*dt)
+      self._applied_accel_limit = applied_limit if applied_limit < normal_accel else None
+    return t_follow + extra_follow, applied_limit
