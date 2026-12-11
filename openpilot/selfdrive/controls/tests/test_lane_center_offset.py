@@ -172,6 +172,68 @@ class TestLaneCenterOffset(unittest.TestCase):
     self.cs.steeringPressed = True
     self.assertAlmostEqual(self.step_transition()[0][0, 1], .04)
 
+  def prepare_rightmost(self, *, width=3.5):
+    self.lp.lanefull_mode = True
+    self.lp.lane_center_offset = -.05
+    self.lp.path_offset2 = -.01
+    self.lane_path(width=width)
+    self.cs.leftLaneLine = 11
+    self.lp.lane_width_left, self.lp.lane_width_right = 3.2, .6
+    self.lp.lane_position_geometry = (.8, .01, .9, .15, -5., width/2.+.45, -width/2., width/2.)
+    model = self.lp.narrow_road_model
+    model.laneLineProbs[3] = .01
+    model.roadEdges[1].y[:] = width/2.+.45
+    model.roadEdgeStds[1] = .15
+    model.meta.laneWidthRight = .6
+
+  def test_rightmost_straight_replaces_left_preference_gradually(self):
+    self.prepare_rightmost(width=2.7)
+    values = [self.step_transition()[0][0, 1] for _ in range(120)]
+    self.assertLess(values[0], 0.)
+    self.assertEqual(self.lp.lane_position_class, 'right')
+    self.assertAlmostEqual(values[-1], .04, places=7)
+    self.assertAlmostEqual(self.lp.lane_center_offset, -.05)
+    self.assertLessEqual(max(np.diff(values)), .03*lane_module.DT_MDL+1e-8)
+
+  def test_rightmost_straight_respects_a_narrowing_edge_ahead(self):
+    self.prepare_rightmost()
+    for _ in range(140):
+      self.step_transition()
+    edge = self.lp.narrow_road_model.roadEdges[1]
+    edge.y[5] = 1.32
+    self.assertAlmostEqual(self.step_transition()[0][0, 1], .01, places=7)
+    edge.y[5] = 2.2
+    recovered = self.step_transition()[0][0, 1]
+    self.assertAlmostEqual(recovered, .01+.03*lane_module.DT_MDL)
+
+  def test_right_preference_requires_fresh_edge_and_no_blindspot(self):
+    for case in ('missing edge', 'right neighbor', 'blindspot', 'driver override'):
+      with self.subTest(case=case):
+        self.setUp()
+        self.prepare_rightmost()
+        for _ in range(140):
+          self.step_transition()
+        if case == 'missing edge':
+          self.lp.narrow_road_model.roadEdgeStds[1] = 1.
+        if case == 'right neighbor':
+          self.lp.lane_width_right = 3.2
+          self.lp.lane_position_geometry = (.8, .8, .9, .15, -5., 5., -1.75, 1.75)
+        if case == 'blindspot':
+          self.cs.rightBlindspot = True
+        if case == 'driver override':
+          self.cs.steeringPressed = True
+        self.assertAlmostEqual(self.step_transition()[0][0, 1], .02)
+        self.assertEqual(self.lp.applied_lane_center_offset, 0.)
+
+  def test_rightmost_curves_keep_center_left_and_right_edge_on_matching_turn(self):
+    self.prepare_rightmost()
+    for curvature, expected in ((-.004, 0.), (.004, .04)):
+      self.lp.curvature = curvature
+      self.lp.lane_center_curvature = abs(curvature)
+      for _ in range(140):
+        path, _ = self.step_transition()
+      self.assertAlmostEqual(path[0, 1], expected, places=7)
+
   def test_laneless_preserves_old_calibration_total(self):
     self.lp.lanefull_mode = False
     self.lp.path_offset = -0.01
