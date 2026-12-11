@@ -36,6 +36,7 @@ class LanePlanner:
     self._road_bias_filter = FirstOrderFilter(0.0, 2.0, DT_MDL)
     self.lane_center_offset_filtered = FirstOrderFilter(0.0, 0.8, DT_MDL)
     self.lane_center_offset = self.params.get("LaneCenterOffset", return_default=True)
+    self.applied_left_offset = 0.0
     self.lane_center_curvature = 0.0
     self.curvature = 0.0
     self.lane_position_geometry = None
@@ -169,6 +170,7 @@ class LanePlanner:
     value = self.lane_center_offset
     curvature = abs(self.lane_center_curvature)
     enabled = (laneline_active and not CS.leftBlinker and not CS.rightBlinker and
+               not getattr(CS, 'steeringPressed', False) and
                value is not None and np.isfinite(value) and np.isfinite(curvature))
     target = 0.0
     if enabled:
@@ -179,10 +181,34 @@ class LanePlanner:
     if not enabled:
       return 0.0
     confidence = np.interp(self.d_prob, [0.3, 0.8], [0.0, 1.0])
-    # A reliable 3 m lane has room for the bounded (at most 10 cm) preference.
-    # Keep fading it out below 3 m and disable it at 2.8 m or narrower.
-    width_factor = np.interp(self.lane_width, [2.8, 3.0], [0.0, 1.0])
+    # Left preference is limited by measured clearance on the planned path.
+    width_factor = np.interp(self.lane_width, [2.8, 3.0], [0.0, 1.0]) if filtered > 0. else 1.
     return float(filtered * confidence * width_factor)
+
+  def _left_preference_room(self, CS, path_xyz, offset):
+    model = self.narrow_road_model
+    if not (self.lane_position_ready and model is not None and
+            np.isfinite(CS.vEgo) and CS.vEgo > 0.):
+      return 0.
+    near = path_xyz[(path_xyz[:,0] >= -.05) & (path_xyz[:,0] <= min(15., CS.vEgo+3.)), :2]
+    if len(near) < 3 or not np.all(np.isfinite(near)) or not np.all(np.diff(near[:,0]) > 0.) or near[0,0] > .5:
+      return 0.
+    try:
+      probs, stds = model.laneLineProbs, model.laneLineStds
+      if not all(.65 <= probs[i] <= 1. and 0. <= stds[i] < .25 for i in (1, 2)):
+        return 0.
+      stations = np.maximum(near[:,0], 0.)
+      left = SingleLaneReference.samples(model.laneLines[1], stations)
+      right = SingleLaneReference.samples(model.laneLines[2], stations)
+      if np.any(left >= right):
+        return 0.
+      bound = left+1.25+.3*stds[1]
+      if len(model.roadEdgeStds) and 0. <= model.roadEdgeStds[0] < .6:
+        edge = SingleLaneReference.samples(model.roadEdges[0], stations)
+        bound = np.maximum(bound, edge+1.25+.4*model.roadEdgeStds[0])
+      return max(0., float(np.min(near[:,1]+offset-bound)))
+    except (AttributeError, IndexError, TypeError, ValueError):
+      return 0.
 
   def _get_lane_position_offset(self, CS, laneline_active, *, lane_center_offset=0.):
     # Reproduce manual CameraLateralOffsetM choices without writing global Params.
@@ -376,7 +402,7 @@ class LanePlanner:
     lane_center_offset = self._get_lane_center_offset(CS, laneline_active)
     position_offset = self._get_lane_position_offset(CS, laneline_active, lane_center_offset=lane_center_offset)
     calibration_offset = 2.0 * (self.path_offset + self.path_offset2)
-    base_offset = self._road_bias_filter.x + calibration_offset + lane_center_offset
+    base_offset = self._road_bias_filter.x + calibration_offset
     geometry = self.lane_position_geometry
     if geometry is not None and np.all(np.isfinite(geometry)) and laneline_active:
       _, _, std_left, std_right, edge_left, edge_right, lane_left, lane_right = geometry
@@ -388,13 +414,18 @@ class LanePlanner:
       if 0. <= std_right < .6:
         high = min(high, edge_right-1.25)
       if low <= high:
-        base_point = path_xyz[0,1]+base_offset
+        base_point = path_xyz[0,1]+base_offset+max(0.,lane_center_offset)
         # A new profile must not worsen a margin already used by the base path.
         position_offset = float(np.clip(position_offset, min(0., low-base_point), max(0., high-base_point)))
         self.lane_position_offset = position_offset
         self.effective_camera_offset = self.total_camera_offset+position_offset/(2.+max(0., self.d_prob))
+    if lane_center_offset < 0.:
+      room = self._left_preference_room(CS, path_xyz, base_offset+position_offset)
+      # Build at up to 3 cm/s, including after a boundary or mode re-acquires.
+      lane_center_offset = max(lane_center_offset, -room, self.applied_left_offset-.03*DT_MDL)
+    self.applied_left_offset = min(0., lane_center_offset)
     base_path = path_xyz.copy()
-    base_path[:,1] += base_offset + position_offset
+    base_path[:,1] += base_offset + position_offset + lane_center_offset
     # Only narrow rightmost corridors get this preference, in either path mode.
     requested_shift = ((.04-self.effective_camera_offset)*(2.+self.lane_path_weight)
                        - min(0.,lane_center_offset))

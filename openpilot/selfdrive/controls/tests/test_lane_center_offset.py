@@ -20,7 +20,7 @@ class TestLaneCenterOffset(unittest.TestCase):
       self.lp = lane_module.LanePlanner()
     self.lp.d_prob = 1.0
     self.lp.lane_width = 3.5
-    self.cs = SimpleNamespace(leftBlinker=False, rightBlinker=False)
+    self.cs = SimpleNamespace(vEgo=20., leftBlinker=False, rightBlinker=False, steeringPressed=False)
 
   def settle(self, active=True, frames=250):
     return [self.lp._get_lane_center_offset(self.cs, active) for _ in range(frames)]
@@ -52,19 +52,22 @@ class TestLaneCenterOffset(unittest.TestCase):
       self.assertEqual(self.lp._get_lane_center_offset(self.cs, True), 0.0)
       setattr(self.cs, side, False)
 
-  def test_confidence_and_width_limit_preference(self):
+  def test_confidence_limits_left_preference_independently_of_width(self):
     self.settle()
     self.lp.d_prob = 0.3
     self.assertEqual(self.lp._get_lane_center_offset(self.cs, True), 0.0)
     self.lp.d_prob = 0.55
     self.assertAlmostEqual(self.lp._get_lane_center_offset(self.cs, True), -0.015, places=7)
     self.lp.d_prob = 1.0
-    self.lp.lane_width = 2.8
-    self.assertEqual(self.lp._get_lane_center_offset(self.cs, True), 0.0)
-    self.lp.lane_width = 2.9
-    self.assertAlmostEqual(self.lp._get_lane_center_offset(self.cs, True), -0.015, places=7)
-    self.lp.lane_width = 3.0
-    self.assertAlmostEqual(self.lp._get_lane_center_offset(self.cs, True), -0.03, places=7)
+    for width in (2.6, 2.8, 2.9, 3.0):
+      self.lp.lane_width = width
+      self.assertAlmostEqual(self.lp._get_lane_center_offset(self.cs, True), -0.03, places=7)
+
+  def test_positive_preference_retains_width_scaling(self):
+    self.lp.lane_center_offset = .05
+    for width, expected in ((2.8, 0.), (2.9, .025), (3.0, .05)):
+      self.lp.lane_width = width
+      self.assertAlmostEqual(self.settle()[-1], expected, places=7)
 
   def test_recorded_three_meter_lane_keeps_full_five_cm_preference(self):
     self.lp.lane_center_offset = -0.05
@@ -100,14 +103,22 @@ class TestLaneCenterOffset(unittest.TestCase):
     self.lp.lane_center_curvature = get_lane_center_curvature(math.nan, t, np.zeros(3), np.ones(3) * 20)
     self.assertEqual(self.settle()[-1], 0.0)
 
-  def lane_path(self, frames=250):
+  def lane_path(self, frames=250, width=3.5):
     n = lane_module.TRAJECTORY_SIZE
     self.lp.ll_t = np.linspace(0.0, 3.0, n)
     self.lp.ll_x = np.linspace(0.0, 60.0, n)
-    self.lp.lll_y = np.ones(n) * (-1.75 + self.lp.total_camera_offset)
-    self.lp.rll_y = np.ones(n) * (1.75 + self.lp.total_camera_offset)
+    self.lp.lll_y = np.ones(n) * (-width/2. + self.lp.total_camera_offset)
+    self.lp.rll_y = np.ones(n) * (width/2. + self.lp.total_camera_offset)
     self.lp.lll_prob = self.lp.rll_prob = 1.0
     self.lp.lll_std = self.lp.rll_std = 0.05
+    line = lambda y: SimpleNamespace(x=self.lp.ll_x, y=np.full(n, y))
+    self.lp.narrow_road_model = SimpleNamespace(
+      laneLines=[line(-5.), line(-width/2.), line(width/2.), line(5.)],
+      laneLineProbs=[.8, 1., 1., .8], laneLineStds=[.1, .05, .05, .1],
+      roadEdges=[line(-5.), line(5.)], roadEdgeStds=[.2, .2],
+      meta=SimpleNamespace(laneWidthRight=3., desire='none', laneChangeState='off'),
+    )
+    self.lp.lane_position_ready = self.lp.narrow_right_ready = True
     path = None
     active = False
     for _ in range(frames):
@@ -120,6 +131,46 @@ class TestLaneCenterOffset(unittest.TestCase):
     path, active = self.lane_path()
     self.assertTrue(active)
     np.testing.assert_allclose(path[:, 1], 0.04 - 0.03, atol=1e-7)
+
+  def test_narrow_straight_path_applies_full_preference_when_room_allows(self):
+    self.lp.lanefull_mode = True
+    self.lp.lane_center_offset = -.05
+    path, active = self.lane_path(width=2.7)
+    self.assertTrue(active)
+    np.testing.assert_allclose(path[:, 1], .04-.05, atol=1e-7)
+
+  def test_narrow_straight_path_uses_less_preference_when_close_to_the_line(self):
+    self.lp.lanefull_mode = True
+    self.lp.lane_center_offset = -.05
+    self.lp.total_camera_offset = 0.
+    path, active = self.lane_path(width=2.6)
+    self.assertTrue(active)
+    np.testing.assert_allclose(path[:, 1], -.035, atol=1e-7)
+
+  def test_left_edge_bounds_the_preference_and_recovery_ramps_up(self):
+    self.lp.lanefull_mode = True
+    self.lp.lane_center_offset = -.05
+    self.lane_path(width=2.7)
+    edge = self.lp.narrow_road_model.roadEdges[0]
+    edge.y[5] = -1.28  # A closer edge ahead, even though the nearest point is clear.
+    path, _ = self.step_transition()
+    self.assertAlmostEqual(path[0, 1], .04)
+    edge.y[5] = -5.
+    values = [self.step_transition()[0][0, 1] for _ in range(40)]
+    self.assertAlmostEqual(values[0], .04-.03*lane_module.DT_MDL)
+    self.assertLessEqual(max(-np.diff(values)), .03*lane_module.DT_MDL+1e-10)
+    self.assertAlmostEqual(values[-1], .04-.05, places=7)
+
+  def test_missing_line_confidence_and_driver_override_release_left_preference(self):
+    self.lp.lanefull_mode = True
+    self.lp.lane_center_offset = -.05
+    self.lane_path(width=2.7)
+    self.lp.narrow_road_model.laneLineProbs[1] = .4
+    self.assertAlmostEqual(self.step_transition()[0][0, 1], .04)
+    self.lp.narrow_road_model.laneLineProbs[1] = .95
+    self.assertLess(self.step_transition()[0][0, 1], .04)
+    self.cs.steeringPressed = True
+    self.assertAlmostEqual(self.step_transition()[0][0, 1], .04)
 
   def test_laneless_preserves_old_calibration_total(self):
     self.lp.lanefull_mode = False
@@ -143,6 +194,7 @@ class TestLaneCenterOffset(unittest.TestCase):
     self.lp.lanefull_mode = True
     self.lp.lane_center_offset = 0.0
     self.lane_path(frames=1)
+    self.lp.lane_position_ready = self.lp.narrow_right_ready = False
     self.lp.lll_y[:] = -1.50
     self.lp.rll_y[:] = 2.00
 
