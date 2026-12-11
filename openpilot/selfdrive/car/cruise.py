@@ -7,6 +7,7 @@ from openpilot.common.constants import CV
 
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
+from openpilot.selfdrive.kisapilot.section_preview import EXTRA_KPH, lead_blocks_section_target
 from opendbc.car import structs
 GearShifter = structs.CarState.GearShifter
 
@@ -145,6 +146,7 @@ class VCruiseHelper:
   # KYD: card opts into the navigation and driver-input extensions explicitly.
   def _init_kyd_cruise(self, params):
     self._kyd_params = params
+    self._section_ceiling = self._section_limit = None
     self.v_cruise_kph = self.v_cruise_cluster_kph = self.v_cruise_kph_last = 20
     self._metric_buttons = True
     self._held_switch = ButtonType.unknown
@@ -216,6 +218,7 @@ class VCruiseHelper:
     navigation_valid = (channels.alive["kisaNavigation"] and channels.valid["kisaNavigation"] and
                         (channels["kisaNavigation"].guidanceLevel > 0 or car_state.roadLimitSpeed > 0))
     target = self._follow_changed_road_limit(car_state, control, target, navigation_valid)
+    target = self._section_set_speed(target, car_state, channels, now)
     if self._resume_request:
       self._resume_pending = self._resume_request == -2
 
@@ -225,6 +228,29 @@ class VCruiseHelper:
     lower_bound = 30 if available and self.CP.pcmCruise else 5
     self.v_cruise_kph = self.v_cruise_cluster_kph = np.clip(target, lower_bound, 161)
     self._cruise_was_available = available
+
+  def _section_set_speed(self, target, cs, sm, now):
+    # KYD: Temporarily cap the operator selection, never restore it on signal loss.
+    nav, control = sm["kisaNavigation"], sm["carControl"]
+    limit = nav.xSpdLimitOrg
+    fresh = all(sm.valid[k] and sm.alive[k] and 0. <= now-sm.recv_time[k] < .3
+                for k in ("kisaNavigation", "carControl", "radarState"))
+    if (not fresh or not self._metric_buttons or not nav.sectionSpeedActive or not nav.sectionAverageValid or
+        nav.naviSource not in ("naver-map", "tmap") or nav.xSpdType != 4 or nav.xSpdDist <= 0 or
+        limit not in EXTRA_KPH or not limit <= nav.desiredSpeed <= limit+EXTRA_KPH[limit] or
+        not cs.canValid or cs.gearShifter != GearShifter.drive or not control.enabled or not control.longActive or
+        not cs.cruiseState.enabled or cs.brakePressed or cs.gasPressed or self._paddle_slowdown or self._manual_cancel):
+      if self._section_limit is not None:
+        target = min(target, self._section_limit)
+      self._section_ceiling = self._section_limit = None
+      return target
+
+    if self._section_limit != limit or target != self.v_cruise_kph or cs.buttonEvents:
+      self._section_limit, self._section_ceiling = limit, target
+    radar = sm["radarState"]
+    blocked = (lead_blocks_section_target(radar, limit + EXTRA_KPH[limit]) or (cs.speedLimit > 0 and cs.speedLimitDistance > 0)
+               or not 0. < nav.sectionAverageKph < limit)
+    return min(self._section_ceiling, limit if blocked else nav.desiredSpeed)
 
   def publish_kyd_state(self, car_state, plan):
     car_state.vCruise = 0.0 if self._paddle_slowdown else float(self.v_cruise_kph)

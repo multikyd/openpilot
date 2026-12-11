@@ -16,7 +16,8 @@ from openpilot.selfdrive.kisapilot.bump_approach import BumpApproach
 from openpilot.selfdrive.kisapilot.bump_learning import BumpMemory, BumpPassage
 from openpilot.selfdrive.kisapilot.manual_stop_line import ManualStopLineMemory
 from openpilot.selfdrive.kisapilot.nav_clock import sync_navigation_clock
-from openpilot.selfdrive.kisapilot.nav_source import fresh_section_average
+from openpilot.selfdrive.kisapilot.nav_source import fresh_section_average, section_target
+from openpilot.selfdrive.kisapilot.section_preview import section_preview
 from openpilot.selfdrive.kisapilot.signal_memory import SignalMemory, GREEN, blank as blank_signal
 from openpilot.selfdrive.kisapilot.tbt_blinker import TbtBlinker
 from openpilot.selfdrive.kisapilot.turn_progress import TurnProgress
@@ -130,6 +131,7 @@ class NavigationGuidance:
     self.szGoalName = ""
     self.navigation_packet_stamp = None
     self.section_average = None
+    self.section_camera = False
 
   def _initialize_position_tracking(self):
     self.vpPosPointLat = self.vpPosPointLon = self.vpPosPointLatNavi = self.vpPosPointLonNavi = 0.0
@@ -314,8 +316,7 @@ class NavigationGuidance:
       (self.nSdiBlockSpeed, self.nSdiBlockDist, self.nSdiBlockType),
       (self.nSdiPlusBlockSpeed, self.nSdiPlusBlockDist, self.nSdiPlusBlockType),
     )
-    section = min(((speed, distance) for speed, distance, kind in sections
-                   if kind in (2, 3) and speed > 0 and distance > 0 and mode > 0), default=(0, 0))
+    section = section_target(*sections) if mode > 0 else (0, 0)
     self.section_speed_limit, self.section_distance = section
 
     kind = self.nSdiType
@@ -766,11 +767,31 @@ class NavigationGuidance:
     return camera_seconds, turn_seconds
 
   def _write_section_average(self, nav, now):
-    # KYD: The app average is telemetry only. Never reuse it after passing the end.
-    average = fresh_section_average(self.section_average, now)
-    active = nav.naviSource == "naver-map" and self.guidance_level > 1 and self.xSpdType == 4 and self.xSpdDist > 0
-    nav.sectionAverageValid = active and average is not None
+    # KYD: Invalidate the app average on source changes, data loss and section exit.
+    sample = self.section_average
+    average = fresh_section_average(sample, now)
+    nav.sectionAverageValid = (average is not None and sample.source == nav.naviSource and self.guidance_level > 1 and
+                               self.xSpdType == 4 and self.xSpdDist > 0 and sample.limit == self.xSpdLimit_org and
+                               (sample.limit, sample.distance) == (self.section_speed_limit, self.section_distance))
     nav.sectionAverageKph = average if nav.sectionAverageValid else 0.
+
+  def _write_section(self, nav, sm, now, candidates):
+    # KYD: Match the active section, including the secondary TMAP slot.
+    eligible = (self.is_metric and nav.sectionAverageValid and nav.naviSource in ("naver-map", "tmap") and
+                nav.desiredSource == "section" and nav.xSpdType == 4 and nav.desiredSpeed >= nav.xSpdLimitOrg and
+                self.section_speed_limit == nav.xSpdLimitOrg and self.autoNaviSpeedSafetyFactor >= 1.)
+    ready = eligible and all(sm.valid[k] and sm.alive[k] and 0. <= now - sm.recv_time[k] < .3
+                             for k in ("carState", "carControl", "radarState"))
+    if ready:
+      cs, control = sm["carState"], sm["carControl"]
+      ready = (cs.canValid and control.enabled and control.longActive and cs.cruiseState.enabled and
+               5. <= cs.vEgo <= 38. and not cs.brakePressed and not cs.gasPressed)
+    preview, reason = section_preview(nav, sm, now, candidates, self.section_camera, section_active=ready)
+    nav.sectionKph = preview
+    nav.sectionReason = "WAIT" if eligible and not ready and preview > 0 else reason
+    nav.sectionSpeedActive = bool(ready and preview >= nav.xSpdLimitOrg > 0)
+    if nav.sectionSpeedActive:
+      nav.desiredSpeed = int(preview)
 
   def _apply_speed_overrides(self, desired_speed, source, sdi_speed, sdi_source):
     # KYD: Stored pedal and RES targets must respect the active camera, section or bump.
@@ -1152,6 +1173,7 @@ class NavigationGuidance:
       msg.kisaNavigation.bumpControlDistance = float(bump_control_distance)
       msg.kisaNavigation.bumpControlTarget = float(bump_control_target)
     msg.kisaNavigation.desiredSource = source
+    self._write_section(msg.kisaNavigation, sm, tbt_now, speed_n_sources)
     self._write_companion_state(msg.kisaNavigation, v_ego_kph)
 
     msg.kisaNavigation.nGoPosDist = self.nGoPosDist
@@ -1199,6 +1221,7 @@ class NavigationGuidance:
       return "" if value is None else str(value)
 
     self.section_average = payload.get("_section_average")
+    self.section_camera = bool(payload.get("_section_camera"))
     self.navigation_packet_stamp = now
     self.active_sdi_count = self.active_sdi_count_max
     encoded_limit = int(payload.get("nRoadLimitSpeed", 20))
@@ -1272,6 +1295,7 @@ class NavigationGuidance:
     self.navi_highway_stamp = None
     self.navigation_packet_stamp = None
     self.section_average = None
+    self.section_camera = False
     self.active_count = self.active_sdi_count = 0
     self.nSdiType = self.nSdiPlusType = self.nSdiBlockType = self.nSdiPlusBlockType = -1
     self.nSdiDist = self.nSdiPlusDist = self.nSdiBlockDist = self.nSdiPlusBlockDist = 0

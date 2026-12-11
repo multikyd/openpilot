@@ -224,17 +224,22 @@ class NavigationService:
   def broadcast_version_info(self):
     gate = Ratekeeper(10, print_delay_threshold=None)
     announcement_due, last_failure_note = 0., 0.
+    last_details = False
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as broadcast_socket:
       broadcast_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
       while self.is_running:
         try:
           peer = self._publish_navigation()
           now = time.monotonic()
-          if now >= announcement_due:
+          # KYD: Request raw TMAP fields only for a selected, active section.
+          details = (peer is not None and getattr(self.guidance, "navi_source", "") == "tmap" and
+                     self.guidance.xSpdType == 4 and self.guidance.xSpdDist > 0)
+          if now >= announcement_due or details != last_details:
+            last_details = details
             interval = BROADCAST_INTERVAL if peer is None else BROADCAST_REMOTE_INTERVAL
             announcement_due = now + interval
             try:
-              self._announce_to_phone(broadcast_socket, peer)
+              self._announce_to_phone(broadcast_socket, peer, details)
             except Exception as error:
               announcement_due, last_failure_note = self._handle_discovery_failure(
                 error, now, announcement_due, last_failure_note,
@@ -273,7 +278,7 @@ class NavigationService:
       return None
 
 
-  def _announce_to_phone(self, channel, peer):
+  def _announce_to_phone(self, channel, peer, tmap_details=False):
     destination = self.get_broadcast_address() if peer is None else peer[0]
     self.broadcast_ip = destination
     device_ip = self.get_local_ip() if PC else socket.gethostbyname(socket.gethostname())
@@ -286,9 +291,15 @@ class NavigationService:
 
     announcement = self.build_discovery_message()
     if destination is not None:
-      data = announcement.encode("utf-8")
+      data = json.dumps(announcement).encode("utf-8")
+      # KYD: Both TMAP listeners write the same flag. Leave Naver's payload unchanged.
+      if tmap_details and peer is not None:
+        announcement["navi_debug"] = 1
+        tmap_data = json.dumps(announcement).encode("utf-8")
+      else:
+        tmap_data = data
       for port in DISCOVERY_PORTS:
-        channel.sendto(data, (destination, port))
+        channel.sendto(tmap_data if port in (7705, 17706) else data, (destination, port))
     if peer is None and not self.navd_active:
       self.navi_points = []
       self.navi_points_active = False
@@ -342,9 +353,9 @@ class NavigationService:
         self.xState, self.trafficState = planner.xState, planner.trafficState
 
     speed_fields = dict(zip(("v_cruise_kph", "carcruiseSpeed", "v_ego_kph"), speeds, strict=True))
-    return json.dumps(dict(header, **speed_fields, tbt_dist=self.guidance.xDistToTurn,
-                           sdi_dist=self.guidance.xSpdDist, active=self.controls_active,
-                           xState=self.xState, trafficState=self.trafficState))
+    return dict(header, **speed_fields, tbt_dist=self.guidance.xDistToTurn,
+                sdi_dist=self.guidance.xSpdDist, active=self.controls_active,
+                xState=self.xState, trafficState=self.trafficState)
 
 
   def receive_legacy_udp(self):

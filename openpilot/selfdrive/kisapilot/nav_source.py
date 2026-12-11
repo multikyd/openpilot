@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 import math
 import threading
 import time
+from typing import NamedTuple
 
 from openpilot.selfdrive.kisapilot.nav_signal_input import directional_signal, signal_from_sinf, usable_signal
 
@@ -13,6 +14,84 @@ PACKET_FIELDS = frozenset((
   "source", "bridge_version", "timestamp_ms", "raw_rgdata", "raw_naver",
   "raw_ssinf", "raw_sinf", "signal_update", "navi_state",
 ))
+
+
+class SectionAverage(NamedTuple):
+  stamp: float
+  source: str
+  limit: int
+  distance: int
+  kph: float
+
+
+def section_target(*sections):
+  # KYD: Use the same limit and distance ordering for braking and the app average.
+  return min(((speed, distance) for speed, distance, kind in sections
+              if kind in (2, 3) and speed > 0 and distance > 0), default=(0, 0))
+
+
+def _tmap_average(info, raw, limit, distance):
+  # KYD: KisaRgdata flattens the first SDI row and keeps Plus on RGData itself.
+  rows = raw.get("sdiInfo")
+  count = raw.get("sdiCount", 1)
+  first = rows[0] if isinstance(rows, list) and rows and type(count) is int and count > 0 else None
+  values = []
+  for prefix, record in (("nSdiBlock", first), ("nSdiPlusBlock", raw)):
+    keys = [prefix + suffix for suffix in ("Speed", "Dist", "Type")]
+    identity = tuple(info.get(key) for key in keys)
+    if identity[:2] != (limit, distance) or identity[2] not in (2, 3):
+      continue
+    key = prefix + "AverageSpeed"
+    if key in info:
+      value = info[key]
+    elif isinstance(record, dict) and all(type(record.get(k)) is int and record[k] == info[k] for k in keys):
+      value = record.get(key)
+    else:
+      return None
+    if type(value) not in (int, float) or not 0 < value <= 300:
+      return None
+    values.append(float(value))
+  # Equal limits and distances cannot distinguish two conflicting observations.
+  return values[0] if values and min(values) == max(values) else None
+
+
+def _with_section_average(packet, info, now):
+  # KYD: Stamp a matched observation before the source cache can replay it.
+  info = {k: v for k, v in info.items() if k not in ("_section_average", "_section_camera")}
+  source = packet.get("source")
+  if source not in ("naver-map", "tmap") or packet.get("simulation"):
+    return info
+  sections = []
+  for prefix in ("nSdiBlock", "nSdiPlusBlock"):
+    fields = tuple(info.get(prefix + suffix, 0) for suffix in ("Speed", "Dist", "Type"))
+    if any(field is not None and type(field) is not int for field in fields):
+      return info
+    if None not in fields:
+      sections.append(fields)
+  limit, distance = section_target(*sections)
+  if not 0 < limit <= 300 or not 0 < distance <= 1_000_000:
+    return info
+  camera_types = (0, 1, 2, 3, 7, 8, 75, 76, 100, 101)
+  if source == "tmap":
+    raw = packet.get("raw_rgdata")
+    raw = raw if isinstance(raw, dict) else {}
+    if raw.get("simulation"):
+      return info
+    average = _tmap_average(info, raw, limit, distance)
+    camera = any(info.get(prefix + "Type") in camera_types and type(info.get(prefix + "Dist")) is int
+                 and 0 < info[prefix + "Dist"] <= distance for prefix in ("nSdi", "nSdiPlus"))
+  else:
+    if (limit, distance) != (info.get("nSdiBlockSpeed"), info.get("nSdiBlockDist")):
+      return info
+    average = naver_section_average(packet, info)
+    if average is None:
+      return info
+    camera = any(isinstance(row, dict) and row.get("type") in camera_types
+                 and type(row.get("distance")) in (int, float) and 0 < row["distance"] <= distance
+                 for row in packet["raw_naver"]["safety"])
+  if average is not None:
+    info.update(_section_average=SectionAverage(now, source, limit, distance, average), _section_camera=camera)
+  return info
 
 
 def naver_section_average(packet, info):
@@ -45,10 +124,7 @@ def naver_section_average(packet, info):
 
 
 def fresh_section_average(sample, now):
-  if not isinstance(sample, tuple) or len(sample) != 2:
-    return None
-  stamp, average = sample
-  return average if 0 <= now-stamp < 2.5 else None
+  return sample.kph if isinstance(sample, SectionAverage) and 0 <= now - sample.stamp < 2.5 else None
 
 
 def valid_position(value):
@@ -148,10 +224,7 @@ class NaviSourceMux:
           if not valid_position(value):
             continue
           session.position_at = now
-          # Stamp before caching so a source switch cannot refresh an old observation.
-          average = naver_section_average(payload, value)
-          if average is not None:
-            value = dict(value, _section_average=(now, average))
+          value = _with_section_average(payload, value, now)
         packet = {**metadata, kind: value}
         session.guidance[kind] = (now, packet)
         outgoing[kind] = packet

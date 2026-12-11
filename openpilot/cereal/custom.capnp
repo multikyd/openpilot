@@ -59,6 +59,9 @@ struct KisaNavigation @0x81c2f05a394cf4af {
   bumpControlTarget @45 :Float32; # crossing speed in km/h for the selected cap
   sectionAverageKph @46 :Float32; # KYD: observed average, independent of the speed target
   sectionAverageValid @47 :Bool;
+  sectionKph @48 :Float32;
+  sectionReason @49 :Text;
+  sectionSpeedActive @50 :Bool;
 }
 
 struct SignalDisplay {

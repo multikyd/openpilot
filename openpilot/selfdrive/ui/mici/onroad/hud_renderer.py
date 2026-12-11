@@ -528,6 +528,26 @@ class HudRenderer(Widget):
     distance = f'{notice.distance:.0f}m' if notice.distance < 1000 else f'{notice.distance/1000:.1f}km'
     text(distance, cx, 73, 30, rl.WHITE, w-8, 30)
 
+    # KYD: Keep the original limit and distance visible
+    if notice.kind != 'CAM' or s.xSpdType != 4 or rect.width < 360 or s.bumpLearningText:
+      return
+    nav = sm['kisaNavigation']
+    reason = getattr(nav, 'sectionReason', '')
+    if not reason or nav.xSpdType != 4 or nav.xSpdLimitOrg != s.xSpdLimitOrg:
+      return
+    factor = 1. if s.is_metric else KM_TO_MILE
+    average = f'{nav.sectionAverageKph*factor:.1f}' if nav.sectionAverageValid else '--'
+    active = getattr(nav, 'sectionSpeedActive', False)
+    speed = sm['carState'].vCruiseCluster if active else nav.sectionKph
+    preview = str(round(speed*factor)) if 0 < speed < 255 else '--'
+    label = 'SET' if active else 'REF'
+    left, width = x+w+4, 104
+    center = left+width/2
+    rl.draw_rectangle_rounded(rl.Rectangle(left, y, width, h), .12, 8, rl.Color(0, 0, 0, 205))
+    text(f'AVG {average}', center, 16, 19, rl.WHITE, width-8, 22)
+    text(f'{label} {preview}', center, 44, 22, rl.Color(95, 220, 255, 255), width-8, 25)
+    text(reason, center, 72, 18, rl.WHITE, width-8, 21)
+
   # KYD UI: Draw the left-side ego vehicle, TPMS, brake lamps and four gap slots.
   def _draw_car_stat(self, rect: rl.Rectangle) -> None:
     """Draw KisaPilot-style CAR Status."""
