@@ -105,6 +105,37 @@ class TestSingleLaneReference(unittest.TestCase):
     self.assertLessEqual(guard.accel,.15)
     self.assertEqual(guard.update(self.m,self.c,0.,-.001,self.t+.05,self.t+.05,enabled=True),-.001)
 
+  def test_stopping_model_path_still_uses_the_verified_near_corridor(self):
+    self.c.vEgo = 4.
+    self.m.position.x = np.r_[np.linspace(0., 8.7, 24), np.linspace(8.7, 8.4, 9)]
+    self.m.position.y = np.zeros(33)
+    guard = ModelNarrowRoadGuard()
+    for _ in range(50):
+      self.t += .05
+      out = guard.update(self.m, self.c, 0., 0., self.t, self.t, enabled=True)
+    self.assertEqual(guard.reason, 'single tracking')
+    self.assertGreater(out, 0.)
+    self.assertLessEqual(guard.accel, .15)
+
+    # The same prediction must yield when the measured edge uses the margin.
+    self.m.roadEdges[1].y[:] = 1.2
+    self.t += .05
+    self.assertEqual(guard.update(self.m, self.c, 0., 0., self.t, self.t, enabled=True), 0.)
+
+  def test_stopping_model_path_requires_a_monotonic_prefix_and_full_coverage(self):
+    self.c.vEgo = 4.
+    self.m.position.y = np.zeros(33)
+    for case in ('reversal before horizon', 'stops before horizon'):
+      with self.subTest(case=case):
+        self.ref = SingleLaneReference()
+        if case == 'reversal before horizon':
+          self.m.position.x = np.linspace(0., 8.7, 33)
+          self.m.position.x[8] = self.m.position.x[7]-.1
+        else:
+          self.m.position.x = np.linspace(0., 5.9, 33)
+        self.assertEqual(max(self.tick(50, model_mode=True)), 0.)
+        self.assertFalse(self.ref.supported)
+
   def test_moderate_painted_right_line_maintains_confirmed_width(self):
     self.tick(40)
     self.m.laneLineProbs[2]=.28;self.m.laneLineStds[2]=.37

@@ -17,11 +17,20 @@ class SingleLaneReference:
     self.stations = self.target_y = self.bound_margin = None
 
   @staticmethod
-  def samples(line, stations):
+  def samples(line, stations, *, allow_stop_tail=False):
     x, y = np.asarray(line.x, dtype=float), np.asarray(line.y, dtype=float)
     if (len(x) < 8 or len(x) != len(y) or not np.all(np.isfinite(x)) or
-        not np.all(np.isfinite(y)) or np.any(np.diff(x) <= 0.) or
-        x[0] > .5 or x[-1] < stations[-1]):
+        not np.all(np.isfinite(y)) or x[0] > .5):
+      raise ValueError('invalid local geometry')
+    if allow_stop_tail:
+      # A stopping prediction can repeat or retreat beyond the local horizon.
+      # Use the first pass through the horizon and validate its forward order.
+      reach = np.flatnonzero(x >= stations[-1])
+      if not len(reach):
+        raise ValueError('invalid local geometry')
+      end = int(reach[0])+1
+      x, y = x[:end], y[:end]
+    if np.any(np.diff(x) <= 0.) or x[-1] < stations[-1]:
       raise ValueError('invalid local geometry')
     return np.interp(stations, x, y)
 
@@ -53,7 +62,8 @@ class SingleLaneReference:
       stations = np.linspace(0., max(6., min(12., cs.vEgo+2.)), 9)
       left = self.samples(model.laneLines[1], stations)
       right = self.samples(model.laneLines[2], stations)
-      predicted = self.samples(model.position, stations) if path is None else np.interp(stations, path[:,0], path[:,1])
+      predicted = (self.samples(model.position, stations, allow_stop_tail=True) if path is None
+                   else np.interp(stations, path[:,0], path[:,1]))
       edge = self.samples(model.roadEdges[1], stations)
       if not np.all(np.isfinite(predicted)) or abs(predicted[0]) > .8:
         raise ValueError('invalid path')
