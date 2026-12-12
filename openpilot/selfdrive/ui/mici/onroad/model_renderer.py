@@ -148,7 +148,7 @@ class ModelRenderer(Widget):
     model = sm['modelV2']
     radar_state = sm['radarState'] if sm.valid['radarState'] else None
     lead_one = radar_state.leadOne if radar_state else None
-    render_lead_indicator = radar_state is not None
+    render_lead_indicator = radar_state is not None and sm.alive['radarState']
 
     # Update model data when needed
     model_updated = sm.updated['modelV2']
@@ -169,7 +169,7 @@ class ModelRenderer(Widget):
 
     if render_lead_indicator:
       self._update_leads(sm)
-      # Vehicle tracking/lamp boxes replace the coloured road bars.
+      self._draw_lead_indicator()
     else:
       self._lead_vehicles = [LeadVehicle(), LeadVehicle()]
 
@@ -206,7 +206,7 @@ class ModelRenderer(Widget):
     lane = self._path.raw_points
     opacity = 0.4 if ui_state.status == UIStatus.DISENGAGED else 0.8
     for lead, (present, d_rel, y_rel) in zip(self._lead_vehicles, leads, strict=True):
-      visible = available and present and d_rel < MAX_DRAW_DISTANCE and len(lane) > 0
+      visible = available and present and 0.0 < d_rel < MAX_DRAW_DISTANCE and len(lane) > 0
       # snap to a new vehicle instead of sliding over
       if not visible or abs(y_rel - lead.y_filter.x) > 3.0:
         lead.d_filter.initialized = lead.y_filter.initialized = False
@@ -222,10 +222,14 @@ class ModelRenderer(Widget):
     z = np.interp(x, self._path.raw_points[:, 0], self._path.raw_points[:, 2]) + self._path_offset_z
     corners = np.vstack((np.column_stack((x, y + LEAD_BAR_WIDTH / 2, z)), np.column_stack((x, y - LEAD_BAR_WIDTH / 2, z))[::-1]))
     pts = self._car_space_transform @ corners.T
+    if not np.isfinite(pts).all() or np.any(pts[2] <= 1e-6):
+      return np.empty((0, 2), dtype=np.float32)
     bar = (pts[:2] / pts[2]).T
 
     far, near = bar[[0, 3]], bar[[1, 2]]
     length = np.linalg.norm(near.mean(axis=0) - far.mean(axis=0))
+    if length <= 1e-6:
+      return np.empty((0, 2), dtype=np.float32)
     bar[[1, 2]] = far + (near - far) * np.clip(length, 3.0, LEAD_BAR_LENGTH) / length
     return bar.astype(np.float32)
 
@@ -320,11 +324,11 @@ class ModelRenderer(Widget):
   # KYD UI: Keep the local lead indicator behavior near the path.
   def _draw_lead_indicator(self):
     offset = np.array([self._rect.x, self._rect.y], dtype=np.float32)
+    color = (218, 202, 37) if 0 < ui_state.radarDRel < 149 else (100, 255, 100)
     for lead in self._lead_vehicles:
-      if 0 < ui_state.radarDRel < 149:
-        draw_polygon(self._rect, lead.bar + offset, rl.Color(218, 202, 37, int(255 * lead.fade_filter.x)))
-      else:
-        draw_polygon(self._rect, lead.bar + offset, rl.Color(100, 255, 100, int(255 * lead.fade_filter.x)))
+      alpha = int(255 * lead.fade_filter.x)
+      if lead.bar.size and alpha > 0:
+        draw_polygon(self._rect, lead.bar + offset, rl.Color(*color, alpha))
 
   # KYD UI: Limit the projected path length using KYD geometry.
   @staticmethod
