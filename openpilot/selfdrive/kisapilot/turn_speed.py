@@ -7,7 +7,7 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 def turn_factor(value):
   if value is None or not math.isfinite(value):
     return 1.
-  return 0. if value == 0. else min(1.2, max(.8, value))
+  return 0. if value == 0. else min(2.0, max(.8, value))
 
 
 def lane_numbers(payload):

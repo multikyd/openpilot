@@ -32,6 +32,14 @@ class TestNavigationTurnSpeed(unittest.TestCase):
       for factor in (.8, .9, 1., 1.1, 1.2):
         self.assertAlmostEqual(turn_target(code, factor), base*factor)
 
+  def test_factor_above_previous_limit(self):
+    for value, expected in ((1.25, 1.25), (2.0, 2.0), (2.1, 2.0)):
+      with self.subTest(value=value):
+        factor = turn_factor(value)
+        self.assertEqual(factor, expected)
+        self.assertAlmostEqual(turn_target(12, factor), 30. * expected)
+        self.assertAlmostEqual(turn_target(13, factor), 25. * expected)
+
   def test_lane_count_and_width(self):
     self.assertEqual(lane_numbers(dict(currentLane='3', nLaneCount=3)), (3, 3))
     self.assertEqual(lane_numbers(dict(currentLane=4, nLaneCount=3)), (3, 0))
