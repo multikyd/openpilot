@@ -352,6 +352,29 @@ class TestLanePositionGuard(unittest.TestCase):
     self.k = 0.
     self.assertLess(self.tick(60)[-1], self.k)
 
+  def test_small_early_straight_recovery_requires_confirmed_middle_geometry(self):
+    for case in ('safe', 'weak paint', 'curve', 'near left boundary'):
+      with self.subTest(case=case):
+        self.setUp()
+        self.k = .0008 if case != 'curve' else .004
+        self.md.meta.laneWidthLeft = self.md.meta.laneWidthRight = 3.2
+        self.md.laneLineProbs[0] = self.md.laneLineProbs[3] = .8
+        self.md.position.y[:] = 0.
+        center = -.45 if case == 'near left boundary' else -.30
+        for line, y in zip(self.md.laneLines, (-5.25, -1.75, 1.75, 5.25), strict=True):
+          line.y[:] = y+center
+        if case == 'weak paint':
+          self.md.laneLineProbs[2] = .75
+        if case == 'near left boundary':
+          self.md.position.y[:] = -np.clip(self.md.position.x/12., 0., 1.)
+        values = self.tick(6)
+        self.assertEqual(values[:3], [self.k]*3)
+        if case == 'safe':
+          self.assertLess(values[-1], self.k)
+          self.assertLessEqual((self.k-min(values))*self.cs.vEgo**2, .08)
+        else:
+          self.assertEqual(values[-1], self.k)
+
   def test_reliable_left_can_continue_when_other_boundary_weakens(self):
     self.tick(35);self.md.laneLineProbs[2]=.25;self.md.laneLineStds[2]=.5
     self.assertLess(self.tick(20)[-1],self.k)

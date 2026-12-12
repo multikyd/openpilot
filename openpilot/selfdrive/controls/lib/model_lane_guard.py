@@ -349,8 +349,14 @@ class LanePositionGuard:
         self.confirm = min(1.,self.confirm+dt) if error < -.04 and safe_left > .08 else 0.
         confidence = min(float(np.interp(probs[source],[.65,.9],[.35,1.])),
                          float(np.interp(stds[source],[.12,.45],[1.,.2])))
-        target = (-min(.3,2.*min(.35,-error-.03)*cs.vEgo**2/lookahead**2)*confidence
-                  if self.confirm >= .4 else 0.)
+        # After a brief loss of lane mode, freshly corroborated straight
+        # geometry can start a small recovery before the full confirmation.
+        early_straight = (middle_context and min(probs[1], probs[2]) >= .85 and
+                          max(stds[1], stds[2]) < .2 and abs(curvature) <= .0015 and
+                          (left[0]+right[0])*.5 < -.25 and safe_left > .15)
+        limit = .3 if self.confirm >= .4 else .08 if early_straight and self.confirm >= .2 else 0.
+        demand = 2.*float(np.clip(-error-.03, 0., .35))*cs.vEgo**2/lookahead**2
+        target = -min(limit,demand)*confidence
         self.observed_stamp = stamp
       else:
         recent = self.observed_stamp is not None and 0. <= stamp-self.observed_stamp <= .35

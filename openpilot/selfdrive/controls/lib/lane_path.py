@@ -38,6 +38,7 @@ class LanePlanner:
     self.lane_center_offset_filtered = FirstOrderFilter(0.0, 0.8, DT_MDL)
     self.lane_center_offset = self.params.get("LaneCenterOffset", return_default=True)
     self.applied_lane_center_offset = 0.0
+    self.applied_near_left_offset = 0.0
     self.lane_center_curvature = 0.0
     self.curvature = 0.0
     self.lane_position_geometry = None
@@ -190,41 +191,41 @@ class LanePlanner:
     model = self.narrow_road_model
     if not (self.lane_position_ready and model is not None and
             np.isfinite(CS.vEgo) and CS.vEgo > 0.):
-      return 0., None
+      return 0., None, None
     near = path_xyz[(path_xyz[:,0] >= -.05) & (path_xyz[:,0] <= min(15., CS.vEgo+3.)), :2]
     if len(near) < 3 or not np.all(np.isfinite(near)) or not np.all(np.diff(near[:,0]) > 0.) or near[0,0] > .5:
-      return 0., None
+      return 0., None, None
     try:
       probs, stds = model.laneLineProbs, model.laneLineStds
       if not all(.65 <= probs[i] <= 1. and 0. <= stds[i] < .25 for i in (1, 2)):
-        return 0., None
+        return 0., None, None
       stations = np.maximum(near[:,0], 0.)
       left = SingleLaneReference.samples(model.laneLines[1], stations)
       right = SingleLaneReference.samples(model.laneLines[2], stations)
       if np.any(left >= right):
-        return 0., None
+        return 0., None, None
       path_y = near[:,1]+offset
       left_bound = left+1.25+.3*stds[1]
       if len(model.roadEdgeStds) and 0. <= model.roadEdgeStds[0] < .6:
         edge = SingleLaneReference.samples(model.roadEdges[0], stations)
         left_bound = np.maximum(left_bound, edge+1.25+.4*model.roadEdgeStds[0])
-      low = min(0., float(np.max(left_bound-path_y)))
+      clearance = path_y-left_bound
+      low = min(0., float(-np.min(clearance)))
       if not rightmost or len(model.roadEdgeStds)<2 or not 0. <= model.roadEdgeStds[1] < .6:
-        return low, None
+        return low, None, (stations, clearance)
       edge = SingleLaneReference.samples(model.roadEdges[1], stations)
       right_bound = np.minimum(right-1.25-.3*stds[2], edge-1.25-.4*model.roadEdgeStds[1])
       target = (left+right)*.5+EDGE_LANE_PREFERENCE
-      return low, float(np.min(np.minimum(target, right_bound)-path_y))
+      return low, float(np.min(np.minimum(target, right_bound)-path_y)), (stations, clearance)
     except (AttributeError, IndexError, TypeError, ValueError):
-      return 0., None
+      return 0., None, None
 
-  def _apply_lane_preference(self, CS, path_xyz, offset, preference, rightmost, position_delta):
+  def _apply_lane_preference(self, CS, preference, rightmost, position_delta, low, high):
     previous = self.applied_lane_center_offset
     step = .03*DT_MDL
     if not rightmost:
       if preference >= 0.:
         return preference
-      low, _ = self._lane_preference_limits(CS, path_xyz, offset)
       return max(preference, low, min(0.,previous)-step)
 
     if (CS.leftBlinker or CS.rightBlinker or getattr(CS, 'steeringPressed', False) or
@@ -232,7 +233,6 @@ class LanePlanner:
       return 0.
     if self.lane_position_candidate != 'right' or getattr(CS, 'rightBlindspot', False):
       return min(0.,previous+step)
-    low, high = self._lane_preference_limits(CS, path_xyz, offset, rightmost=True)
     if high is None:
       return min(0.,previous+step)
     # Blend out the straight preference as the existing curve profile takes over.
@@ -243,6 +243,31 @@ class LanePlanner:
     blended = float(np.clip(target, previous-step, previous+step))
     limit = max(-.1,high) if straight_weight > 0. else max(0.,high)
     return max(low, min(blended, limit))
+
+  def _near_left_preference(self, path_x, requested, applied, corridor, *, eligible):
+    # A distant pinch point can block a uniform offset while the near path
+    # still has clearance. Let at most 2 cm fade out before the pinch point.
+    previous = self.applied_near_left_offset
+    self.applied_near_left_offset = -min(0., applied)
+    remaining = applied-requested
+    if not eligible or corridor is None or remaining <= 0. or abs(self.lane_center_curvature) > .002:
+      return 0.
+    stations, clearance = corridor
+    available = clearance+applied
+    tight = np.flatnonzero(available <= 1e-6)
+    if not len(tight) or stations[tight[0]] < 6.:
+      return 0.
+    end = stations[tight[0]]
+
+    def weight(x):
+      t = np.clip((x-2.)/(end-2.), 0., 1.)
+      return (1.-t)**3*(1.+3.*t+6.*t**2)
+
+    near_weights = weight(stations[:tight[0]])
+    room = float(np.min(available[:tight[0]]/near_weights))
+    shift = min(.02, remaining, room, max(0., previous+applied+.03*DT_MDL))
+    self.applied_near_left_offset += shift
+    return -shift*weight(path_x)
 
   def _get_lane_position_offset(self, CS, laneline_active, *, lane_center_offset=0.):
     # Reproduce manual CameraLateralOffsetM choices without writing global Params.
@@ -456,11 +481,19 @@ class LanePlanner:
         position_offset = float(np.clip(position_offset, min(0., low-base_point), max(0., high-base_point)))
         self.lane_position_offset = position_offset
         self.effective_camera_offset = self.total_camera_offset+position_offset/(2.+max(0., self.d_prob))
+    low, high, corridor = (self._lane_preference_limits(CS, path_xyz, base_offset+position_offset, rightmost=rightmost)
+                           if rightmost or lane_center_offset < 0. else (0., None, None))
+    requested_offset = lane_center_offset
     lane_center_offset = self._apply_lane_preference(
-      CS, path_xyz, base_offset+position_offset, lane_center_offset, rightmost, position_offset-previous_position_offset)
+      CS, requested_offset, rightmost, position_offset-previous_position_offset, low, high)
     self.applied_lane_center_offset = lane_center_offset
+    middle_geometry = (self.lane_position_class == 'unknown' and self.lane_width_left>2.2 and
+                       self.lane_width_right>2.2 and geometry is not None and geometry[0]>.3 and geometry[1]>.3)
+    near_offset = self._near_left_preference(
+      path_xyz[:,0], requested_offset, lane_center_offset, corridor,
+      eligible=middle_geometry or self.lane_position_class in ('left','left_open','middle'))
     base_path = path_xyz.copy()
-    base_path[:,1] += base_offset + position_offset + lane_center_offset
+    base_path[:,1] += base_offset + position_offset + lane_center_offset + near_offset
     # Only narrow rightmost corridors get this preference, in either path mode.
     requested_shift = ((.04-self.effective_camera_offset)*(2.+self.lane_path_weight)
                        - min(0.,lane_center_offset))
@@ -484,14 +517,12 @@ class LanePlanner:
       self.narrow_road_model, CS, path_xyz, self.lane_center_curvature, lane_center_offset,
       enabled=(laneline_active and self.lane_position_ready and self.narrow_right_ready and
                self.lane_change_multiplier>.5 and
-               (middle_lane or self.lane_position_class in ('middle','left_open') or
-                (self.lane_position_class == 'unknown' and self.lane_width_left>2.2 and
-                 self.lane_width_right>2.2 and self.lane_position_geometry is not None and
-                 self.lane_position_geometry[0]>.3 and self.lane_position_geometry[1]>.3)) and
+               (middle_lane or self.lane_position_class in ('middle','left_open') or middle_geometry) and
                self.narrow_right_shift == 0.),
       middle_lane=middle_lane)
     path_xyz[:,1] += center_shift
-    self.offset_total = self._road_bias_filter.x + lane_center_offset + position_offset + self.narrow_right_shift + self.boundary_shift + center_shift
+    self.offset_total = (self._road_bias_filter.x + position_offset - self.applied_near_left_offset
+                         + max(0., lane_center_offset) + self.narrow_right_shift + self.boundary_shift + center_shift)
 
 
   def calculate_plan_yaw_and_yaw_rate(self, path_xyz):

@@ -30,6 +30,8 @@ class StraightStopSteering:
   def reset(self):
     self.model_stamp = self.straight_since = self.last_straight = None
     self.launch_started = None
+    self.launch_updated_at = None
+    self.launch_angle = 0.
     self.stopped = False
 
   @staticmethod
@@ -71,7 +73,7 @@ class StraightStopSteering:
 
   def update(self, requested, actual, neutral, speed, now, model, stamp, *, active, standstill, enabled, stopping):
     if (not enabled or speed > 4.4 or not all(math.isfinite(v) for v in (requested, actual, neutral, speed, now, stamp)) or
-        not 0. <= now-stamp <= .2 or abs(actual-neutral) > 12. or abs(requested-neutral) > 16.):
+        not 0. <= now-stamp <= .2):
       self.reset()
       return requested
     if stamp != self.model_stamp:
@@ -92,17 +94,24 @@ class StraightStopSteering:
       return requested
     if self.stopped:
       self.stopped = False
-      if confirmed and speed <= .8:
-        self.launch_started = now
+      if confirmed and speed <= .8 and abs(actual-neutral) <= 12.:
+        self.launch_started = self.launch_updated_at = now
+        self.launch_angle = actual
 
     if self.launch_started is not None:
       elapsed = now-self.launch_started
-      # Start near the calibrated straight angle; blend back as fresh model frames arrive.
-      release = max((elapsed-.6)/1.25, (speed-2.2)/2.2)
-      if confirmed and 0. <= elapsed and release < 1.:
-        return neutral + max(0., release)*(requested-neutral)
+      if confirmed and elapsed >= 0.:
+        # A large residual curve request is expected at re-engagement. Unwind
+        # from the measured angle, then blend in the model without an angle step.
+        release = min(1., max(0., (elapsed-.6)/1.25, (speed-2.2)/2.2))
+        target = neutral+release*(requested-neutral)
+        step = 12.*min(.05, max(0., now-self.launch_updated_at))
+        self.launch_angle = float(np.clip(target, self.launch_angle-step, self.launch_angle+step))
+        self.launch_updated_at = now
+        if release < 1. or self.launch_angle != target:
+          return self.launch_angle
       self.launch_started = None
-    if confirmed and stopping and speed < 2.8:
+    if confirmed and stopping and speed < 2.8 and abs(actual-neutral) <= 12. and abs(requested-neutral) <= 16.:
       blend = min(1., max(0., (2.8-speed)/1.8))
       return requested + blend*(neutral-requested)
     return requested

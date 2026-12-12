@@ -161,6 +161,38 @@ class TestLaneCenterOffset(unittest.TestCase):
     self.assertLessEqual(max(-np.diff(values)), .03*lane_module.DT_MDL+1e-10)
     self.assertAlmostEqual(values[-1], .04-.05, places=7)
 
+  def test_narrow_lane_keeps_only_a_small_near_preference_before_a_pinch(self):
+    self.lp.lanefull_mode = True
+    self.lp.lane_center_offset = -.05
+    self.lp.total_camera_offset = .01
+    self.lane_path(width=2.65)
+    self.cs.leftLaneLine = 21
+    self.lp.lane_width_left = self.lp.lane_width_right = 3.2
+    self.lp.lane_position_geometry = (.8, .8, .15, .9, -5., 5., -1.325, 1.325)
+    for _ in range(70):
+      self.step_transition()
+    self.assertEqual(self.lp.lane_position_class, 'left_open')
+
+    model = self.lp.narrow_road_model
+    model.roadEdgeStds[0] = .15
+    edge = model.roadEdges[0]
+    edge.y[6] = -1.30
+    path, active = self.step_transition()
+    self.assertTrue(active)
+    self.assertAlmostEqual(self.lp.applied_lane_center_offset, 0.)
+    self.assertAlmostEqual(path[0,1], .01-.02)
+    self.assertAlmostEqual(path[6,1], .01)
+    self.assertTrue(np.all(np.diff(path[:7,1]) >= -1e-12))
+    minimum = np.maximum(model.laneLines[1].y+1.265, edge.y+1.31)
+    self.assertTrue(np.all(path[:,1] >= minimum-1e-12))
+
+    edge.y[2] = -1.30
+    bounded, _ = self.step_transition()
+    np.testing.assert_allclose(bounded[:,1], .01, atol=1e-7)
+    edge.y[2] = -5.
+    restored, _ = self.step_transition()
+    self.assertAlmostEqual(restored[0,1], .01-.03*lane_module.DT_MDL)
+
   def test_missing_line_confidence_and_driver_override_release_left_preference(self):
     self.lp.lanefull_mode = True
     self.lp.lane_center_offset = -.05

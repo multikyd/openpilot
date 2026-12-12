@@ -53,13 +53,36 @@ class TestStraightStopSteering(unittest.TestCase):
   def test_launch_removes_old_request_and_blends_back(self):
     for _ in range(8):
       self.tick(speed=0., active=False, standstill=True)
-    self.assertAlmostEqual(self.tick(requested=11., speed=.31, stopping=False), -.75)
-    self.assertAlmostEqual(self.tick(requested=-3., speed=.6, stopping=False), -.75)
+    self.assertAlmostEqual(self.tick(requested=11., actual=-.75, speed=.31, stopping=False), -.75)
+    self.assertAlmostEqual(self.tick(requested=-3., actual=-.75, speed=.6, stopping=False), -.75)
     for _ in range(15):
       blended = self.tick(requested=-6., speed=2.8, stopping=False)
     self.assertGreater(blended, -6.)
     self.assertLess(blended, -.75)
     self.assertEqual(self.tick(requested=-6., speed=4.5, stopping=False), -6.)
+
+  def test_large_residual_request_unwinds_from_actual_angle_without_bypassing_launch(self):
+    for _ in range(8):
+      self.tick(speed=0., actual=5.3, active=False, standstill=True)
+    outputs = [self.tick(requested=8., actual=5.3, speed=.31, stopping=False)]
+    for _ in range(10):
+      outputs.append(self.tick(requested=21.1, actual=5.3, speed=.5, stopping=False))
+    self.assertAlmostEqual(outputs[0], 5.3)
+    self.assertLessEqual(max(abs(np.diff(outputs))), 12.*.05+1e-9)
+    self.assertLess(outputs[-1], 0.)
+    self.assertIsNotNone(self.guard.launch_started)
+    for _ in range(10):
+      outputs.append(self.tick(requested=-5., speed=2.8, stopping=False))
+    self.assertLessEqual(max(abs(np.diff(outputs))), 12.*.05+1e-9)
+
+  def test_turn_evidence_releases_an_active_launch(self):
+    for _ in range(8):
+      self.tick(speed=0., active=False, standstill=True)
+    self.tick(requested=21., actual=4., speed=.4, stopping=False)
+    self.assertIsNotNone(self.guard.launch_started)
+    self.model.meta.desire = 'turnRight'
+    self.assertEqual(self.tick(requested=-17., speed=.5, stopping=False), -17.)
+    self.assertIsNone(self.guard.launch_started)
 
   def test_curves_maneuvers_and_missing_geometry_preserve_the_original_request(self):
     for kind in ('curved lane', 'curved path', 'intent', 'missing geometry', 'driver override'):
