@@ -110,6 +110,31 @@ class TestLeadGapReserve(unittest.TestCase):
     self.assertAlmostEqual(v, 9.8)
     self.assertAlmostEqual(j, -2.)
 
+  def test_easing_radar_lead_releases_comfort_braking_with_projected_room(self):
+    speed = 41. / 3.6
+    self.lead.radar, self.lead.radarTrackId = True, 47
+    self.lead.dRel, self.lead.vRel, self.lead.vLead, self.lead.aLeadK = 13.5, -1.1, speed-1.1, -.45
+    for _ in range(35):
+      self.lead.dRel -= .035
+      cap = self.tick(speed=speed)
+    self.assertLess(cap, -.65)
+    self.lead.vRel, self.lead.vLead, self.lead.aLeadK = -.55, speed-.55, -.25
+    previous = self.helper.cap
+    for _ in range(13):
+      self.lead.dRel -= .55*.05
+      self.time += .05
+      cap = self.helper.update(self.lead, speed, .9, 3., self.time, self.time, True,
+                               desired_distance=18., planned_accel=-.6, previous_accel=cap)
+      self.assertLessEqual(self.helper.cap-previous, .06+1e-9)
+      previous = self.helper.cap
+    self.assertGreater(cap, -.6)
+    self.assertEqual(apply_lead_gap_cap(-.6, speed, 0., cap, speed, .2, -.6, .05)[0], -.6)
+    self.lead.aLeadK = -1.1
+    self.time += .05
+    cap = self.helper.update(self.lead, speed, .9, 3., self.time, self.time, True,
+                             desired_distance=18., planned_accel=-1.6, previous_accel=-.6)
+    self.assertEqual(apply_lead_gap_cap(-1.6, speed, 0., cap, speed, .2, -.6, .05)[0], -1.6)
+
   def test_no_action_at_generous_gap(self):
     self.lead.dRel = 40.
     self.assertIsNone(self.tick(80))

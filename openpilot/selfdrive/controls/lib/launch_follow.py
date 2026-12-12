@@ -12,6 +12,7 @@ class LaunchFollow:
     self.armed = False
     self.started = None
     self.extra = 0.
+    self.opening = False
 
   def update(self, *, now, stamp, enabled, can_accelerate, speed, target_speed, normal_max,
              lead, other, follow):
@@ -61,12 +62,12 @@ class LaunchFollow:
       self.started = now
     if self.started is not None and now-self.started > 8.:
       self.armed = False
-    opening = (self.armed and self.started is not None and can_accelerate and
-               target_speed > speed+.5 and lead.vRel > .35 and
-               lead.dRel > max(4., 2.5+follow*speed))
+    self.opening = (self.armed and self.started is not None and can_accelerate and
+                    target_speed > speed+.5 and lead.vRel > .35 and
+                    lead.dRel > max(4., 2.5+follow*speed))
     if not can_accelerate:
       self.extra = 0.
-    elif opening:
+    elif self.opening:
       self.extra = min(.35, max(0., 1.8-normal_max), self.extra+.2*dt)
     else:
       self.extra = max(0., self.extra-.35*dt)

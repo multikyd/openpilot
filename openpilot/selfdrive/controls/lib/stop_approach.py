@@ -73,13 +73,20 @@ class StopApproach:
                           lead.vLead > 1.5 and -.65 <= lead.vRel <= 1.5 and
                           -.8 < lead.aLeadK < .3 and accel < -.1 and
                           lead.dRel >= max(4.5, 2.0 + speed*.7, desired_distance-2.0))
-    self.easing_confirm = self.easing_confirm+dt if easing or matched_low_speed or close_queue_easing else 0.
-    target = min(.8, .15*speed) if self.easing_confirm >= .3 else 0.
+    # A moving lead that has eased or begun to pull away can use the soft
+    # approach reference a little sooner if the projected gap still has room.
+    projected_gap = lead.dRel + min(0., lead.vRel) + .5*min(0., lead.aLeadK)
+    rolling_easing = (self.confirm >= 1. and self.brake_age <= 4. and 1.2 < speed < 30./3.6 and
+                      lead.vLead > 1.25 and lead.aLeadK >= -.4 and accel < -.1 and
+                      (lead.vRel >= .25 or (speed <= 3. and lead.vRel >= -.5)) and
+                      projected_gap >= max(stop_distance+.6, 2.5+.55*speed, desired_distance-.45))
+    self.easing_confirm = self.easing_confirm+dt if easing or matched_low_speed or close_queue_easing or rolling_easing else 0.
+    target = min(.8, .15*speed) if self.easing_confirm >= (.2 if rolling_easing else .3) else 0.
     # Strong/renewed braking, closing or short room returns to the original goal.
-    if not (matched_low_speed or close_queue_easing) and (lead.aLeadK <= -.9 or lead.vRel <= -1.8 or lead.dRel < desired_distance):
+    if not (matched_low_speed or close_queue_easing or rolling_easing) and (lead.aLeadK <= -.9 or lead.vRel <= -1.8 or lead.dRel < desired_distance):
       self.bias = 0.
     else:
-      rate = (.8 if matched_low_speed or close_queue_easing else .35) if target > self.bias else .8
+      rate = (.8 if matched_low_speed or close_queue_easing or rolling_easing else .35) if target > self.bias else .8
       self.bias += max(-rate*dt, min(rate*dt, target-self.bias))
     if not 1.2 < speed < 30./3.6 or lead.vLead <= .5:
       self.bias = 0.

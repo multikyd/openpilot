@@ -45,6 +45,65 @@ class TestLaneCurveExitGuard(unittest.TestCase):
       for i in range(9, 18):
         self.assertIsNone(self.sample(i*.05))
 
+  def setup_opening_bend(self, side=1):
+    self.setup_bend(side)
+    x = np.linspace(0., 60., 33)
+    center = side*(.0038*x*x-.00023*x*x*x/6.-.07)
+    self.model.laneLines = [NS(x=x, y=center+shift) for shift in (-4.35,-1.45,1.45,4.35)]
+    self.plan.dPathPoints = [-.12*side]
+    return center, x
+
+  def test_geometry_can_unwind_near_center_after_a_bend_in_either_direction(self):
+    for side in (-1, 1):
+      self.setup_opening_bend(side)
+      for _ in range(30):
+        self.assertIsNone(self.sample(0.))
+      for i in range(1, 7):
+        result = self.sample(.05*i)
+      self.assertIsNotNone(result)
+      self.assertEqual(result[0], side)
+      self.assertGreater(result[1], .005)
+      self.assertLess(result[1], .008)
+      self.assertGreater(result[2], .5)
+
+  def test_opening_geometry_does_not_ease_a_tightening_bend_or_outside_car(self):
+    for kind in ('tightening', 'outside', 'weak paint', 'too narrow', 'straight'):
+      with self.subTest(kind=kind):
+        center, x = self.setup_opening_bend()
+        if kind == 'tightening':
+          center = .002*x*x+.00025*x*x*x/6.-.07
+          self.model.laneLines = [NS(x=x, y=center+shift) for shift in (-4.35,-1.45,1.45,4.35)]
+        elif kind == 'outside':
+          for line in self.model.laneLines:
+            line.y += .2
+        elif kind == 'weak paint':
+          self.model.laneLineProbs[1] = .35
+        elif kind == 'too narrow':
+          self.model.laneLines[1].y += .5
+        else:
+          self.plan.curvatures *= 0.
+          self.model.action.desiredCurvature = 0.
+        for i in range(12):
+          self.assertIsNone(self.sample(.05*i))
+
+  def test_opening_geometry_fades_on_paint_loss_and_resets_on_override(self):
+    self.setup_opening_bend()
+    for i in range(10):
+      before = self.sample(.05*i)
+    self.assertIsNotNone(before)
+    self.model.laneLineProbs[1] = .25
+    after = self.sample(.65)
+    self.assertIsNotNone(after)
+    self.assertGreaterEqual(after[1], before[1])
+    self.assertLess(after[2], before[2])
+    self.assertIsNone(self.sample(.75))
+    self.model.laneLineProbs[1] = .95
+    for i in range(16, 23):
+      self.sample(.05*i)
+    self.cs.steeringPressed = True
+    self.assertIsNone(self.sample(1.15))
+    self.assertIsNone(self.guard.geometry_seen)
+
   def test_weak_paint_can_only_continue_a_confirmed_exit_briefly(self):
     self.setup_bend()
     self.model.laneLineProbs[2] = .25

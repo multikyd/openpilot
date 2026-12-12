@@ -69,15 +69,28 @@ class LeadGapReserve:
     if deficit > 1. and lead.vRel < .5:
       # Restore a moving time gap even when lead speed temporarily equals ours.
       target = min(target, -min(1.6, (closing+deficit/2.5)/1.4))
+    # Use the moving gap to taper extra comfort braking as the lead eases.
+    # Allow for 1.25 s of closing travel and ongoing lead braking.
+    projected_gap = lead.dRel - 1.25*closing + .5*1.25**2*min(0., lead.aLeadK)
+    comfort_easing = (lead.radar and lead.radarTrackId >= 0 and lead.modelProb >= .9 and
+                      abs(lead.dPath) <= 1. and lead.vLead > 1.5 and closing < 1. and
+                      lead.aLeadK >= -.4 and speed <= 50. / 3.6 and planned_accel is not None and
+                      math.isfinite(planned_accel) and planned_accel >= -.9 and
+                      projected_gap >= max(stop_distance+1., 2.5+.65*speed))
+    if comfort_easing:
+      target = max(target, -.35*min(1., closing/.75))
+
     # Match a slowing lead earlier, before the remaining gap demands hard braking.
     # Fade the extra request at crawl speed and leave the final stop to MPC.
     self.approach_target = None
     # A close, already-confirmed lead can start braking before closing speed builds.
     queue_approach = (speed <= 5.5 and .15 <= closing < .45 and
                       lead.aLeadK <= -.2 and lead.dRel <= reserve + 1.5)
+    early_braking = (.15 <= closing < .45 and lead.aLeadK <= -.45 and
+                     lead.dRel <= reserve + 2.)
     normal_approach = closing >= .45 and lead.aLeadK <= -.25 and within_closing_range
     if (lead.radar and lead.radarTrackId >= 0 and lead.modelProb >= .9 and abs(lead.dPath) <= 1. and
-        2.5 < speed <= 40. / 3.6 and lead.vLead > .5 and (queue_approach or normal_approach)):
+        2.5 < speed <= 40. / 3.6 and lead.vLead > .5 and (queue_approach or early_braking or normal_approach)):
       approach_weight = min(1., (speed - 2.5) / 1.5, lead.vLead - .5)
       approach_decel = min(1., -.55 * lead.aLeadK + .30 * closing)
       self.approach_target = -approach_weight * approach_decel
@@ -118,7 +131,7 @@ class LeadGapReserve:
     self.reason = ('recover' if self.releasing else 'handover' if handing_over and self.cap < target
                    else 'reserve' if target < 0. else 'release' if self.cap < 0. else 'off')
     # Existing stronger MPC braking always wins in apply_lead_gap_cap.
-    rate = .6 if target < self.cap else .9 if self.releasing else 1.2 if handing_over else .35
+    rate = .6 if target < self.cap else .9 if self.releasing else 1.2 if handing_over or comfort_easing else .35
     self.cap += max(-rate*dt, min(rate*dt, target-self.cap))
     if self.releasing and self.cap >= target:
       self.cap, self.releasing, self.reason = 0., False, 'off'

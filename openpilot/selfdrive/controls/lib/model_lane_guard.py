@@ -15,9 +15,58 @@ class LaneCurveExitGuard:
     self.reset()
 
   def reset(self):
+    self._reset_inside()
+    self._reset_geometry()
+
+  def _reset_inside(self):
     self.side = 0
     self.since = self.last_seen = None
     self.strength = 0.
+
+  def _reset_geometry(self):
+    self.geometry_side = 0
+    self.geometry_since = self.geometry_seen = None
+    self.geometry_floor = self.geometry_strength = 0.
+
+  def _geometry_limit(self, model, side, initial, preview, action, offset, path_inside, speed, stamp, prob, std):
+    if not .01 < offset < .4 or path_inside < .06 or not .002 <= initial <= .018:
+      self._reset_geometry()
+      return None
+    # Both lines must show a bend that is opening ahead. Use its nearer curvature
+    # as a floor so the correction cannot unwind more than the visible road allows.
+    spacing = float(np.clip(.25*speed, 3., 6.))
+    stations = np.arange(5)*spacing
+    try:
+      left, right = (LanePositionGuard.sample(model.laneLines[i], stations) for i in (1, 2))
+    except (AttributeError, TypeError, ValueError):
+      self._reset_geometry()
+      return None
+    center = .5*(left+right)
+    widths = right-left
+    slopes = (center[2:]-center[:-2])/(2.*spacing)
+    near, mid, far = side*np.diff(center, n=2)/spacing**2/(1.+slopes**2)**1.5
+    floor = max(near, preview, action)
+    if (np.min(widths) < 2.5 or np.max(widths) > 4.2 or np.ptp(widths) > .4 or
+        not .0005 < far <= mid <= near-.0005 or near-far < .0008 or near < .5*initial or
+        floor >= initial-.00025):
+      self._reset_geometry()
+      return None
+
+    if self.geometry_side != side or (self.geometry_seen is not None and not 0. <= stamp-self.geometry_seen <= .28):
+      self._reset_geometry()
+    if prob >= .60 and std < .35 and offset >= .025 and path_inside >= .075:
+      if self.geometry_seen is None or stamp-self.geometry_seen > .17:
+        self.geometry_since = stamp
+      self.geometry_side, self.geometry_seen = side, stamp
+      self.geometry_floor = floor
+      elapsed = stamp-self.geometry_since
+      self.geometry_strength = float(np.clip((elapsed-.06)/.16, 0., min(1., .55+(offset-.025)/.16)))
+    if self.geometry_seen is None or self.geometry_strength <= 0.:
+      return None
+    # Briefly fade on weak paint using the last confirmed floor. Uncertain
+    # observations cannot lower the floor or make the correction stronger.
+    fade = float(np.clip((.28-(stamp-self.geometry_seen))/.16, 0., 1.))
+    return side, max(floor, self.geometry_floor), self.geometry_strength*fade
 
   def limit(self, model, plan, cs, stamp, *, fresh, camera_offset):
     if (not fresh or not plan.mpcSolutionValid or not 8. <= cs.vEgo <= 35. or
@@ -35,30 +84,36 @@ class LaneCurveExitGuard:
     right = model.laneLines[2].y[0] + camera_offset
     clearance = right if side > 0 else -left
     offset = -side * (left + right) / 2.
-    if not all(0. <= model.laneLineProbs[i] <= 1. and 0. <= model.laneLineStds[i] < .35 for i in (1, 2)):
+    if not all(0. <= model.laneLineProbs[i] <= 1. and 0. <= model.laneLineStds[i] for i in (1, 2)):
       self.reset()
       return None
     prob = min(model.laneLineProbs[1], model.laneLineProbs[2])
+    std = max(model.laneLineStds[1], model.laneLineStds[2])
     # MPC sample 8 is 0.625 s ahead. Keep the stronger of the two turn requests.
     preview = side * plan.curvatures[8]
     action = side * model.action.desiredCurvature
-    if (not all(math.isfinite(v) for v in (initial, preview, action, stamp, plan.dPathPoints[0])) or
-        not (2.45 <= right-left <= 4.2 and .2 < clearance < 1.35 and offset > .10 and
-             abs(camera_offset) <= .2) or
-        -side * plan.dPathPoints[0] < .10 or abs(initial) < .0012 or
-        max(preview, action) >= abs(initial) - .0003):
+    path_inside = -side * plan.dPathPoints[0]
+    if (not all(math.isfinite(v) for v in (initial, preview, action, stamp, offset, clearance, path_inside, std)) or
+        not (2.45 <= right-left <= 4.2 and .2 < clearance and abs(camera_offset) <= .2)):
       self.reset()
       return None
 
+    geometry = self._geometry_limit(model, side, abs(initial), preview, action, offset, path_inside,
+                                    cs.vEgo, stamp, prob, std)
+    if (std >= .35 or clearance >= 1.35 or offset <= .10 or path_inside < .10 or
+        abs(initial) < .0012 or max(preview, action) >= abs(initial)-.0003):
+      self._reset_inside()
+      return geometry
+
     if side != self.side or self.last_seen is None or not 0. <= stamp-self.last_seen <= .65:
-      self.reset()
+      self._reset_inside()
     if prob >= .65:
       if self.last_seen is None or stamp-self.last_seen > .12:
         self.since = stamp
       self.side, self.last_seen = side, stamp
       self.strength = min(1., (offset-.10)/.16, (stamp-self.since-.09)/.20)
     if self.last_seen is None or self.strength <= 0.:
-      return None
+      return geometry
 
     # A brief loss of paint may only fade an already confirmed correction.
     fade = min(1., (.65-(stamp-self.last_seen))/.30)

@@ -1,4 +1,5 @@
 import unittest
+from copy import deepcopy
 from types import SimpleNamespace
 
 from openpilot.selfdrive.controls.lib.congestion_follow import CongestionFollow
@@ -81,6 +82,38 @@ class TestCongestionFollow(unittest.TestCase):
     self.assertAlmostEqual(follow, 1.15)
     self.assertAlmostEqual(accel, .5+.25*3./8.)
 
+  def test_confirmed_highway_restart_releases_only_the_acceleration_cap(self):
+    self.tick(0., 3., highway=True)
+    self.tick(3.5, 4., highway=True)
+    follow, previous = self.tick(0., 4., highway=True)
+    self.assertAlmostEqual(previous, .5)
+
+    self.lead.vLead = 2.
+    for _ in range(20):
+      t_follow, current = self.helper.update(self.lead, 0., 1.6, .9, True, .05, highway=True, restart_opening=True)
+      self.assertEqual(t_follow, follow)
+      self.assertGreaterEqual(current, previous)
+      self.assertLessEqual(current-previous, .0275+1e-9)
+      previous = current
+    self.assertAlmostEqual(current, 1.0)
+    self.assertAlmostEqual(self.helper.requested_accel_limit, .5)
+    for normal, expected in ((.7, .7), (-.5, -.5)):
+      self.assertAlmostEqual(self.helper.update(self.lead, 0., normal, .9, True, .05, highway=True, restart_opening=True)[1], expected)
+    self.assertAlmostEqual(self.helper.update(self.lead, 0., 1.6, .9, True, .05, highway=True)[1], .5)
+
+  def test_restart_headroom_needs_a_trusted_lead_and_highway_queue(self):
+    for highway in (True, False):
+      self.setUp()
+      self.tick(0., 3., highway=highway)
+      self.tick(3.5, 4., highway=highway)
+      self.tick(0., 4., highway=highway)
+      self.lead.radarTrackId += 1
+      baseline = deepcopy(self.helper)
+      for _ in range(1 if highway else 20):
+        observed = self.helper.update(self.lead, 0., 1.6, .9, True, .05, highway=highway, restart_opening=True)
+        expected = baseline.update(self.lead, 0., 1.6, .9, True, .05, highway=highway)
+        self.assertEqual(observed, expected)
+
   def test_highway_accel_limit_releases_gradually_after_signal_loss(self):
     for lost_lead, lost_highway in ((True, False), (False, True), (True, True)):
       with self.subTest(lost_lead=lost_lead, lost_highway=lost_highway):
@@ -162,6 +195,38 @@ class TestHighwayQueueGate(unittest.TestCase):
     sm.checks = True
     sm['kisaNavigation'].naviHighway = False
     self.assertFalse(eval(code, dict(sm=sm, now=10.5)))
+
+
+  def test_highway_restart_needs_confirmed_opening_and_extra_standstill_room(self):
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).parents[1]/'lib'
+    def keyword(path, name):
+      tree = ast.parse(path.read_text(encoding='utf8'))
+      node = next(k.value for n in ast.walk(tree) if isinstance(n, ast.Call)
+                  for k in n.keywords if k.arg == name)
+      return compile(ast.Expression(body=node), name, 'eval')
+
+    lead = SimpleNamespace(vRel=.7, dRel=5.)
+    radar = SimpleNamespace(leadOne=lead)
+    planner = SimpleNamespace(launch_follow=SimpleNamespace(opening=True), fcw=False)
+    env = dict(self=planner, v_ego=2., sm=dict(radarState=radar))
+    launch_gate = keyword(root/'longitudinal_planner.py', 'highway_restart_opening')
+    self.assertTrue(eval(launch_gate, env))
+    for obj, key, value in ((lead, 'vRel', .3), (planner, 'fcw', True), (planner.launch_follow, 'opening', False)):
+      previous = getattr(obj, key)
+      setattr(obj, key, value)
+      self.assertFalse(eval(launch_gate, env))
+      setattr(obj, key, previous)
+
+    mpc_gate = keyword(root/'longitudinal_mpc_lib/long_mpc.py', 'restart_opening')
+    env = dict(highway_restart_opening=True, reset_state=False, radarstate=radar, stop_distance=3.)
+    self.assertTrue(eval(mpc_gate, env))
+    env['stop_distance'] = 4.
+    self.assertFalse(eval(mpc_gate, env))
+    env.update(stop_distance=3., reset_state=True)
+    self.assertFalse(eval(mpc_gate, env))
 
 
 if __name__ == '__main__':

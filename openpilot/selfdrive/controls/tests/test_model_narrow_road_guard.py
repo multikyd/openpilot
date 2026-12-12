@@ -44,6 +44,52 @@ class TestModelNarrowRoadGuard(unittest.TestCase):
     self.assertLessEqual(self.guard.bias.shift, .25)
     self.assertLessEqual(max(np.diff(values))*self.cs.vEgo**2, .15*.05+1e-8)
 
+  def test_confirmed_slow_rightmost_straight_damps_model_turn_changes(self):
+    self.model.meta.laneWidthLeft = 2.9
+    self.cs.leftLaneLine = 10
+    self.cs.vEgo = 5.
+    self.model.laneLines[1].y[:] = -1.47
+    self.model.laneLines[2].y[:] = 1.53
+    self.model.roadEdges[1].y[:] = 1.85
+    self.assertEqual(self.tick(5), [0.] * 5)
+    self.tick(60)
+    self.assertGreater(self.guard.straight_strength, .5)
+    # Preserve the small right target when the incoming model alternates.
+    right = self.tick(curvature=.0015, guarded=.0015)[0]
+    left = self.tick(curvature=-.0015, guarded=-.0015)[0]
+    self.assertLess(right-left, .0024)
+    self.assertGreater((right+left)/2., 0.)
+    self.model.laneLineProbs[0] = .1
+    self.tick(3)
+    self.assertGreater(self.guard.straight_strength, .5)
+    self.tick(45)
+    self.assertEqual(self.guard.straight_strength, 0.)
+
+    self.model.laneLineProbs[0] = .5
+    self.tick(60)
+    self.assertGreater(self.guard.straight_strength, .5)
+    self.model.roadEdges[1].y[:] = 1.28
+    self.assertEqual(self.tick(), [0.])
+    self.assertEqual(self.guard.straight_strength, 0.)
+
+  def test_curves_and_right_lane_evidence_veto_straight_preference(self):
+    self.model.meta.laneWidthLeft = 3.
+    self.cs.leftLaneLine = 10
+    self.cs.vEgo = 5.
+    self.model.laneLines[1].y[:] = -1.47
+    self.model.laneLines[2].y[:] = 1.53
+    self.model.roadEdges[1].y[:] = 1.85
+    self.tick(60)
+    self.assertGreater(self.guard.straight_strength, .5)
+    for line in (*self.model.laneLines, *self.model.roadEdges, self.model.position):
+      line.y += .002*line.x**2
+    self.tick(curvature=.004, guarded=.004)
+    self.assertEqual(self.guard.straight_strength, 0.)
+    self.model.laneLineProbs[3] = .8
+    unchanged = self.tick(60, curvature=.001, guarded=.001)
+    self.assertEqual(unchanged, [.001]*60)
+    self.assertFalse(self.guard.active)
+
   def test_narrow_corridor_requires_separate_right_edge(self):
     self.model.laneLines[1].y[:] = -.9
     self.model.laneLines[2].y[:] = 1.55

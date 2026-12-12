@@ -2,6 +2,8 @@ import math
 
 
 ACCEL_LIMIT_RELEASE_RATE = 0.30  # m/s³
+HIGHWAY_RESTART_RELEASE_RATE = 0.55  # m/s³
+HIGHWAY_RESTART_ACCEL_LIMIT = 1.0  # m/s²
 
 
 class CongestionFollow:
@@ -21,7 +23,7 @@ class CongestionFollow:
     self.requested_accel_limit = None
     self._applied_accel_limit = None
 
-  def update(self, lead, speed, normal_accel, t_follow, enabled, dt, highway=False):
+  def update(self, lead, speed, normal_accel, t_follow, enabled, dt, highway=False, *, restart_opening=False):
     if not enabled or not all(math.isfinite(x) for x in (speed, normal_accel, t_follow, dt)) or not 0. < dt <= .25:
       self.reset()
       self.requested_accel_limit = normal_accel
@@ -63,9 +65,16 @@ class CongestionFollow:
     accel_cap = (.5 + .25*speed_weight) if highway else (.75 + .35*speed_weight)
     self.requested_accel_limit = min(normal_accel, normal_accel + weight*(accel_cap-normal_accel))
     applied_limit = self.requested_accel_limit
+    release_rate = ACCEL_LIMIT_RELEASE_RATE
+    restart_limit = min(normal_accel, HIGHWAY_RESTART_ACCEL_LIMIT)
+    if highway and restart_opening and trusted and weight > 0. and restart_limit > applied_limit:
+      # Relax just the queue cap while the confirmed stopped lead pulls away.
+      # The ordinary acceleration ceiling and the queue following time still apply.
+      applied_limit = restart_limit
+      release_rate = HIGHWAY_RESTART_RELEASE_RATE
     if normal_accel > 0.:
       # KYD: Release an active cap gradually even when the lead or highway flag disappears.
       if self._applied_accel_limit is not None:
-        applied_limit = min(applied_limit, self._applied_accel_limit + ACCEL_LIMIT_RELEASE_RATE*dt)
+        applied_limit = min(applied_limit, self._applied_accel_limit + release_rate*dt)
       self._applied_accel_limit = applied_limit if applied_limit < normal_accel else None
     return t_follow + extra_follow, applied_limit

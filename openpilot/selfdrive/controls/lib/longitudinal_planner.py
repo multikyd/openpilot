@@ -336,6 +336,8 @@ class LongitudinalPlanner:
                     allow_turn_resume=(v_cruise > v_ego+.05 and sm.all_checks(['modelV2', 'carState'])),
                     highway_queue=(sm['kisaNavigation'].naviHighway and sm.all_checks(['kisaNavigation']) and
                                    0. <= now-sm.logMonoTime['kisaNavigation']*1e-9 <= 1.),
+                    highway_restart_opening=(self.launch_follow.opening and v_ego <= 5.5 and not self.fcw and
+                                             sm['radarState'].leadOne.vRel >= .55),
                     allow_congestion=(sm['selfdriveState'].enabled and
                                       sm['controlsState'].longControlState != LongCtrlState.off and
                                       not sm['carState'].gasPressed and not sm['carState'].brakePressed and

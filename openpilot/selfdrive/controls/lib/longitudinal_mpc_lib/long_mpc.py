@@ -607,7 +607,8 @@ class LongitudinalMpc:
 
   def update(self, driving_policy, reset_state, radarstate, v_cruise, x, v, a, j, personality=log.LongitudinalPersonality.standard,
              prev_accel_constraint=True, future_curvature=None, allow_turn_resume=False, allow_congestion=False, cutin_accel_limit=None,
-             turn_exit_strength=0., allow_stop_approach=False, radar_stamp=0., observation_time=0., highway_queue=False):
+             turn_exit_strength=0., allow_stop_approach=False, radar_stamp=0., observation_time=0., highway_queue=False,
+             highway_restart_opening=False):
     v_ego = self.x0[1]
     a_ego = self.x0[2]
     t_follow = driving_policy.get_T_FOLLOW(personality, v_ego, a_ego)
@@ -638,7 +639,9 @@ class LongitudinalMpc:
     jam_follow, jam_accel = self.congestion_follow.update(
       radarstate.leadOne, v_ego, self.max_a, t_follow,
       allow_congestion and mode == 'acc' and driving_policy.desireState <= .1 and
-      driving_policy.xState not in [XState.e2eStop, XState.e2eStopped], self.dt, highway=highway_queue)
+      driving_policy.xState not in [XState.e2eStop, XState.e2eStopped], self.dt, highway=highway_queue,
+      restart_opening=(highway_restart_opening and not reset_state and
+                       radarstate.leadOne.dRel >= stop_distance+1.5))
     if not reset_state:
       t_follow = jam_follow
 

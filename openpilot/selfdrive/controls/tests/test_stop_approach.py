@@ -54,6 +54,18 @@ class TestStopApproach(unittest.TestCase):
     l = lead(dRel=3.5, vLead=2.6, vRel=-.4, aLeadK=-.6)
     self.assertEqual(self.ease(20, lead=l, speed=3., accel=-1.5, desired_distance=7.4), [0.]*20)
 
+  def test_rolling_approach_eases_only_when_its_projected_gap_has_room(self):
+    l = lead(dRel=4.25, vLead=1.55, vRel=-.35, aLeadK=-1.2)
+    self.ease(25, lead=l, speed=1.9, desired_distance=4.2, stop_distance=3.)
+    l.aLeadK = -.25
+    values = dict(lead=l, speed=1.9, accel=-.9, desired_distance=4.2, stop_distance=3.)
+    self.ease(1, **values)
+    out = self.ease(30, **values)
+    self.assertGreater(out[-1], .1)
+    self.assertLessEqual(max(out), .15*1.9)
+    l.dRel = 3.7
+    self.assertEqual(self.ease(1, **values), [0.])
+
   def test_new_target_requires_own_history(self):
     self.arm();self.assertEqual(self.ease(20,lead=lead(radarTrackId=60,aLeadK=-.5)),[0.]*20)
   def test_no_braking_history_means_no_change(self):
