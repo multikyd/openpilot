@@ -338,6 +338,24 @@ class TestTerminalStopRelease(unittest.TestCase):
                          observation_time=self.t,terminal_stop_ready=True)
     self.assertEqual(output,-2.)
 
+    from openpilot.selfdrive.controls.lib.e2e_signal_stop import signal_stop_cushion
+    env['signal_stop_cushion'] = signal_stop_cushion
+    cs.standstill = False
+    cs.softHoldActive = 0
+    cs.e2eRequested = cs.canValid = True
+    cs.vEgo = .24
+    plan.xState = 3
+    plan.aTarget = -.6
+    plan.e2eLongActive = True
+    radar.leadOne = lead(present=False)
+    for room, standstill, age, expected in [(1., False, 0., -.794), (0., False, 0., -.808),
+                                             (1., True, 0., -.808), (1., False, .21, -.808)]:
+      plan.e2eStopRoom = room
+      cs.standstill = standstill
+      obj.last_output_accel = -.8
+      output, _, _ = obj.update(True, cs, plan, (-3.5, 2.), 0., radar, self.t-age, self.t, True)
+      self.assertAlmostEqual(output, expected)
+
   def test_actual_controller_gate_keeps_hold_events_and_pedals(self):
     import ast
     from pathlib import Path

@@ -599,7 +599,7 @@ class TestPositionGuardRouting(unittest.TestCase):
         return True
     self.controls=NS(lane_position_guard=self.position,model_lane_guard=self.boundary,
                     model_narrow_road_guard=self.narrow,
-                    sm=Messages(sm),lanefull_mode_enabled=True,curvature=.001,
+                    sm=Messages(sm),lanefull_mode_enabled=True,e2e_lat=False,curvature=.001,
                     CP=None,lat_smooth_seconds=.1,desired_curvature=.002,
                     lane_center_preference=-.03,camera_offset=.04,narrow_guard_used=False)
     self.env=dict(self=self.controls,exit_limit=None,CC=NS(latActive=True),
@@ -619,6 +619,17 @@ class TestPositionGuardRouting(unittest.TestCase):
     self.controls.narrow_guard_used=False
     self.env.update(position_guard_used=False,model_lane_guard_used=False)
     exec(self.code,self.env)
+
+  def test_e2e_uses_direct_model_curvature(self):
+    self.controls.e2e_lat = True
+    self.env['model_v2'].action.desiredCurvature = .007
+    self.run_selection()
+    self.assertEqual(self.env['new_desired_curvature'], .007)
+    self.assertEqual(self.env['effective_lat_smoothing'], 0.)
+    self.env['smooth_value'].assert_not_called()
+    self.position.update.assert_not_called()
+    self.boundary.update.assert_not_called()
+    self.narrow.update.assert_not_called()
 
   def test_lane_mode_uses_planner_target_and_clears_model_correction(self):
     self.run_selection()

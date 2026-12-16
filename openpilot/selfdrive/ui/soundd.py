@@ -63,6 +63,7 @@ sound_list: dict[int, tuple[str, int | None, float]] = {
   AudibleAlert.blindZoneCaution: ("blind_zone_warning.wav", None, MAX_VOLUME),
   AudibleAlert.laneManeuverCue: ("lane_change_prompt.wav", None, MAX_VOLUME),
   AudibleAlert.urgentStopCue: ("stop_warning.wav", None, MAX_VOLUME),
+  AudibleAlert.e2eSignalStop: ("e2e_stop_ko.wav", 1, MAX_VOLUME),
   AudibleAlert.stopApproachCue: ("approaching_stop.wav", 1, MAX_VOLUME),
   AudibleAlert.brakeHoldCue: ("brake_hold.wav", None, MAX_VOLUME),
   AudibleAlert.speedReductionCue:  ("reduce_speed.wav", None, MAX_VOLUME),

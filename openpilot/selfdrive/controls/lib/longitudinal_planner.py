@@ -17,13 +17,16 @@ from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.params import Params
 from openpilot.selfdrive.controls.lib.bump_brake_entry import BumpBrakeEntry
+from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost, valid_preview
+from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.cutin_anticipation import CutInAnticipation
 from openpilot.selfdrive.controls.lib.lead_gap_reserve import LeadGapReserve, NormalStopGap, apply_lead_gap_cap, brake_light_accel_cap
 from openpilot.selfdrive.controls.lib.turn_exit_recovery import TurnExitRecovery
 from openpilot.selfdrive.controls.lib.launch_follow import LaunchFollow
 from openpilot.selfdrive.controls.lib.overtake_plan import OvertakeAcceleration
 from openpilot.selfdrive.selfdrived.events import EventName
-from openpilot.selfdrive.kisapilot.driving_policy import XState
+from openpilot.selfdrive.kisapilot.driving_policy import TrafficState, XState
+from openpilot.selfdrive.controls.lib.e2e_signal_stop import SignalStopFeedback
 
 import time
 
@@ -101,6 +104,10 @@ class LongitudinalPlanner:
     self.prev_accel_clip = [ACCEL_MIN, ACCEL_MAX]
     self.bump_brake_entry = BumpBrakeEntry()
     self._bump_entry_limited = False
+    self.accel_boost = AccelBoost(self.dt)
+    self.curve_speed = CurveSpeed(self.dt)
+    self.e2e_long_active = False
+    self.signal_stop_feedback = SignalStopFeedback()
     self.output_a_target = 0.0
     self.output_v_target_now = 0.0
     self.output_j_target_now = 0.0
@@ -448,9 +455,48 @@ class LongitudinalPlanner:
       output_a_target, output_v_target_now, output_j_target = apply_lead_gap_cap(
         output_a_target, output_v_target_now, output_j_target, light_cap,
         cs.vEgo, action_t, self.output_a_target, self.dt)
-    self.output_a_target = output_a_target
-    self.output_v_target_now = output_v_target_now
-    self.output_j_target_now = output_j_target
+    self.output_a_target, self.output_v_target_now, self.output_j_target_now = self._apply_e2e(
+      sm, fresh, reset_state, action_t, output_a_target, output_v_target_now, output_j_target)
+
+  def _apply_e2e(self, sm, fresh, reset_state, action_t, output_a_target, output_v_target_now, output_j_target):
+    cs = sm['carState']
+    # Model acceleration competes with the final KYDA target, including cruise,
+    # lead, braking and curve limits. Never relax an existing stop or deceleration.
+    action = sm['modelV2'].action
+    cc = sm['carControl']
+    now = time.monotonic()
+    self.e2e_long_active = bool(
+      cs.e2eRequested and cs.e2eMode in (2, 3) and self.CP.openpilotLongitudinalControl and not reset_state and
+      cc.longActive and (cs.e2eMode == 2 or (cs.latEnabled and (cc.latActive or cs.standstill or cs.vEgo <= .3))) and cs.canValid and
+      not (cs.gasPressed or cs.brakePressed or cs.steerFaultTemporary or cs.steerFaultPermanent) and
+      self.mpc.solution_status == 0 and fresh and
+      sm.all_checks(['carControl', 'carState', 'modelV2', 'radarState', 'selfdriveState']) and
+      all(0. <= now-sm.logMonoTime[k]*1e-9 <= .2 for k in ('modelV2', 'carControl', 'carState', 'radarState')) and
+      len(sm['modelV2'].velocity.x) == ModelConstants.IDX_N and
+      math.isfinite(action.desiredAcceleration) and math.isfinite(action.desiredCurvature))
+    # Apply v1.0 corrections only to the model candidate. A stale preview
+    # falls back to the uncorrected model and cannot retain a previous boost.
+    model_accel = action.desiredAcceleration
+    if (self.e2e_long_active and sm.all_checks(['vehicleParameters']) and
+        0. <= now-sm.logMonoTime['vehicleParameters']*1e-9 <= .2 and
+        math.isfinite(cs.vEgo) and valid_preview(sm['modelV2'], sm['vehicleParameters'].roll)):
+      offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)
+      model_accel += offset
+      if self.output_should_stop or action.shouldStop or cs.standstill:
+        self.accel_boost.reset()
+      else:
+        model_accel = self.accel_boost.update(sm, model_accel, offset)
+    else:
+      self.curve_speed.reset()
+      self.accel_boost.reset()
+
+    if self.e2e_long_active:
+      model_cap = max(ACCEL_MIN, min(ACCEL_MAX, model_accel))
+      output_a_target, output_v_target_now, output_j_target = apply_lead_gap_cap(
+        output_a_target, output_v_target_now, output_j_target, model_cap,
+        cs.vEgo, action_t, self.output_a_target, self.dt)
+      self.output_should_stop |= bool(action.shouldStop)
+    return output_a_target, output_v_target_now, output_j_target
 
   def _apply_bump_entry(self, sm, now, fresh, cs, nav, reset_state, force_slow_decel,
                         braking_limit, action_t, output_a_target, output_v_target_now):
@@ -501,6 +547,38 @@ class LongitudinalPlanner:
     floor = initial_floor * blend + normal_floor * (1.0 - blend)
     return max(normal_floor, min(0.0, floor))
 
+  def _publish_signal_stop(self, sm, driving_policy, longitudinalPlan):
+    events = driving_policy.events.to_msg()
+    cs, radar = sm['carState'], sm['radarState']
+    stamp = sm.logMonoTime['modelV2'] * 1e-9
+    display = sm['kisaNavigation'].signalDisplay
+    live_light = (self.e2e_long_active and sm.all_checks(['kisaNavigation']) and
+                  abs(stamp - sm.logMonoTime['kisaNavigation'] * 1e-9) <= .3 and
+                  display.source in ('TMAP', 'VISION'))
+    policy_stop = (driving_policy.trafficState == TrafficState.red and
+                   driving_policy.xState in (XState.e2eStop, XState.e2eStopped))
+    red = policy_stop
+    if live_light:
+      red = (display.movement in ('straight', 'observed') and display.operatingMode == 'NORMAL' and
+             display.straightState == 1)
+    lead_free = (self.e2e_long_active and not self.fcw and not radar.leadOne.present and not radar.leadTwo.present and
+                 not driving_policy.soft_hold_active and driving_policy.user_stop_distance < 0. and
+                 driving_policy.trafficLightDetectMode > 0 and not (cs.leftBlinker or cs.rightBlinker) and
+                 abs(cs.steeringAngleDeg) <= 20.)
+    stopping = lead_free and red and (policy_stop or (self.output_should_stop and sm['modelV2'].action.shouldStop))
+    existing = any(e.name.raw == EventName.signalStopApproach for e in events)
+    distance = min(driving_policy.stop_dist, driving_policy.xStop) if (
+      policy_stop and math.isfinite(driving_policy.stop_dist) and math.isfinite(driving_policy.xStop)) else 0.
+    feedback = self.signal_stop_feedback
+    speak = feedback.update(stamp, cs.vEgo, stopping, distance, existing)
+    if existing and (speak or (lead_free and feedback.announced)):
+      events = [e for e in events if e.name.raw != EventName.signalStopApproach]
+    if speak:
+      events = [*events, log.OnroadEvent.new_message(name=EventName.e2eSignalStop, warning=True)]
+    longitudinalPlan.e2eStopRoom = feedback.room if (
+      self.output_should_stop and feedback.room_since is not None and stamp - feedback.room_since >= .5) else 0.
+    longitudinalPlan.events = events
+
   def publish(self, sm, pm, driving_policy):
     plan_send = messaging.new_message('longitudinalPlan')
 
@@ -515,6 +593,7 @@ class LongitudinalPlanner:
     longitudinalPlan.accels = self.a_desired_trajectory.tolist()
     longitudinalPlan.jerks = self.j_desired_trajectory.tolist()
 
+    longitudinalPlan.e2eLongActive = self.e2e_long_active
     longitudinalPlan.overtakeAdvised = self.pass_advised
     longitudinalPlan.hasLead = sm['radarState'].leadOne.present
     longitudinalPlan.longitudinalPlanSource = self.mpc.source
@@ -535,7 +614,7 @@ class LongitudinalPlanner:
     longitudinalPlan.cruiseTarget = self.v_cruise_kph
     longitudinalPlan.tFollow = float(self.mpc.t_follow)
     longitudinalPlan.desiredDistance = float(self.mpc.desired_distance)
-    longitudinalPlan.events = driving_policy.events.to_msg()
+    self._publish_signal_stop(sm, driving_policy, longitudinalPlan)
     if self.overtake_announce or self.overtake_return_announce:
       # A single event on entry, using the ordinary text and sound pipeline.
       event = log.OnroadEvent.new_message()

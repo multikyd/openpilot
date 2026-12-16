@@ -264,6 +264,8 @@ struct CarState {
   leftOemLaneChangeReady @93 :Bool; # OEM display state
   rightOemLaneChangeReady @94 :Bool;
   oemLaneChangeStateValid @95 :Bool;
+  e2eRequested @96 :Bool;
+  e2eMode @97 :UInt8; # requested axes: 0 off, 1 lateral, 2 longitudinal, 3 both
 
   struct TPMS {
     unit @0 :Int8;
@@ -488,6 +490,7 @@ struct CarControl {
     e2eX @26 :List(Float64);
     vTurnSpeed @27: Float32;
     curvature @28: Float32;
+    e2eActive @29: Bool;
 
     # not used with the dash, TODO: separate structs for dash UI and device UI
     audibleAlert @5: AudibleAlert;

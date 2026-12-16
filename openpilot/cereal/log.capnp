@@ -161,6 +161,7 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     tbtBlinkerRight @122;
     overtakeStart @123;
     overtakeReturn @124;
+    e2eSignalStop @125;
   }
 }
 
@@ -905,6 +906,7 @@ struct SelfdriveState {
     tbtBlinkerRight @25;
     overtakeStart @26;
     overtakeReturn @27;
+    e2eSignalStop @28;
   }
 
   enum OpenpilotState @0xdbe58b96d2d1ac61 {
@@ -954,6 +956,8 @@ struct ControlsState @0x97ff69c53601abf1 {
   debugMsg1  @70 :Text;
   debugMsg2  @71 :Text;
   debugMsg3  @72 :Text;
+  e2eActive @73 :Bool;
+  e2eMode @74 :UInt8; # active axes
 
   lateralControlState :union {
     pidState @53 :LateralPIDState;
@@ -1245,6 +1249,7 @@ struct ModelDataV2 {
     desiredAcceleration @1 :Float32;
     shouldStop @2 :Bool;
     desiredVelocity @3 :Float32;
+    e2eLateral @4 :Bool; # curvature uses v1.0 timing and speed floor
   }
 
   deprecated :group {
@@ -1350,6 +1355,8 @@ struct LongitudinalPlan @0xe00b5b3eba12876c {
   lead1Obstacle @52 :List(Float64);
   personality @53: UInt8;
   enableSpeedTF @54: Int8;
+  e2eLongActive @57 :Bool;
+  e2eStopRoom @58 :Float32; # estimated metres, zero disables final taper
   overtakeAdvised @56 :Bool; # traffic recommendation only, not actuation permission
   signalCoastActive @55: Bool; # validated TMAP assistance is reducing the acceleration target
 

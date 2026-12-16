@@ -93,6 +93,41 @@
   {
     "group": "UI/Start",
     "title": {
+      "ko": "E2E 사용 범위",
+      "en": "E2E Control Mode"
+    },
+    "param": "E2EMode",
+    "decimal_places": 0,
+    "min_value": 1,
+    "max_value": 3,
+    "step": 1,
+    "value_type": "INT",
+    "special_texts": {
+      "1": { "ko": "LAT", "en": "LAT" },
+      "2": { "ko": "LONG", "en": "LONG" },
+      "3": { "ko": "LAT+LONG", "en": "LAT+LONG" }
+    },
+    "description": {
+      "ko": "LAT은 조향, LONG은 가감속, LAT+LONG은 둘 다 E2E를 사용합니다. 선택하지 않은 기능은 기존 KYDA 제어를 유지합니다. 상시 사용과 갭 버튼 전환에 모두 적용됩니다.",
+      "en": "Select E2E steering, acceleration and braking, or both. Other controls retain KYDA behavior. Applies to both always-on and GAP activation."
+    }
+  },
+  {
+    "group": "UI/Start",
+    "title": {
+      "ko": "E2E 상시 사용",
+      "en": "Always Use E2E"
+    },
+    "param": "E2EAlwaysOn",
+    "value_type": "BOOL",
+    "description": {
+      "ko": "켜면 갭 버튼을 누르지 않아도 조향과 크루즈 제어 조건이 충족될 때 E2E를 사용합니다. 갭 버튼을 짧게 누를 때마다 차간거리가 바뀝니다. 끄면 갭 버튼 더블클릭으로 E2E를 전환합니다.",
+      "en": "Use E2E whenever steering and cruise conditions permit. Each short GAP press changes following distance. When disabled, double-press GAP to toggle E2E."
+    }
+  },
+  {
+    "group": "UI/Start",
+    "title": {
       "ko": "자동 인게이지",
       "en": "Auto Engage on Start"
     },

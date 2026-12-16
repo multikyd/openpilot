@@ -466,6 +466,13 @@ def _make_ccnc_values(values, CS, lat_active, frame, hud_control, lane_line=True
     for status_key, distance_key in corner_fields[-2:]:
       apply_one(status_key, distance_key)
 
+def ccnc_assist_display(mode, cruise_enabled, hud_control):
+  # E2E temporarily selects the HDP display without changing the saved HUD policy.
+  e2e = cruise_enabled and hud_control.e2eActive
+  hdp = e2e or (cruise_enabled and (mode == 2 or (mode == 1 and hud_control.guidanceLevel > 1)))
+  return hdp, 4 if hdp and not e2e else hud_control.leadDistanceBars
+
+
 def ccnc_lane_color(packed, visible, departure, ready, ready_valid, frame):
   """Keep departure/centre-line priority; mirror fresh OEM readiness as green."""
   if departure:
@@ -545,11 +552,7 @@ def pack_ccnc_display_updates(CP, packer, CAN, frame, CC, CS, hud_control, disp_
         cruise_enabled, nav_active = CC.enabled, hud_control.guidanceLevel > 1
 
         hdp_use = int(Params().get("StockHudAssistDisplayMode"))
-        hdp_active = False
-        if hdp_use == 1:
-            hdp_active = cruise_enabled and nav_active
-        elif hdp_use == 2:
-            hdp_active = cruise_enabled
+        hdp_active, distance_bars = ccnc_assist_display(hdp_use, cruise_enabled, hud_control)
 
         values = copy.copy(cluster_frame)
 
@@ -558,7 +561,7 @@ def pack_ccnc_display_updates(CP, packer, CAN, frame, CC, CS, hud_control, disp_
         set_speed_in_units = hud_control.setSpeed * (CV.MS_TO_KPH if CS.is_metric else CV.MS_TO_MPH)
         values["SETSPEED_SPEED"] = int(set_speed_in_units + 0.5)
 
-        values["DISTANCE"] = 4 if hdp_active else hud_control.leadDistanceBars
+        values["DISTANCE"] = distance_bars
         values["DISTANCE_LEAD"] = 2 if cruise_enabled and hud_control.leadVisible else 1 if main_enabled and hud_control.leadVisible else 0
         values["DISTANCE_CAR"] = 3 if hdp_active else 2 if cruise_enabled else 1 if main_enabled else 0
         values["DISTANCE_SPACING"] = 5 if hdp_active else 1 if cruise_enabled else 0

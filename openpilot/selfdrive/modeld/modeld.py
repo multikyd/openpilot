@@ -71,7 +71,8 @@ def get_lat_smooth_seconds_dynamic(model_output: dict[str, np.ndarray],
   return float(bounded_delay), uncertainty, additional_delay
 
 def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
-                          lat_action_t: float, long_action_t: float, v_ego: float, lat_smooth_seconds: float, vEgoStopping: float) -> log.ModelDataV2.Action:
+                          lat_action_t: float, long_action_t: float, v_ego: float, lat_smooth_seconds: float, vEgoStopping: float,
+                          *, e2e_lateral: bool = False) -> log.ModelDataV2.Action:
   # KYD: Derive stop intent and target speed from the plan, including when the action head supplies acceleration.
   plan = model_output['plan'][0]
   time_points = ModelConstants.T_IDXS
@@ -82,8 +83,7 @@ def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.
   if 'action' in model_output:
     action_head = model_output['action']
     target_accel = action_head[0, 1]
-    # KYD: Use the KYDA speed floor for action-head curvature at low speed.
-    target_curvature = action_head[0, 0] / max(1.0, v_ego)**2
+    target_curvature = action_head[0, 0] / max(2.5 if e2e_lateral else 1.0, v_ego)**2
   else:
     target_curvature = get_curvature_from_plan(
       plan[:, Plan.T_FROM_CURRENT_EULER.start + 2], plan[:, Plan.ORIENTATION_RATE.start + 2], time_points, v_ego, lat_action_t,
@@ -98,6 +98,7 @@ def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.
     desiredAcceleration=float(acceleration),
     shouldStop=bool(stop_requested),
     desiredVelocity=float(speed),
+    e2eLateral=e2e_lateral,
   )
 
 
@@ -430,7 +431,14 @@ def main(demo=False):
     frame_id = sm["narrowRoadCameraState"].frameId
     v_ego = max(sm["carState"].vEgo, 0.)
     # KYD: Apply the steering-delay override when set and include adaptive smoothing in the delay.
-    if custom_lat_delay > 0.0:
+    cs = sm['carState']
+    e2e_lateral = bool(cs.e2eRequested and cs.e2eMode in (1, 3) and cs.canValid and cs.latEnabled and
+                       sm['carControl'].latActive and (cs.e2eMode == 1 or sm['carControl'].longActive) and
+                       not (cs.gasPressed or cs.brakePressed or cs.steerFaultTemporary or cs.steerFaultPermanent) and
+                       sm.all_checks(['carControl', 'carState', 'lateralDelay']))
+    if e2e_lateral:
+      lat_delay = sm['lateralDelay'].lateralDelay
+    elif custom_lat_delay > 0.0:
       lat_delay = custom_lat_delay + lat_smooth_seconds_dynamic
     else:
       lat_delay = sm["lateralDelay"].lateralDelay + lat_smooth_seconds_dynamic
@@ -516,8 +524,9 @@ def main(demo=False):
           lat_smooth_seconds,
         )
 
-      # KYD: Preserve KYDA action timing and pass the runtime smoothing and stopping settings.
-      action = get_action_from_model(model_output, prev_action, lat_delay + DT_MDL, long_delay + DT_MDL, v_ego, lat_smooth_seconds_dynamic, vEgoStopping)
+      action = get_action_from_model(model_output, prev_action, lat_action_t if e2e_lateral else lat_delay + DT_MDL,
+                                     long_delay + DT_MDL, v_ego, 0. if e2e_lateral else lat_smooth_seconds_dynamic,
+                                     vEgoStopping, e2e_lateral=e2e_lateral)
       prev_action = action
       fill_model_msg(modelv2_send, model_output, action,
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,

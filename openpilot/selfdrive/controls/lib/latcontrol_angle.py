@@ -16,7 +16,7 @@ class LatControlAngle(LatControl):
     self.straight_stop = StraightStopSteering()
     self.use_steer_limited_by_safety = CP.brand == "tesla"
 
-  def update(self, active, CS, VM, params, steer_limited_by_safety, desired_curvature, curvature_limited, lat_delay, *, straight_stop_context=None):
+  def update(self, active, CS, VM, params, steer_limited_by_safety, desired_curvature, curvature_limited, lat_delay, *, straight_stop_context=None, e2e=False):
     angle_log = log.ControlsState.LateralAngleState.new_message()
 
     if not active:
@@ -29,10 +29,12 @@ class LatControlAngle(LatControl):
 
     angle_steers_des = self.stopping_steering.update(
       angle_steers_des, CS.steeringAngleDeg, CS.vEgo, CS.aEgo,
-      enabled=active, driver=CS.steeringPressed, gas=CS.gasPressed,
+      enabled=active and not e2e, driver=CS.steeringPressed, gas=CS.gasPressed,
       blinker=CS.leftBlinker or CS.rightBlinker)
 
-    if straight_stop_context is not None:
+    if e2e:
+      self.straight_stop.reset()
+    elif straight_stop_context is not None:
       model, stamp, now, enabled, stopping = straight_stop_context
       neutral = math.degrees(VM.get_steer_from_curvature(0., CS.vEgo, params.roll)) + params.angleOffsetDeg
       angle_steers_des = self.straight_stop.update(

@@ -12,6 +12,21 @@ color=ENV['ccnc_lane_color']
 
 
 class TestCcncLaneHud(unittest.TestCase):
+  def test_e2e_overrides_then_restores_saved_display(self):
+    fn = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == 'ccnc_assist_display')
+    scope = {}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(PATH), 'exec'), scope)
+    display = scope['ccnc_assist_display']
+    for mode in (0, 1, 2):
+      for guidance in (0, 2):
+        for bars in range(1, 5):
+          hud = NS(e2eActive=True, guidanceLevel=guidance, leadDistanceBars=bars)
+          self.assertEqual(display(mode, True, hud), (True, bars))
+          self.assertEqual(display(mode, False, hud), (False, bars))
+          hud.e2eActive = False
+          saved = mode == 2 or (mode == 1 and guidance == 2)
+          self.assertEqual(display(mode, True, hud), (saved, 4 if saved else bars))
+
   def test_fresh_left_and_right_ready_are_green(self):
     self.assertEqual(color(11,True,False,True,True,0),6)
     self.assertEqual(color(14,True,False,True,True,0),6)

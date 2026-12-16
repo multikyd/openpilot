@@ -150,6 +150,9 @@ class VCruiseHelper:
     self.v_cruise_kph = self.v_cruise_cluster_kph = self.v_cruise_kph_last = 20
     self._metric_buttons = True
     self._held_switch = ButtonType.unknown
+    self._gap_deadline = None
+    self._e2e_requested = False
+    self._e2e_always = False
     self._switch_ticks = 0
     self._hold_threshold = 40
     self._hold_fired = False
@@ -180,6 +183,12 @@ class VCruiseHelper:
 
   def _read_kyd_settings(self, speed_conversion):
     params = self._kyd_params
+    mode = params.get("E2EMode")
+    self._e2e_mode = mode if mode in (1, 2, 3) else 3
+    always = bool(params.get("E2EAlwaysOn") and getattr(self.CP, "openpilotLongitudinalControl", False))
+    if always != self._e2e_always:
+      self._gap_deadline = None
+      self._e2e_always = self._e2e_requested = always
     self._resume_policy = params.get("AutoCruiseResumeMode") * speed_conversion
     self._lead_speed_ceiling_ratio = params.get("LeadSpeedIncreaseLimitPct") * 0.01
     self._limit_adjustment_ratio = params.get("SpeedLimitSetpointPolicy") * 0.01
@@ -258,6 +267,8 @@ class VCruiseHelper:
     car_state.softHoldActive = self._brake_hold_stage
     car_state.activateCruise = self._resume_request
     car_state.latEnabled = self._steering_assist_requested
+    car_state.e2eRequested = self._e2e_requested
+    car_state.e2eMode = self._e2e_mode if self._e2e_requested else 0
     car_state.useLaneLineSpeed = self._selected_lane_minimum
     car_state.kisaCruise = int(self._traffic_speed_assist)
     car_state.cruiseGap = self._following_bars if plan.enableSpeedTF >= 0 else int(plan.personality + 1)
@@ -371,6 +382,23 @@ class VCruiseHelper:
 
   def _dispatch_kyd_switch(self, car_state, control, target):
     button_speed, button, held = self._read_kyd_switch(car_state.buttonEvents, target)
+    # Resolve short GAP releases before navigation commands. A double tap must
+    # never briefly change following distance. Long holds keep their profile action.
+    if not self._e2e_always and getattr(self.CP, "openpilotLongitudinalControl", False):
+      now = time.monotonic()
+      gap_tap = button == ButtonType.gapAdjustCruise and not held
+      if self._gap_deadline is not None and (now > self._gap_deadline or
+          (button != ButtonType.unknown and not gap_tap)):
+        self._cycle_gap()
+        self._gap_deadline = None
+      if gap_tap:
+        if self._gap_deadline is None:
+          self._gap_deadline = now + .2
+        else:
+          self._gap_deadline = None
+          self._e2e_requested = not self._e2e_requested
+        button = ButtonType.unknown
+
     manual_res = self._metric_buttons and button == ButtonType.accelCruise and not held
     previous_target = target
     target, button, held = self._take_nav_command(target, button, held)
@@ -415,11 +443,7 @@ class VCruiseHelper:
     elif button == ButtonType.decelCruise:
       target = self._apply_kyd_set(car_state, control, target, button_speed)
     elif button == ButtonType.gapAdjustCruise:
-      params = self._kyd_params
-      max_gap = params.get("MaxFollowingPersonality", return_default=True)
-      gap = (params.get("LongitudinalPersonality") - 1) % max_gap
-      self._following_bars = gap + 1
-      params.put("LongitudinalPersonality", gap)
+      self._cycle_gap()
     elif button == ButtonType.lfaButton:
       if self._lane_button_policy == 0:
         self._steering_assist_requested = not self._steering_assist_requested
@@ -430,6 +454,13 @@ class VCruiseHelper:
     elif button == ButtonType.cancel:
       self._apply_manual_cancel(disable_steering=self._cancel_policy == 1)
     return target
+
+  def _cycle_gap(self):
+    params = self._kyd_params
+    max_gap = params.get("MaxFollowingPersonality", return_default=True)
+    gap = (params.get("LongitudinalPersonality") - 1) % max_gap
+    self._following_bars = gap + 1
+    params.put("LongitudinalPersonality", gap)
 
   def _apply_kyd_set(self, car_state, control, target, button_speed):
     self._steering_assist_requested = True

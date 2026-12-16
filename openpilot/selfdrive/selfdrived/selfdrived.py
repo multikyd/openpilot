@@ -546,6 +546,10 @@ class SelfdriveD:
     active = (self.sm.valid['longitudinalPlan'] and self.sm.alive['longitudinalPlan'] and
               0 <= now - self.sm.recv_time['longitudinalPlan'] < 0.3 and
               self.enabled and self.sm['longitudinalPlan'].signalCoastActive)
+    if EventName.e2eSignalStop in self.events.names:
+      # Do not interrupt the stop sentence with a coasting announcement.
+      self.signal_voice_armed = False
+      self.signal_voice_last = now
     if not active:
       self.signal_voice_active_since = None
       if self.signal_voice_inactive_since is None:

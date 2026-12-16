@@ -1044,6 +1044,9 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
       AlertStatus.clear, AlertSize.small,
       Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
   },
+  EventName.e2eSignalStop: {
+    ET.WARNING: EngagementAlert(AudibleAlert.e2eSignalStop),
+  },
   EventName.signalStopApproach: {
     ET.WARNING: EngagementAlert(AudibleAlert.stopApproachCue),
     #  "",

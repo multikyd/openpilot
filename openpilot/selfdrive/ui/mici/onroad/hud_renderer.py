@@ -290,6 +290,12 @@ class HudRenderer(Widget):
     connected = fresh and getattr(sm['kisaNavigation'], 'naviConnected', False)
     highway = connected and sm['kisaNavigation'].naviHighway
     badges = [("NAV", 48, connected)]
+    if (sm.valid['controlsState'] and sm.alive['controlsState'] and
+        sm.recv_frame['controlsState'] >= ui_state.started_frame and
+        0 <= time.monotonic()-sm.recv_time['controlsState'] < .2 and
+        sm['controlsState'].e2eActive):
+      label = {1: "E2E LAT", 2: "E2E LONG", 3: "E2E LAT+LONG"}.get(sm['controlsState'].e2eMode, "E2E")
+      badges.append((label, 12 * len(label) + 18, True))
     source = getattr(sm["kisaNavigation"], "naviSource", "") if connected else ""
     source_letter = {"tmap": "T", "naver-map": "N"}.get(source)
     if source_letter:

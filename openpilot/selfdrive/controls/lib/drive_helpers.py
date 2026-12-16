@@ -54,21 +54,21 @@ def smooth_value(val, prev_val, tau, dt=DT_MDL):
   alpha = 1 - np.exp(-dt/tau) if tau > 0 else 1
   return alpha * val + (1 - alpha) * prev_val
 
-def clip_curvature(v_ego, prev_curvature, new_curvature, roll) -> tuple[float, bool]:
+def clip_curvature(v_ego, prev_curvature, new_curvature, roll, *, e2e=False) -> tuple[float, bool]:
   # The curvature step approximates lateral jerk, see https://github.com/commaai/openpilot/pull/24755
   speed = max(v_ego, MIN_SPEED)
   requested = _limit_curvature_step(new_curvature, prev_curvature, speed, DT_CTRL)
-  min_curvature, max_curvature = _lateral_curvature_bounds(speed, roll)
+  min_curvature, max_curvature = _lateral_curvature_bounds(speed, roll, e2e=e2e)
   limited, at_lateral_limit = clamp(requested, min_curvature, max_curvature)
   bounded, at_absolute_limit = clamp(limited, -MAX_CURVATURE, MAX_CURVATURE)
   return float(bounded), at_lateral_limit or at_absolute_limit
 
 
-def _lateral_curvature_bounds(speed, roll):
+def _lateral_curvature_bounds(speed, roll, *, e2e=False):
   # KYD: blend the low-speed allowance into the highway lateral acceleration limit.
   speed_breakpoints = (80 / 3.6, 120 / 3.6)
   acceleration_limits = (MAX_LATERAL_ACCEL_NO_ROLL_LOW_SPEED, MAX_LATERAL_ACCEL_NO_ROLL)
-  permitted = float(np.interp(speed, speed_breakpoints, acceleration_limits))
+  permitted = MAX_LATERAL_ACCEL_NO_ROLL if e2e else float(np.interp(speed, speed_breakpoints, acceleration_limits))
   gravity = roll * ACCELERATION_DUE_TO_GRAVITY
   speed_squared = speed ** 2
   return (-permitted + gravity) / speed_squared, (permitted + gravity) / speed_squared

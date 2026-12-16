@@ -167,6 +167,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"DetectedCanFingerprint", {PERSISTENT | CLEAR_ON_MANAGER_START, STRING}},
     {"DisplayBrightnessPct", {PERSISTENT, INT, "50"}},
     {"DrivingProfile", {PERSISTENT, INT, "3"}},
+    {"E2EAlwaysOn", {PERSISTENT, BOOL, "0"}},
+    {"E2EMode", {PERSISTENT, INT, "3"}},
     {"DynamicTFollow", {PERSISTENT, FLOAT, "0.0"}},
     {"EnforcementArrivalMarginSec", {PERSISTENT, INT, "8"}},
     {"EnforcementTargetPct", {PERSISTENT, INT, "102"}},

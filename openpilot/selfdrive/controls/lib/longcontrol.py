@@ -7,6 +7,7 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.common.params import Params
 from openpilot.selfdrive.controls.lib.stop_approach import TerminalStopRelease
 from openpilot.selfdrive.controls.lib.final_stop_cushion import FinalStopCushion
+from openpilot.selfdrive.controls.lib.e2e_signal_stop import signal_stop_cushion
 
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 
@@ -98,6 +99,15 @@ class LongControl:
       enabled=self._stop_assist_allowed(terminal_stop_ready, active, holding, CS, long_plan,
                                         (LongCtrlState.pid, LongCtrlState.stopping)),
       stopping=self.long_control_state == LongCtrlState.stopping, dt=DT_CTRL)
+    if (terminal_stop_ready and active and self.CP.brand == 'hyundai' and not holding and
+        self.long_control_state == LongCtrlState.stopping and not (lead.present or radarState.leadTwo.present) and
+        long_plan.e2eLongActive and long_plan.shouldStop and long_plan.e2eStopRoom > 0. and
+        not long_plan.fcw and not CS.standstill and CS.e2eRequested and CS.canValid and
+        feedforward >= output_accel and
+        0. <= observation_time - radar_stamp <= .2 and 0. <= t_since_plan < .15 and
+        not (CS.gasPressed or CS.brakePressed or CS.steeringPressed or CS.leftBlinker or CS.rightBlinker)):
+      output_accel = signal_stop_cushion(output_accel, self.last_output_accel, CS.vEgo,
+                                         long_plan.e2eStopRoom, DT_CTRL)
     self.last_output_accel = np.clip(output_accel, accel_limits[0], accel_limits[1])
     return self.last_output_accel, feedforward, target_jerk
 

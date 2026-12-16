@@ -5,13 +5,13 @@ from types import SimpleNamespace
 import unittest
 
 from openpilot.selfdrive.kisapilot.nav_diagnostics import debug_record
-from openpilot.selfdrive.kisapilot.nav_source import NaviSourceMux, fresh_section_average, naver_section_average
+from openpilot.selfdrive.kisapilot.nav_source import NaviSourceMux, SectionAverage, fresh_section_average, naver_section_average, section_target
 
 source = Path(__file__).resolve().parents[2] / 'kisapilot' / 'nav_guidance.py'
 tree = ast.parse(source.read_text(encoding='utf8'))
 methods = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and
            n.name in ('_update_sdi', '_apply_speed_overrides', '_write_section_average')]
-namespace = dict(fresh_section_average=fresh_section_average)
+namespace = dict(fresh_section_average=fresh_section_average, section_target=section_target)
 exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), 'exec'), namespace)
 select = namespace['_update_sdi']
 
@@ -43,7 +43,8 @@ class TestSectionAverage(unittest.TestCase):
     info = packet_out['rgdata']
     self.assertEqual(info['nSdiBlockSpeed'], 100)
     self.assertNotIn('_section_average', self.rg)
-    state = SimpleNamespace(section_average=info['_section_average'], guidance_level=4, xSpdType=4, xSpdDist=1234)
+    state = SimpleNamespace(section_average=info['_section_average'], guidance_level=4, xSpdType=4, xSpdDist=1234,
+                            xSpdLimit_org=100, section_speed_limit=100, section_distance=1234)
     nav = SimpleNamespace(naviSource='naver-map')
     write = namespace['_write_section_average']
     write(state, nav, 10.1)
@@ -80,7 +81,7 @@ class TestSectionAverage(unittest.TestCase):
     self.now += 3.
     self.mux.close('primary')
     sample = self.received[-1]['rgdata']['_section_average']
-    self.assertEqual(sample, (10., 90.25))
+    self.assertEqual(sample, SectionAverage(10., 'naver-map', 100, 1234, 90.25))
     self.assertIsNone(fresh_section_average(sample, self.now))
 
 

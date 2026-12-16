@@ -61,6 +61,16 @@ CAN-FD 차량의 HDA2 조향 메시지 구성을 선택합니다. 0은 강제 �
 
 사용처: [carcontroller.py](../../../opendbc_repo/opendbc/car/hyundai/carcontroller.py), [cruise.py](../../../openpilot/selfdrive/car/cruise.py)
 
+### E2E 사용 범위 · `E2EMode`
+
+1은 LAT(조향), 2는 LONG(가감속), 기본값 3은 LAT+LONG입니다. 상시 사용과 갭 버튼 전환에 공통으로 적용됩니다.
+
+### E2E 상시 사용 · `E2EAlwaysOn`
+
+기본값은 꺼짐입니다. 켜면 갭 버튼을 누르지 않아도 조향과 크루즈 제어 조건이 충족될 때 E2E를 사용합니다. 갭 버튼을 짧게 누를 때마다 차간거리가 바뀝니다. 끄면 갭 버튼을 두 번 짧게 눌러 E2E를 전환합니다. 두 번의 버튼 해제 간격은 0.2초 이내입니다. 설정 변경은 최대 5초 안에 반영됩니다.
+
+사용처: [cruise.py](../car/cruise.py)
+
 ### 자동 인게이지 · `StartupEngagementMode`
 
 범위: 0 ~ 2 (단계 1) / 코드 기본값: `0`

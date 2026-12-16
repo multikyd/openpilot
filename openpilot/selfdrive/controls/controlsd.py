@@ -216,7 +216,17 @@ class Controls:
              all(0. <= mode_now-self.sm.logMonoTime[name]*1e-9 <= .2
                  for name in ('carState', 'radarState', 'modelV2'))),
       enabled=(CC.latActive and model_v2.meta.laneChangeState == LaneChangeState.off))
-    self._update_lane_line_mode(lat_plan.useLaneLines and not close_lead_model, v_turn)
+    ready = (CS.e2eRequested and CS.canValid and not (CS.gasPressed or CS.brakePressed) and
+             self.sm.all_checks(['carState', 'modelV2']) and
+             all(0. <= mode_now-self.sm.logMonoTime[k]*1e-9 <= .2 for k in ('carState', 'modelV2')))
+    e2e_long = (ready and CS.e2eMode in (2, 3) and CC.longActive and long_plan.e2eLongActive and
+                self.sm.all_checks(['longitudinalPlan']) and 0. <= mode_now-self.sm.logMonoTime['longitudinalPlan']*1e-9 <= .2)
+    self.e2e_lat = bool(ready and CC.latActive and (CS.e2eMode == 1 or (CS.e2eMode == 3 and e2e_long)) and
+                        not self.sm.valid['lateralManeuverPlan'] and model_v2.action.e2eLateral and
+                        math.isfinite(model_v2.action.desiredCurvature))
+    self.e2e_mode = int(self.e2e_lat) | (2 if e2e_long else 0)
+    self.e2e_active = self.e2e_mode != 0
+    self._update_lane_line_mode(lat_plan.useLaneLines and not close_lead_model and not self.e2e_lat, v_turn)
 
     steer_actuator_delay = self.sm['lateralDelay'].lateralDelay if self.steer_actuator_delay == 0.0 else self.steer_actuator_delay
     
@@ -257,6 +267,9 @@ class Controls:
       new_desired_curvature = self.curvature
     elif self.sm.valid['lateralManeuverPlan']:
       new_desired_curvature = self.sm['lateralManeuverPlan'].desiredCurvature if CC.latActive else self.curvature
+    elif self.e2e_lat:
+      new_desired_curvature = model_v2.action.desiredCurvature
+      effective_lat_smoothing = 0.
     elif self.lanefull_mode_enabled:
       if len(lat_plan.curvatures) == 0:
         new_desired_curvature = self.curvature
@@ -317,11 +330,13 @@ class Controls:
     if not self.narrow_guard_used:
       self.model_narrow_road_guard.reset(reset_reference=not CC.latActive)
 
-    self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
+    self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll, e2e=self.e2e_lat)
     lat_delay = self.sm["lateralDelay"].lateralDelay + effective_lat_smoothing
     actuators.curvature = float(self.desired_curvature)
     angle_options = {}
-    if isinstance(self.LaC, LatControlAngle) and self.CP.brand == 'hyundai':
+    if isinstance(self.LaC, LatControlAngle) and self.e2e_lat:
+      angle_options['e2e'] = True
+    elif isinstance(self.LaC, LatControlAngle) and self.CP.brand == 'hyundai':
       # KYD: Limit straight stop/resume shaping to normal Hyundai model steering.
       lead = self.sm['radarState'].leadOne
       stopping = CC.longActive and (long_plan.shouldStop or
@@ -408,6 +423,7 @@ class Controls:
     hudControl.speedVisible = CC.enabled
     hudControl.lanesVisible = CC.enabled
     hudControl.leadVisible = self.sm['longitudinalPlan'].hasLead
+    hudControl.e2eActive = self.e2e_active
     hudControl.leadDistanceBars = self.sm['selfdriveState'].personality.raw + 1
     hudControl.visualAlert = self.sm['selfdriveState'].alertHudVisual
 
@@ -486,6 +502,8 @@ class Controls:
       cs.lateralControlState.torqueState = lac_log
 
     cs.activeLaneLine = self.lanefull_mode_enabled
+    cs.e2eActive = self.e2e_active
+    cs.e2eMode = self.e2e_mode
 
     cs.accel = float(CO.actuatorsOutput.accel)
     if CS.standstill or CS.cruiseState.standstill:
