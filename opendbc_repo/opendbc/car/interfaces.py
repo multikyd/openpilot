@@ -1,0 +1,558 @@
+import os
+import numpy as np
+import time
+import tomllib
+from abc import abstractmethod, ABC
+from enum import StrEnum
+from typing import Any
+from collections.abc import Callable
+from functools import cache
+
+from opendbc.car import DT_CTRL, apply_hysteresis, gen_empty_fingerprint, scale_rot_inertia_per_mass, scale_tire_stiffness_per_mass
+from opendbc.car import structs
+from opendbc.car.can_definitions import CanData, CanRecvCallable, CanSendCallable
+from opendbc.car.common.basedir import BASEDIR
+from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.common.simple_kalman import KF1D, get_kalman_gain
+from opendbc.car.values import PLATFORMS
+from opendbc.can import CANParser
+
+from openpilot.common.params import Params
+from openpilot.common.filter_simple import FirstOrderFilter
+from collections import deque
+
+GearShifter = structs.CarState.GearShifter
+ButtonType = structs.CarState.ButtonEvent.Type
+
+V_CRUISE_MAX = 160
+MAX_CTRL_SPEED = (V_CRUISE_MAX + 4) * CV.KPH_TO_MS
+ACCEL_MAX = 2.5
+ACCEL_MIN = -4.0 # 3.5
+
+TORQUE_PARAMS_PATH = os.path.join(BASEDIR, 'torque_data/params.toml')
+TORQUE_OVERRIDE_PATH = os.path.join(BASEDIR, 'torque_data/override.toml')
+TORQUE_SUBSTITUTE_PATH = os.path.join(BASEDIR, 'torque_data/substitute.toml')
+
+GEAR_SHIFTER_MAP: dict[str, structs.CarState.GearShifter] = {
+  'P': GearShifter.park, 'PARK': GearShifter.park,
+  'R': GearShifter.reverse, 'REVERSE': GearShifter.reverse,
+  'N': GearShifter.neutral, 'NEUTRAL': GearShifter.neutral,
+  'E': GearShifter.eco, 'ECO': GearShifter.eco,
+  'T': GearShifter.manumatic, 'MANUAL': GearShifter.manumatic,
+  'D': GearShifter.drive, 'DRIVE': GearShifter.drive,
+  'S': GearShifter.sport, 'SPORT': GearShifter.sport,
+  'L': GearShifter.low, 'LOW': GearShifter.low,
+  'B': GearShifter.brake, 'BRAKE': GearShifter.brake,
+}
+
+TorqueFromLateralAccelCallbackType = Callable[[float, structs.CarParams.LateralTorqueTuning], float]
+LateralAccelFromTorqueCallbackType = Callable[[float, structs.CarParams.LateralTorqueTuning], float]
+
+
+@cache
+def get_torque_params():
+  with open(TORQUE_SUBSTITUTE_PATH, 'rb') as f:
+    sub = tomllib.load(f)
+  with open(TORQUE_PARAMS_PATH, 'rb') as f:
+    params = tomllib.load(f)
+  with open(TORQUE_OVERRIDE_PATH, 'rb') as f:
+    override = tomllib.load(f)
+
+  torque_params = {}
+  for candidate in (sub.keys() | params.keys() | override.keys()) - {'legend'}:
+    if sum([candidate in x for x in [sub, params, override]]) > 1:
+      raise RuntimeError(f'{candidate} is defined twice in torque config')
+
+    sub_candidate = sub.get(candidate, candidate)
+
+    if sub_candidate in override:
+      out = override[sub_candidate]
+    elif sub_candidate in params:
+      out = params[sub_candidate]
+    else:
+      raise NotImplementedError(f"Did not find torque params for {sub_candidate}")
+
+    torque_params[sub_candidate] = {key: out[i] for i, key in enumerate(params['legend'])}
+    if candidate in sub:
+      torque_params[candidate] = torque_params[sub_candidate]
+
+  return torque_params
+
+# KYD: keep acceleration and lateral estimates keyed to the radar track ID.
+class RadarTrackFilter:
+  """Filter the history belonging to one radar track ID."""
+
+  def __init__(self, track_id: int, radar_point, dt: float):
+    self.track_id = track_id
+    self.dt = dt
+    self.cnt = 0
+    self.vLead_avg = FirstOrderFilter(radar_point.vLead, 0.1, dt)
+    self.aLead_avg = FirstOrderFilter(0.0, 0.15, dt)
+    self.jLead_avg = FirstOrderFilter(0.0, 0.4, dt)
+    self.yRel_avg = FirstOrderFilter(radar_point.yRel, 0.1, dt)
+    self.yvRel_avg = FirstOrderFilter(radar_point.yvRel, 0.1, dt)
+    self.init_point(radar_point)
+
+  def update(self, radar_point, a_ego):
+    if not radar_point.measured:
+      if self.cnt > 0:
+        self.init_point(radar_point)
+      self.cnt = 0
+      return
+
+    if self.cnt == 0:
+      self.init_point(radar_point)
+    else:
+      self._filter_measurement(radar_point)
+    self.cnt += 1
+
+  def write_estimates(self, radar_point):
+    radar_point.aLead = float(self.aLead) if self.cnt >= 6 else 0
+    radar_point.jLead = float(self.jLead) if self.cnt >= 6 else 0
+    radar_point.yRel = float(self.yRel)
+    radar_point.yvRel = float(self.yvRel)
+
+  def init_point(self, radar_point):
+    self.dRel = radar_point.dRel
+    self.vRel = radar_point.vRel
+    self.vLead = self.vLead_avg.x = radar_point.vLead
+    self.yRel = self.yRel_avg.x = radar_point.yRel
+    self.yvRel = self.yvRel_avg.x = radar_point.yvRel
+    self.v_lead_filtered_last = self.vLead
+    self.aLead = self.aLead_avg.x = 0.0
+    self.jLead = self.jLead_avg.x = 0.0
+
+  def _filter_measurement(self, radar_point):
+    self.dRel = radar_point.dRel
+    self.vRel = radar_point.vRel
+    self.vLead = radar_point.vLead
+    self.yRel = self.yRel_avg.update(radar_point.yRel)
+    self.yvRel = self.yvRel_avg.update(radar_point.yvRel)
+
+    filtered_speed = self.vLead_avg.update(self.vLead)
+    near_stop = abs(filtered_speed) < 0.3 and abs(self.vLead - filtered_speed) < 0.05
+    raw_accel = (filtered_speed - self.v_lead_filtered_last) / self.dt
+    self.v_lead_filtered_last = filtered_speed
+
+    self.noisy = abs(raw_accel - self.aLead) > 3.0
+    if self.noisy:
+      self.cnt = 0
+
+    accel = self.aLead_avg.update(0.0 if near_stop else np.clip(raw_accel, -10.0, 5.0))
+    jerk = (accel - self.aLead) / self.dt
+    self.aLead = accel
+    self.jLead = self.jLead_avg.update(jerk if self.cnt > 2 else 0.0)
+
+
+class RadarInterfaceBase(ABC):
+  trigger_msg: int  # last message of a radar frame, required when rcp is set
+
+  def __init__(self, CP: structs.CarParams):
+    self.CP = CP
+    self.rcp: CANParser | None = None
+    self.updated_messages: set[int] = set()
+    self.tracks: dict[int, RadarTrackFilter] = {}
+    self.pts: dict[int, structs.RadarData.RadarPoint] = {}
+    self.track_id: int = 0
+    self.frame = 0
+
+    # KYD: Align ego motion with radar frames using the configured sensor delay.
+    history_length = int(round(CP.radarDelay / DT_CTRL)) + 1
+    self.v_ego_hist = deque([0.0], maxlen=history_length)
+    self.a_ego_hist = deque([0.0], maxlen=history_length)
+    self.v_ego = 0.0
+    self.a_ego = 0.0
+
+    self.dt = None
+    self.init_samples = []
+    self.init_done = False
+
+  def update_with_ego_motion(self, v_ego, a_ego, rcv_time, can_packets: list[tuple[int, list[CanData]]]) -> structs.RadarDataT | None:
+    self.v_ego_hist.append(v_ego)
+    self.a_ego_hist.append(a_ego)
+    self.v_ego = self.v_ego_hist[0]
+    self.a_ego = self.a_ego_hist[0]
+    radar_data = self.update(can_packets)
+    if radar_data is None:
+      return None
+
+    if self.rcp is not None:
+      # KYD: Stock decoders provide relative speed; radard also reads the absolute speed.
+      for point in radar_data.points:
+        point.vLead = point.vRel + self.v_ego
+      return radar_data
+
+    # KYD: Keep the existing timing calibration for the Hyundai multi-stream radar.
+    if not self.init_done:
+      self.estimate_dt(rcv_time)
+      return None
+
+    self._refresh_tracks()
+    return radar_data
+
+  def update(self, can_strings: list[tuple[int, list[CanData]]]) -> structs.RadarDataT | None:
+    # no radar parser: publish empty radar data at 20Hz to keep radard running
+    if self.rcp is None:
+      self.frame += 1
+      return structs.RadarData() if self.frame % 5 == 0 else None
+
+    # accumulate updated messages until the radar frame is complete
+    self.updated_messages.update(self.rcp.update(can_strings))
+    if self.trigger_msg not in self.updated_messages:
+      return None
+
+    ret = self._update(self.rcp, self.updated_messages)
+    self.updated_messages.clear()
+    return ret
+
+  def _update(self, rcp: CANParser, updated_messages: set[int]) -> structs.RadarDataT | None:
+    raise NotImplementedError
+
+  def estimate_dt(self, rcv_time):
+    if self.CP.radarTimeStep > 0.0:
+      self.dt = self.CP.radarTimeStep
+      self.init_done = True
+      print(f"Using radar dt: {self.dt} sec")
+    elif len(self.init_samples) > 100:
+      self.dt = np.mean(np.diff(self.init_samples[50:]))
+      self.init_done = True
+      print(f"Estimated radar dt: {self.dt} sec")
+    else:
+      self.init_samples.append(rcv_time)
+
+  def _refresh_tracks(self):
+    active_tracks = {}
+    for point in self.pts.values():
+      track_id = point.trackId
+      track = self.tracks.get(track_id)
+      if track is None:
+        track = RadarTrackFilter(track_id, point, self.dt)
+      track.update(point, self.a_ego)
+      track.write_estimates(point)
+      active_tracks[track_id] = track
+    self.tracks = active_tracks
+
+
+class CarInterfaceBase(ABC):
+  CarState: type['CarStateBase']
+  CarController: type['CarControllerBase']
+  RadarInterface: type['RadarInterfaceBase'] = RadarInterfaceBase
+
+  DRIVABLE_GEARS: tuple[structs.CarState.GearShifter, ...] = ()
+
+  def __init__(self, CP: structs.CarParams):
+    self.CP = CP
+
+    self.frame = 0
+    self.v_ego_cluster_seen = False
+
+    self.CS: CarStateBase = self.CarState(CP)
+    self.can_parsers: dict[StrEnum, CANParser] = self.CS.get_can_parsers(CP)
+
+    dbc_names = {bus: cp.dbc_name for bus, cp in self.can_parsers.items()}
+    self.CC: CarControllerBase = self.CarController(dbc_names, CP)
+
+    Params().put('MaxFollowingPersonality', 3)
+
+  def apply(self, c: structs.CarControl, now_nanos: int | None = None, MD = None) -> tuple[structs.CarControl.Actuators, list[CanData]]:
+    if now_nanos is None:
+      now_nanos = int(time.monotonic() * 1e9)
+    self.CS.MD = MD
+    return self.CC.update(c, self.CS, now_nanos)
+
+  @staticmethod
+  def get_pid_accel_limits(CP, current_speed, cruise_speed):
+    return ACCEL_MIN, ACCEL_MAX
+
+  @classmethod
+  def get_non_essential_params(cls, candidate: str) -> structs.CarParams:
+    """
+    Parameters essential to controlling the car may be incomplete or wrong without FW versions or fingerprints.
+    """
+    return cls.get_params(candidate, gen_empty_fingerprint(), list(), False, False, False)
+
+  @classmethod
+  def get_params(cls, candidate: str, fingerprint: dict[int, dict[int, int]], car_fw: list[structs.CarParams.CarFw],
+                 alpha_long: bool, is_release: bool, docs: bool) -> structs.CarParams:
+    ret = CarInterfaceBase.get_std_params(candidate)
+
+    platform = PLATFORMS[candidate]
+    ret.wheelbase = platform.config.specs.wheelbase
+    ret.steerRatio = platform.config.specs.steerRatio
+    ret.centerToFront = ret.wheelbase * platform.config.specs.centerToFrontRatio
+    ret.minEnableSpeed = platform.config.specs.minEnableSpeed
+    ret.minSteerSpeed = platform.config.specs.minSteerSpeed
+    ret.tireStiffnessFactor = platform.config.specs.tireStiffnessFactor
+    ret.flags |= int(platform.config.flags)
+
+    ret = cls._get_params(ret, candidate, fingerprint, car_fw, alpha_long, is_release, docs)
+
+    if Params().get_bool("IgnoreMinimumSteeringSpeed"):
+      ret.minSteerSpeed = 0.
+
+    ret.rotationalInertiaPerMass = scale_rot_inertia_per_mass(ret.wheelbase)
+    ret.tireStiffnessFrontPerMass, ret.tireStiffnessRearPerMass = scale_tire_stiffness_per_mass(
+      ret.wheelbase, ret.centerToFront, ret.tireStiffnessFactor,
+    )
+
+    return ret
+
+  @staticmethod
+  @abstractmethod
+  def _get_params(ret: structs.CarParams, candidate, fingerprint: dict[int, dict[int, int]],
+                  car_fw: list[structs.CarParams.CarFw], alpha_long: bool, is_release: bool, docs: bool) -> structs.CarParams:
+    raise NotImplementedError
+
+  @staticmethod
+  def init(CP: structs.CarParams, can_recv: CanRecvCallable, can_send: CanSendCallable):
+    """Used to disable longitudinal ECUs as needed"""
+
+  @staticmethod
+  def deinit(CP: structs.CarParams, can_recv: CanRecvCallable, can_send: CanSendCallable):
+    """Used to re-enable longitudinal ECUs as needed"""
+
+  @staticmethod
+  def get_steer_feedforward_default(desired_angle, v_ego):
+    # Proportional to realigning tire momentum: lateral acceleration.
+    return desired_angle * (v_ego**2)
+
+  def get_steer_feedforward_function(self):
+    return self.get_steer_feedforward_default
+
+  def torque_from_lateral_accel_linear(self, lateral_acceleration: float, torque_params: structs.CarParams.LateralTorqueTuning) -> float:
+    # The default is a linear relationship between torque and lateral acceleration (accounting for road roll and steering friction)
+    return lateral_acceleration / float(torque_params.latAccelFactor)
+
+  def torque_from_lateral_accel(self) -> TorqueFromLateralAccelCallbackType:
+    return self.torque_from_lateral_accel_linear
+
+  def lateral_accel_from_torque_linear(self, torque: float, torque_params: structs.CarParams.LateralTorqueTuning) -> float:
+    return torque * float(torque_params.latAccelFactor)
+
+  def lateral_accel_from_torque(self) -> LateralAccelFromTorqueCallbackType:
+    return self.lateral_accel_from_torque_linear
+
+  # returns a set of default params to avoid repetition in car specific params
+  @staticmethod
+  def get_std_params(candidate: str) -> structs.CarParams:
+    ret = structs.CarParams()
+    ret.carFingerprint = candidate
+
+    # Car docs fields
+    ret.maxLateralAccel = get_torque_params()[candidate]['MAX_LAT_ACCEL_MEASURED']
+    ret.autoResumeSng = True  # describes whether car can resume from a stop automatically
+
+    # standard ALC params
+    ret.tireStiffnessFactor = 1.0
+    ret.steerControlType = structs.CarParams.SteerControlType.torque
+    ret.minSteerSpeed = 0.
+    ret.wheelSpeedFactor = 1.0
+
+    ret.pcmCruise = True     # openpilot's state is tied to the PCM's cruise state on most cars
+    ret.minEnableSpeed = -1. # enable is done by stock ACC, so ignore this
+    ret.openpilotLongitudinalControl = False
+    ret.stopAccel = -2.0
+    ret.stoppingDecelRate = 0.8 # brake_travel/s while trying to stop
+    ret.vEgoStopping = 0.5
+    ret.vEgoStarting = 0.5
+    ret.longitudinalTuning.kpBP = [0.]
+    ret.longitudinalTuning.kpV = [0.]
+    ret.longitudinalTuning.kiBP = [0.]
+    ret.longitudinalTuning.kiV = [0.]
+    # TODO estimate car specific lag, use .15s for now
+    ret.longitudinalActuatorDelay = 0.15
+    ret.steerLimitTimer = 1.0
+    return ret
+
+  @staticmethod
+  def configure_torque_tune(candidate: str, tune: structs.CarParams.LateralTuning, steering_angle_deadzone_deg: float = 0.0):
+    params = get_torque_params()[candidate]
+
+    tune.init('torque')
+    tune.torque.friction = params['FRICTION']
+    tune.torque.latAccelFactor = params['LAT_ACCEL_FACTOR']
+    tune.torque.latAccelOffset = 0.0
+    tune.torque.steeringAngleDeadzoneDeg = steering_angle_deadzone_deg
+
+  def update(self, can_packets: list[tuple[int, list[CanData]]]) -> structs.CarState:
+    # parse can
+    for cp in self.can_parsers.values():
+      if cp is not None:
+        cp.update(can_packets)
+
+    # get CarState
+    ret = self.CS.update(self.can_parsers)
+
+    ret.canValid = all(cp.can_valid for cp in self.can_parsers.values())
+    ret.canTimeout = any(cp.bus_timeout for cp in self.can_parsers.values())
+
+    if ret.vEgoCluster == 0.0 and not self.v_ego_cluster_seen:
+      ret.vEgoCluster = ret.vEgo
+    else:
+      self.v_ego_cluster_seen = True
+
+    # Many cars apply hysteresis to the ego dash speed
+    ret.vEgoCluster = apply_hysteresis(ret.vEgoCluster, self.CS.out.vEgoCluster, self.CS.cluster_speed_hyst_gap)
+    if abs(ret.vEgo) < self.CS.cluster_min_speed:
+      ret.vEgoCluster = 0.0
+
+    if ret.cruiseState.speedCluster == 0:
+      ret.cruiseState.speedCluster = ret.cruiseState.speed
+
+    ret.buttonEnable = self.CS.update_button_enable(ret.buttonEvents)
+
+    # save for next iteration
+    self.CS.out = ret
+
+    return ret
+
+
+class CarStateBase(ABC):
+  def __init__(self, CP: structs.CarParams):
+    self.CP = CP
+    self.car_fingerprint = CP.carFingerprint
+    self.out = structs.CarState()
+
+    self.cruise_buttons = 0
+    self.left_blinker_cnt = 0
+    self.right_blinker_cnt = 0
+    self.steering_pressed_cnt = 0
+    self.left_blinker_prev = False
+    self.right_blinker_prev = False
+    self.low_speed_alert = False
+    self.cluster_speed_hyst_gap = 0.0
+    self.cluster_min_speed = 0.0  # min speed before dropping to 0
+    self.secoc_key: bytes = b"00" * 16
+
+    Q = [[0.0, 0.0], [0.0, 100.0]]
+    R = 0.3
+    A = [[1.0, DT_CTRL], [0.0, 1.0]]
+    C = [[1.0, 0.0]]
+    x0=[[0.0], [0.0]]
+    K = get_kalman_gain(DT_CTRL, np.array(A), np.array(C), np.array(Q), R)
+    self.v_ego_kf = KF1D(x0=x0, A=A, C=C[0], K=K)
+    self.v_clu_kf = KF1D(x0=x0, A=A, C=C[0], K=K)
+
+    self.MD = None
+
+  @abstractmethod
+  def update(self, can_parsers) -> structs.CarState:
+    pass
+
+  def parse_wheel_speeds(self, cs, fl, fr, rl, rr, unit=CV.KPH_TO_MS):
+    cs.vEgoRaw = sum((fl, fr, rl, rr)) / 4 * unit * self.CP.wheelSpeedFactor
+    cs.vEgo, cs.aEgo = self.update_speed_kf(cs.vEgoRaw)
+
+  def update_speed_kf(self, v_ego_raw):
+    if abs(v_ego_raw - self.v_ego_kf.x[0][0]) > 2.0:  # Prevent large accelerations when car starts at non zero speed
+      self.v_ego_kf.set_x([[v_ego_raw], [0.0]])
+
+    v_ego_x = self.v_ego_kf.update(v_ego_raw)
+    return float(v_ego_x[0]), float(v_ego_x[1])
+
+  def update_clu_speed_kf(self, v_clu_raw):
+    if abs(v_clu_raw - self.v_clu_kf.x[0][0]) > 2.0:
+      self.v_clu_kf.set_x([[v_clu_raw], [0.0]])
+
+    v_clu_x = self.v_clu_kf.update(v_clu_raw)
+    return float(v_clu_x[0]), float(v_clu_x[1])
+
+  def update_blinker_from_lamp(self, blinker_time: int, left_blinker_lamp: bool, right_blinker_lamp: bool):
+    """Update blinkers from lights. Enable output when light was seen within the last `blinker_time`
+    iterations"""
+    # TODO: Handle case when switching direction. Now both blinkers can be on at the same time
+    self.left_blinker_cnt = blinker_time if left_blinker_lamp else max(self.left_blinker_cnt - 1, 0)
+    self.right_blinker_cnt = blinker_time if right_blinker_lamp else max(self.right_blinker_cnt - 1, 0)
+    return self.left_blinker_cnt > 0, self.right_blinker_cnt > 0
+
+  def update_steering_pressed(self, steering_pressed, steering_pressed_min_count):
+    """Applies filtering on steering pressed for noisy driver torque signals."""
+    self.steering_pressed_cnt += 1 if steering_pressed else -1
+    self.steering_pressed_cnt = int(np.clip(self.steering_pressed_cnt, 0, steering_pressed_min_count * 2 + 1))
+    return self.steering_pressed_cnt > steering_pressed_min_count
+
+  def update_blinker_from_stalk(self, blinker_time: int, left_blinker_stalk: bool, right_blinker_stalk: bool):
+    """Update blinkers from stalk position. When stalk is seen the blinker will be on for at least blinker_time,
+    or until the stalk is turned off, whichever is longer. If the opposite stalk direction is seen the blinker
+    is forced to the other side. On a rising edge of the stalk the timeout is reset."""
+
+    if left_blinker_stalk:
+      self.right_blinker_cnt = 0
+      if not self.left_blinker_prev:
+        self.left_blinker_cnt = blinker_time
+
+    if right_blinker_stalk:
+      self.left_blinker_cnt = 0
+      if not self.right_blinker_prev:
+        self.right_blinker_cnt = blinker_time
+
+    self.left_blinker_cnt = max(self.left_blinker_cnt - 1, 0)
+    self.right_blinker_cnt = max(self.right_blinker_cnt - 1, 0)
+
+    self.left_blinker_prev = left_blinker_stalk
+    self.right_blinker_prev = right_blinker_stalk
+
+    return bool(left_blinker_stalk or self.left_blinker_cnt > 0), bool(right_blinker_stalk or self.right_blinker_cnt > 0)
+
+  def update_button_enable(self, buttonEvents: list[structs.CarState.ButtonEvent]):
+    if not self.CP.pcmCruise:
+      for b in buttonEvents:
+        # Enable OP long on falling edge of enable buttons
+        if b.type in (ButtonType.accelCruise, ButtonType.decelCruise) and not b.pressed:
+          return True
+    return False
+
+  @staticmethod
+  def parse_gear_shifter(gear: str | None) -> structs.CarState.GearShifter:
+    if gear is None:
+      return GearShifter.unknown
+    return GEAR_SHIFTER_MAP.get(gear.upper(), GearShifter.unknown)
+
+  @staticmethod
+  def get_can_parsers(CP) -> dict[StrEnum, CANParser]:
+    return {}
+
+
+class CarControllerBase(ABC):
+  def __init__(self, dbc_names: dict[StrEnum, str], CP: structs.CarParams):
+    self.CP = CP
+    self.frame = 0
+    self.secoc_key: bytes = b"00" * 16
+
+  @abstractmethod
+  def update(self, CC: structs.CarControl, CS: CarStateBase, now_nanos: int) -> tuple[structs.CarControl.Actuators, list[CanData]]:
+    pass
+
+
+INTERFACE_ATTR_FILE = {
+  "FINGERPRINTS": "fingerprints",
+  "FW_VERSIONS": "fingerprints",
+}
+
+# interface-specific helpers
+
+
+def get_interface_attr(attr: str, combine_brands: bool = False, ignore_none: bool = False) -> dict[str | StrEnum, Any]:
+  # read all the folders in opendbc/car and return a dict where:
+  # - keys are all the car models or brand names
+  # - values are attr values from all car folders
+  result = {}
+  for car_folder in sorted([x[0] for x in os.walk(BASEDIR)]):
+    try:
+      brand_name = car_folder.split('/')[-1]
+      brand_values = __import__(f'opendbc.car.{brand_name}.{INTERFACE_ATTR_FILE.get(attr, "values")}', fromlist=[attr])
+      if hasattr(brand_values, attr) or not ignore_none:
+        attr_data = getattr(brand_values, attr, None)
+      else:
+        continue
+
+      if combine_brands:
+        if isinstance(attr_data, dict):
+          for f, v in attr_data.items():
+            result[f] = v
+      else:
+        result[brand_name] = attr_data
+    except (ImportError, OSError):
+      pass
+
+  return result
