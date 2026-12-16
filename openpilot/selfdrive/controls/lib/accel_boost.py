@@ -34,8 +34,8 @@ class AccelBoost:
     self.plan_ahead_filter.initialized = False
     self.bias_filter.x = 0.
 
-  def update(self, sm, accel, curve_offset):
-    bias, gain = get_accel_boost(sm['selfdriveState'].personality)
+  def update(self, sm, accel, curve_offset, personality):
+    bias, gain = get_accel_boost(personality)
     pos = sm['modelV2'].position
     ahead = pos.x[-1] / pos.t[-1] - max(sm['carState'].vEgo, 1.)
     filtered = self.plan_ahead_filter.update(ahead)

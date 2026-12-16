@@ -433,7 +433,7 @@ def main(demo=False):
     # KYD: Apply the steering-delay override when set and include adaptive smoothing in the delay.
     cs = sm['carState']
     e2e_lateral = bool(cs.e2eRequested and cs.e2eMode in (1, 3) and cs.canValid and cs.latEnabled and
-                       sm['carControl'].latActive and (cs.e2eMode == 1 or sm['carControl'].longActive) and
+                       sm['carControl'].latActive and
                        not (cs.gasPressed or cs.brakePressed or cs.steerFaultTemporary or cs.steerFaultPermanent) and
                        sm.all_checks(['carControl', 'carState', 'lateralDelay']))
     if e2e_lateral:

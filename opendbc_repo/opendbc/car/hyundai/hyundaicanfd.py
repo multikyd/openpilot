@@ -470,7 +470,7 @@ def ccnc_assist_display(mode, cruise_enabled, hud_control):
   # E2E temporarily selects the HDP display without changing the saved HUD policy.
   e2e = cruise_enabled and hud_control.e2eActive
   hdp = e2e or (cruise_enabled and (mode == 2 or (mode == 1 and hud_control.guidanceLevel > 1)))
-  return hdp, 4 if hdp and not e2e else hud_control.leadDistanceBars
+  return hdp, hud_control.leadDistanceBars
 
 
 def ccnc_lane_color(packed, visible, departure, ready, ready_valid, frame):
@@ -545,6 +545,10 @@ def pack_ccnc_display_updates(CP, packer, CAN, frame, CC, CS, hud_control, disp_
 
     if frame % 5 == 0:
       lat_active = CC.latActive
+      # Both CCNC frames encode the same physical distance in 0.1 m steps.
+      # Leave gap bars independent of lead movement and let the DBC scale metres.
+      distance = hud_control.leadDistance
+      lead_m = min(distance, 204.7) if hud_control.leadVisible and np.isfinite(distance) and distance >= .05 else 0.
       cluster_frame = CS.adrv_info_161
       if cluster_frame is not None:
         state = CS.out
@@ -562,12 +566,15 @@ def pack_ccnc_display_updates(CP, packer, CAN, frame, CC, CS, hud_control, disp_
         values["SETSPEED_SPEED"] = int(set_speed_in_units + 0.5)
 
         values["DISTANCE"] = distance_bars
-        values["DISTANCE_LEAD"] = 2 if cruise_enabled and hud_control.leadVisible else 1 if main_enabled and hud_control.leadVisible else 0
-        values["DISTANCE_CAR"] = 3 if hdp_active else 2 if cruise_enabled else 1 if main_enabled else 0
-        values["DISTANCE_SPACING"] = 5 if hdp_active else 1 if cruise_enabled else 0
+        values["DISTANCE_LEAD"] = 2 if cruise_enabled and lead_m else 1 if main_enabled and lead_m else 0
+        # The cyan HDP gap bar was only visible at level 4 on the reported cluster.
+        # Use the regular SCC gap graphic for shorter distances, keeping HDP icons.
+        hdp_gap = hdp_active and distance_bars == 4
+        values["DISTANCE_CAR"] = 3 if hdp_gap else 2 if cruise_enabled else 1 if main_enabled else 0
+        values["DISTANCE_SPACING"] = 5 if hdp_gap else 1 if cruise_enabled else 0
 
-        values["TARGET"] = 1 if main_enabled else 0
-        values["TARGET_DISTANCE"] = int(hud_control.leadDistance)
+        values["TARGET"] = 1 if main_enabled and lead_m else 0
+        values["TARGET_DISTANCE"] = lead_m
 
         values["BACKGROUND"] = 6 if CS.paddle_button_prev > 0 else 1 if cruise_enabled else 3 if main_enabled else 7
         values["CENTERLINE"] = 1 if HDA_CntrlModSta > 0 else 0 #lat_enabled else 0
@@ -627,11 +634,14 @@ def pack_ccnc_display_updates(CP, packer, CAN, frame, CC, CS, hud_control, disp_
 
       if CS.adrv_info_162 is not None:
         values = copy.copy(CS.adrv_info_162)
-        if hud_control.leadDistance > 0:
-          values["LEAD_DISTANCE"] = hud_control.leadDistance
+        if lead_m:
+          values["LEAD_DISTANCE"] = lead_m
           # LEAD is the former CCNC 0x162 FF_DETECT field.
           lead_icon = 3 if hud_control.leadRadar == 1 else 13
           values["LEAD"] = lead_icon if hud_control.leadRelSpeed > -0.1 else lead_icon + 1
+        elif CC.enabled:
+          values["LEAD"] = 0
+          values["LEAD_DISTANCE"] = 0
         _make_ccnc_values(values, CS, lat_active, frame, hud_control, lane_line=False, corner_fields=(
       ('LEAD_LEFT', 'LEAD_LEFT_DISTANCE'),
       ('LEAD_RIGHT', 'LEAD_RIGHT_DISTANCE'),

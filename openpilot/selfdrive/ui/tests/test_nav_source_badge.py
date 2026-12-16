@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 
 
 class TestNavSourceBadge(unittest.TestCase):
-  def draw(self, source, connected=True, age=0.1, highway=False):
+  def draw(self, source, connected=True, age=0.1, highway=False, *, mode=0, lat=False, active=False, car_age=.1, auto_gap=0, plan_age=.1):
     path = Path(__file__).resolve().parents[1] / 'mici/onroad/hud_renderer.py'
     tree = ast.parse(path.read_text(encoding='utf-8'))
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'HudRenderer')
@@ -18,6 +18,13 @@ class TestNavSourceBadge(unittest.TestCase):
       recv_frame = {'kisaNavigation': 20}
       recv_time = {'kisaNavigation': 100.-age}
     sm = SM(kisaNavigation=NS(naviConnected=connected, naviHighway=highway, naviSource=source))
+    sm['carState'] = NS(e2eRequested=bool(mode), e2eMode=mode, latEnabled=lat)
+    sm['controlsState'] = NS(e2eActive=active, e2eMode=mode if active else 0)
+    sm['longitudinalPlan'] = NS(e2eLongActive=active, e2eAutoGap=auto_gap)
+    for key in ('carState', 'controlsState', 'longitudinalPlan'):
+      sm.valid[key] = sm.alive[key] = True
+      sm.recv_frame[key] = 20
+      sm.recv_time[key] = 100.-(plan_age if key == 'longitudinalPlan' else car_age)
     ray = MagicMock()
     ray.Vector2 = lambda x, y: NS(x=x, y=y)
     state = NS(sm=sm, started=True, started_frame=10)
@@ -29,6 +36,22 @@ class TestNavSourceBadge(unittest.TestCase):
     hud._font_bold = None
     hud._draw_navigation_status(NS(x=0, y=0, width=536))
     return ray
+
+  def test_e2e_auto_only_for_active_long_and_fresh_auto_plan(self):
+    for mode, gap, age, label in ((2, 1, .1, 'E2E AUTO'), (3, 2, .1, 'E2E AUTO'), (3, 3, .1, 'E2E AUTO'),
+                                  (3, 0, .1, 'E2E'), (1, 1, .1, 'E2E'), (3, 2, .3, 'E2E')):
+      ray = self.draw('tmap', highway=True, mode=mode, lat=True, active=True, auto_gap=gap, plan_age=age)
+      self.assertEqual([c.args[1] for c in ray.draw_text_ex.call_args_list], ['NAV', label, 'T', 'HWay'])
+
+  def test_e2e_badge_without_axis_suffix(self):
+    for mode, lat, active in ((1, True, False), (3, True, False), (2, False, True), (3, False, True), (3, True, True)):
+      ray = self.draw('tmap', highway=True, mode=mode, lat=lat, active=active)
+      self.assertEqual([c.args[1] for c in ray.draw_text_ex.call_args_list], ['NAV', 'E2E', 'T', 'HWay'])
+
+  def test_e2e_badge_hidden_when_off_stale_or_waiting_for_long(self):
+    for mode, lat, active, age in ((0, True, True, .1), (3, False, False, .1), (2, True, False, .1), (1, True, True, .3)):
+      ray = self.draw('', mode=mode, lat=lat, active=active, car_age=age)
+      self.assertEqual([c.args[1] for c in ray.draw_text_ex.call_args_list], ['NAV'])
 
   def test_selected_provider_is_a_circle(self):
     for source, letter in (('naver-map', 'N'), ('tmap', 'T')):

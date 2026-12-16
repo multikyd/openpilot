@@ -108,8 +108,8 @@
       "3": { "ko": "LAT+LONG", "en": "LAT+LONG" }
     },
     "description": {
-      "ko": "LAT은 조향, LONG은 가감속, LAT+LONG은 둘 다 E2E를 사용합니다. 선택하지 않은 기능은 기존 KYDA 제어를 유지합니다. 상시 사용과 갭 버튼 전환에 모두 적용됩니다.",
-      "en": "Select E2E steering, acceleration and braking, or both. Other controls retain KYDA behavior. Applies to both always-on and GAP activation."
+      "ko": "LAT은 조향, LONG은 가감속, LAT+LONG은 둘 다 E2E를 사용합니다. 선택하지 않은 기능은 기존 KYDA 제어를 유지합니다. 상시 사용과 갭 버튼 전환에 모두 적용됩니다. E2E LONG 활성 시 GAP 4는 AUTO입니다. 계기판은 4단계를 유지하고 내부 차간시간과 가속 보정은 1~3단계에서 선택합니다.",
+      "en": "Select E2E steering, acceleration and braking, or both. Other controls retain KYDA behavior. With E2E longitudinal control active, GAP 4 automatically selects profiles 1 to 3, with shorter nominal headways than fixed GAP 4."
     }
   },
   {
@@ -121,8 +121,8 @@
     "param": "E2EAlwaysOn",
     "value_type": "BOOL",
     "description": {
-      "ko": "켜면 갭 버튼을 누르지 않아도 조향과 크루즈 제어 조건이 충족될 때 E2E를 사용합니다. 갭 버튼을 짧게 누를 때마다 차간거리가 바뀝니다. 끄면 갭 버튼 더블클릭으로 E2E를 전환합니다.",
-      "en": "Use E2E whenever steering and cruise conditions permit. Each short GAP press changes following distance. When disabled, double-press GAP to toggle E2E."
+      "ko": "켜면 갭 버튼을 누르지 않아도 선택한 제어가 활성화되면 E2E를 사용합니다. LAT+LONG에서는 조향이나 크루즈 중 켜진 쪽부터 적용합니다. 갭 버튼을 짧게 누를 때마다 차간거리가 바뀝니다. 끄면 갭 버튼 더블클릭으로 E2E를 전환합니다.",
+      "en": "Use E2E for each selected control as it becomes active. LAT+LONG works with either steering or cruise alone. Each short GAP press changes following distance. When disabled, double-press GAP to toggle E2E."
     }
   },
   {

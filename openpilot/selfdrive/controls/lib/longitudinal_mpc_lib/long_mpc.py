@@ -608,10 +608,10 @@ class LongitudinalMpc:
   def update(self, driving_policy, reset_state, radarstate, v_cruise, x, v, a, j, personality=log.LongitudinalPersonality.standard,
              prev_accel_constraint=True, future_curvature=None, allow_turn_resume=False, allow_congestion=False, cutin_accel_limit=None,
              turn_exit_strength=0., allow_stop_approach=False, radar_stamp=0., observation_time=0., highway_queue=False,
-             highway_restart_opening=False):
+             highway_restart_opening=False, auto_gap=False):
     v_ego = self.x0[1]
     a_ego = self.x0[2]
-    t_follow = driving_policy.get_T_FOLLOW(personality, v_ego, a_ego)
+    t_follow = driving_policy.get_T_FOLLOW(personality, v_ego, a_ego, auto_gap=auto_gap)
     self.status = radarstate.leadOne.present or radarstate.leadTwo.present
 
     if radarstate.leadOne.present:

@@ -5,6 +5,7 @@ from types import SimpleNamespace as NS
 import unittest
 
 from openpilot.cereal import log
+from openpilot.selfdrive.controls.lib.e2e_auto_gap import E2EAutoGap
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost, valid_preview
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.lead_gap_reserve import apply_lead_gap_cap
@@ -22,15 +23,18 @@ class TestE2E(unittest.TestCase):
     # Exercise the planner method without loading the platform MPC solver.
     path = Path(__file__).parents[1] / 'lib/longitudinal_planner.py'
     tree = ast.parse(path.read_text(encoding='utf8'))
-    method = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == '_apply_e2e')
+    methods = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in ('_apply_e2e', '_e2e_long_ready')]
     scope = dict(valid_preview=valid_preview, math=math, time=NS(monotonic=lambda: 10.), ModelConstants=NS(IDX_N=33),
                  ACCEL_MIN=-3.5, ACCEL_MAX=2., apply_lead_gap_cap=apply_lead_gap_cap)
-    exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), 'exec'), scope)
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(path), 'exec'), scope)
     cls.apply = staticmethod(scope['_apply_e2e'])
+    cls.ready = staticmethod(scope['_e2e_long_ready'])
 
   def setUp(self):
     self.planner = NS(accel_boost=AccelBoost(.05), curve_speed=CurveSpeed(.05), CP=NS(openpilotLongitudinalControl=True), mpc=NS(solution_status=0),
                       output_should_stop=False, dt=.05, output_a_target=0.)
+    self.planner._e2e_long_ready = lambda *args: self.ready(self.planner, *args)
+    self.planner.auto_gap = E2EAutoGap()
     self.cs = NS(e2eRequested=True, e2eMode=3, latEnabled=True, canValid=True, vEgo=20., standstill=False,
                  gasPressed=False, brakePressed=False, steerFaultTemporary=False, steerFaultPermanent=False)
     self.action = NS(desiredAcceleration=-1., desiredCurvature=.001, shouldStop=False)
@@ -42,7 +46,99 @@ class TestE2E(unittest.TestCase):
     self.sm.logMonoTime = dict.fromkeys(self.sm, 10_000_000_000)
 
   def tick(self, accel=.2):
-    return self.apply(self.planner, self.sm, True, False, .5, accel, 20., 0.)
+    return self.apply(self.planner, self.sm, True, False, .5, accel, 20., 0., self.sm['selfdriveState'].personality)
+
+  def test_auto_gap_sequence_and_release(self):
+    profiles = log.LongitudinalPersonality
+    self.sm['selfdriveState'].personality = profiles.moreRelaxed
+    self.sm.valid = {}
+    lead = NS(present=True, radar=True, radarTrackId=11, dRel=25., vRel=0., aLeadK=0., vLead=3.)
+    self.sm['radarState'].leadOne = lead
+    self.cs.aEgo = 0.
+    self.cs.leftBlinker = self.cs.rightBlinker = False
+    auto = self.planner.auto_gap
+
+    def run(kph, frames=1, inhibit=False):
+      self.cs.vEgo = lead.vLead = kph / 3.6
+      for _ in range(frames):
+        self.sm.logMonoTime['radarState'] += 50_000_000
+        profile = auto.select(self.sm, True, inhibit)
+      self.assertEqual(profile, (profiles.aggressive, profiles.standard, profiles.relaxed)[auto.level-1])
+      self.assertEqual(self.sm['selfdriveState'].personality, profiles.moreRelaxed)
+      return auto.level
+
+    self.assertEqual(run(10, 40), 3)
+    self.assertEqual(run(10, 5), 2)
+    self.assertEqual(run(10, 45), 1)
+    self.assertEqual(run(18), 1)
+    self.assertEqual(run(21), 2)
+    self.assertEqual(run(48), 2)
+    self.assertEqual(run(50), 3)
+    self.assertEqual(run(48, 80), 3)
+    self.assertEqual(run(35, 45), 2)
+    lead.radarTrackId += 1
+    self.assertEqual(run(35), 3)
+    for field, value in [('present', False), ('radar', False), ('vRel', -2.), ('aLeadK', -1.),
+                         ('dRel', 4.), ('dRel', math.nan)]:
+      self.assertEqual(run(10, 95), 1)
+      old = getattr(lead, field)
+      setattr(lead, field, value)
+      self.assertEqual(run(10), 3)
+      setattr(lead, field, old)
+    self.assertEqual(run(10, 90), 1)
+    self.sm.logMonoTime['radarState'] += 300_000_000
+    self.assertEqual(run(10), 3)
+    self.assertEqual(run(10, 90), 1)
+    self.sm.valid['leadBrakeObservation'] = True
+    self.sm['leadBrakeObservation'] = NS(braking=True, frameMonoTime=self.sm.logMonoTime['radarState'])
+    self.assertEqual(run(10), 3)
+    self.assertEqual(run(10, 100), 1)
+    self.assertEqual(run(10, inhibit=True), 3)
+    self.assertEqual(auto.select(self.sm, False, False), profiles.moreRelaxed)
+    self.assertEqual(auto.level, 0)
+    for profile in (profiles.aggressive, profiles.standard, profiles.relaxed):
+      self.sm['selfdriveState'].personality = profile
+      self.assertEqual(auto.select(self.sm, True, False), profile)
+      self.assertEqual(auto.level, 0)
+
+  def test_auto_follow_time_slew_and_manual_return(self):
+    import numpy as np
+    path = Path(__file__).parents[2] / 'kisapilot/driving_policy.py'
+    tree = ast.parse(path.read_text(encoding='utf8'))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'KisaLongitudinalPolicy')
+    names = {'_get_base_t_follow', '_follow_profile_index', '_apply_speed_t_follow_scale',
+             '_apply_decel_hold_and_boost_t_follow', '_clip_t_follow', 'get_T_FOLLOW', 'apply_t_follow'}
+    cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names]
+    scope = dict(np=np, DT_MDL=.05, log=log, DrivingMode=NS(Safe=2))
+    exec(compile(ast.Module(body=[cls], type_ignores=[]), str(path), 'exec'), scope)
+    policy = scope['KisaLongitudinalPolicy']()
+    policy.__dict__.update(myDrivingMode=3, mySafeFactor=1., tFollowGap1=.9, tFollowGap2=1.1,
+                           tFollowGap3=1.3, tFollowGap4=1.6, enableSpeedTF=0, tFollowDecelBoost=0., t_follow_last=1.6)
+    profiles = log.LongitudinalPersonality
+    prev = policy.get_T_FOLLOW(profiles.moreRelaxed)
+    for profile, target in ((profiles.relaxed, 1.3), (profiles.standard, 1.1), (profiles.aggressive, .9),
+                            (profiles.relaxed, 1.3)):
+      for _ in range(90):
+        current = policy.get_T_FOLLOW(profile, 3., 0., auto_gap=True)
+        self.assertLessEqual(abs(current - prev), .005001)
+        prev = current
+      self.assertAlmostEqual(prev, target)
+    self.assertAlmostEqual(policy.get_T_FOLLOW(profiles.aggressive, 3., -.8, auto_gap=True), 1.3)
+    self.assertAlmostEqual(policy.get_T_FOLLOW(profiles.aggressive, 3., 0.), .9)
+
+  def test_auto_profile_used_for_boost_and_logged(self):
+    self.sm['selfdriveState'].personality = log.LongitudinalPersonality.moreRelaxed
+    self.action.desiredAcceleration = 1.
+    for _ in range(220):
+      result = self.apply(self.planner, self.sm, True, False, .5, 2., 20., 0., log.LongitudinalPersonality.standard)
+    self.assertAlmostEqual(result[0], 1.25, places=4)
+    self.planner.auto_gap.level = 2
+    self.action.desiredAcceleration = -.05
+    result = self.apply(self.planner, self.sm, True, False, .5, 2., 20., 0., log.LongitudinalPersonality.standard)
+    self.assertAlmostEqual(result[0], -.05)
+    plan = log.LongitudinalPlan.new_message(e2eLongActive=True, e2eAutoGap=2)
+    with log.LongitudinalPlan.from_bytes(plan.to_bytes()) as decoded:
+      self.assertEqual(decoded.e2eAutoGap, 2)
 
   def test_boost_by_gap_and_existing_ceiling(self):
     self.action.desiredAcceleration = 1.
@@ -117,6 +213,23 @@ class TestE2E(unittest.TestCase):
       self.sm['carControl'].longActive = mode != 1
       exec(code, env)
       self.assertEqual(controls.e2e_mode, mode)
+    # Run modeld, planner and controls selection with a single persistent request.
+    model_path = Path(__file__).parents[2] / 'modeld/modeld.py'
+    tree = ast.parse(model_path.read_text(encoding='utf8'))
+    assignment = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'e2e_lateral')
+    model_code = compile(ast.Module(body=[assignment], type_ignores=[]), str(model_path), 'exec')
+    env.update(cs=self.cs, sm=self.sm)
+    for lat, long, expected in ((True, False, 1), (True, True, 3), (False, True, 2), (False, False, 0),
+                                (False, True, 2), (True, True, 3)):
+      self.cs.latEnabled = self.sm['carControl'].latActive = lat
+      self.sm['carControl'].longActive = long
+      exec(model_code, env)
+      self.action.e2eLateral = env['e2e_lateral']
+      self.tick()
+      env['long_plan'].e2eLongActive = self.planner.e2e_long_active
+      exec(code, env)
+      self.assertEqual(controls.e2e_mode, expected)
+      self.assertEqual(controls.e2e_active, bool(expected))
     self.action.e2eLateral = False
     exec(code, env)
     self.assertEqual(controls.e2e_mode, 2)

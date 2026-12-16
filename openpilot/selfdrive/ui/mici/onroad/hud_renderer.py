@@ -290,12 +290,21 @@ class HudRenderer(Widget):
     connected = fresh and getattr(sm['kisaNavigation'], 'naviConnected', False)
     highway = connected and sm['kisaNavigation'].naviHighway
     badges = [("NAV", 48, connected)]
-    if (sm.valid['controlsState'] and sm.alive['controlsState'] and
-        sm.recv_frame['controlsState'] >= ui_state.started_frame and
-        0 <= time.monotonic()-sm.recv_time['controlsState'] < .2 and
-        sm['controlsState'].e2eActive):
-      label = {1: "E2E LAT", 2: "E2E LONG", 3: "E2E LAT+LONG"}.get(sm['controlsState'].e2eMode, "E2E")
-      badges.append((label, 12 * len(label) + 18, True))
+    # Show the selected lateral mode even before longitudinal control engages.
+    cs = sm['carState']
+    selected = (sm.valid['carState'] and sm.alive['carState'] and
+                sm.recv_frame['carState'] >= ui_state.started_frame and
+                0 <= time.monotonic()-sm.recv_time['carState'] < .2 and cs.e2eRequested)
+    controls_active = (sm.valid['controlsState'] and sm.alive['controlsState'] and
+                       sm.recv_frame['controlsState'] >= ui_state.started_frame and
+                       0 <= time.monotonic()-sm.recv_time['controlsState'] < .2 and sm['controlsState'].e2eActive)
+    if selected and ((cs.latEnabled and cs.e2eMode in (1, 3)) or controls_active):
+      auto = (controls_active and cs.e2eMode in (2, 3) and sm['controlsState'].e2eMode in (2, 3) and
+              sm.valid['longitudinalPlan'] and sm.alive['longitudinalPlan'] and
+              sm.recv_frame['longitudinalPlan'] >= ui_state.started_frame and
+              0 <= time.monotonic()-sm.recv_time['longitudinalPlan'] < .2 and
+              sm['longitudinalPlan'].e2eLongActive and 1 <= sm['longitudinalPlan'].e2eAutoGap <= 3)
+      badges.append(("E2E AUTO", 120, True) if auto else ("E2E", 54, True))
     source = getattr(sm["kisaNavigation"], "naviSource", "") if connected else ""
     source_letter = {"tmap": "T", "naver-map": "N"}.get(source)
     if source_letter:

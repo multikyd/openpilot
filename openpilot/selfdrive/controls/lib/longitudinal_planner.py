@@ -27,6 +27,7 @@ from openpilot.selfdrive.controls.lib.overtake_plan import OvertakeAcceleration
 from openpilot.selfdrive.selfdrived.events import EventName
 from openpilot.selfdrive.kisapilot.driving_policy import TrafficState, XState
 from openpilot.selfdrive.controls.lib.e2e_signal_stop import SignalStopFeedback
+from openpilot.selfdrive.controls.lib.e2e_auto_gap import E2EAutoGap
 
 import time
 
@@ -108,6 +109,7 @@ class LongitudinalPlanner:
     self.curve_speed = CurveSpeed(self.dt)
     self.e2e_long_active = False
     self.signal_stop_feedback = SignalStopFeedback()
+    self.auto_gap = E2EAutoGap()
     self.output_a_target = 0.0
     self.output_v_target_now = 0.0
     self.output_j_target_now = 0.0
@@ -353,7 +355,13 @@ class LongitudinalPlanner:
 
     self.mpc.set_accel_limits(accel_limits_turns[0], accel_limits_turns[1])
     self.mpc.set_cur_state(self.v_desired_filter.x, self.a_desired)
-    self.mpc.update(driving_policy, reset_state, sm['radarState'], v_cruise, x, v, a, j, personality=sm['selfdriveState'].personality,
+    # Keep the driver's selected GAP in carState and the cluster.
+    follow_profile = self.auto_gap.select(
+      sm, self._e2e_long_ready(sm, fresh, reset_state, time.monotonic()),
+      inhibit=(self.fcw or force_slow_decel or self.output_should_stop or sm['modelV2'].action.shouldStop or
+               driving_policy.desireState > .1 or driving_policy.xState in (XState.e2eStop, XState.e2eStopped)))
+    self.mpc.update(driving_policy, reset_state, sm['radarState'], v_cruise, x, v, a, j, personality=follow_profile,
+                    auto_gap=bool(self.auto_gap.level),
                     prev_accel_constraint=prev_accel_constraint, future_curvature=curvature_future,
                     turn_exit_strength=self.turn_exit_recovery.strength,
                     # Use measured speed for headroom: filtered MPC speed lags after slowing.
@@ -456,24 +464,26 @@ class LongitudinalPlanner:
         output_a_target, output_v_target_now, output_j_target, light_cap,
         cs.vEgo, action_t, self.output_a_target, self.dt)
     self.output_a_target, self.output_v_target_now, self.output_j_target_now = self._apply_e2e(
-      sm, fresh, reset_state, action_t, output_a_target, output_v_target_now, output_j_target)
+      sm, fresh, reset_state, action_t, output_a_target, output_v_target_now, output_j_target, follow_profile)
 
-  def _apply_e2e(self, sm, fresh, reset_state, action_t, output_a_target, output_v_target_now, output_j_target):
-    cs = sm['carState']
-    # Model acceleration competes with the final KYDA target, including cruise,
-    # lead, braking and curve limits. Never relax an existing stop or deceleration.
-    action = sm['modelV2'].action
-    cc = sm['carControl']
-    now = time.monotonic()
-    self.e2e_long_active = bool(
+  def _e2e_long_ready(self, sm, fresh, reset_state, now):
+    cs, cc, action = sm['carState'], sm['carControl'], sm['modelV2'].action
+    return bool(
       cs.e2eRequested and cs.e2eMode in (2, 3) and self.CP.openpilotLongitudinalControl and not reset_state and
-      cc.longActive and (cs.e2eMode == 2 or (cs.latEnabled and (cc.latActive or cs.standstill or cs.vEgo <= .3))) and cs.canValid and
+      cc.longActive and cs.canValid and
       not (cs.gasPressed or cs.brakePressed or cs.steerFaultTemporary or cs.steerFaultPermanent) and
       self.mpc.solution_status == 0 and fresh and
       sm.all_checks(['carControl', 'carState', 'modelV2', 'radarState', 'selfdriveState']) and
       all(0. <= now-sm.logMonoTime[k]*1e-9 <= .2 for k in ('modelV2', 'carControl', 'carState', 'radarState')) and
       len(sm['modelV2'].velocity.x) == ModelConstants.IDX_N and
       math.isfinite(action.desiredAcceleration) and math.isfinite(action.desiredCurvature))
+
+  def _apply_e2e(self, sm, fresh, reset_state, action_t, output_a_target, output_v_target_now, output_j_target, follow_profile):
+    cs, action = sm['carState'], sm['modelV2'].action
+    now = time.monotonic()
+    self.e2e_long_active = self._e2e_long_ready(sm, fresh, reset_state, now)
+    if not self.e2e_long_active:
+      self.auto_gap.reset()
     # Apply v1.0 corrections only to the model candidate. A stale preview
     # falls back to the uncorrected model and cannot retain a previous boost.
     model_accel = action.desiredAcceleration
@@ -482,10 +492,10 @@ class LongitudinalPlanner:
         math.isfinite(cs.vEgo) and valid_preview(sm['modelV2'], sm['vehicleParameters'].roll)):
       offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)
       model_accel += offset
-      if self.output_should_stop or action.shouldStop or cs.standstill:
+      if self.output_should_stop or action.shouldStop or cs.standstill or (self.auto_gap.level and model_accel <= 0.):
         self.accel_boost.reset()
       else:
-        model_accel = self.accel_boost.update(sm, model_accel, offset)
+        model_accel = self.accel_boost.update(sm, model_accel, offset, follow_profile)
     else:
       self.curve_speed.reset()
       self.accel_boost.reset()
@@ -594,6 +604,7 @@ class LongitudinalPlanner:
     longitudinalPlan.jerks = self.j_desired_trajectory.tolist()
 
     longitudinalPlan.e2eLongActive = self.e2e_long_active
+    longitudinalPlan.e2eAutoGap = self.auto_gap.level if self.e2e_long_active else 0
     longitudinalPlan.overtakeAdvised = self.pass_advised
     longitudinalPlan.hasLead = sm['radarState'].leadOne.present
     longitudinalPlan.longitudinalPlanSource = self.mpc.source

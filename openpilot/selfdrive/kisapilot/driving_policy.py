@@ -345,12 +345,15 @@ class KisaLongitudinalPolicy:
     tf_max = min(2.0, tf_max + max(0.0, self._tf_decel_extra))
     return float(np.clip(t_follow, max(0.3, tf_min), tf_max))
 
-  def get_T_FOLLOW(self, personality=log.LongitudinalPersonality.standard, v_ego=0.0, a_ego=0.0):
+  def get_T_FOLLOW(self, personality=log.LongitudinalPersonality.standard, v_ego=0.0, a_ego=0.0, *, auto_gap=False):
     tf_base = self._get_base_t_follow(personality, v_ego)
     tf_target = self._apply_speed_t_follow_scale(tf_base, v_ego)
     tf_adjusted = self._apply_decel_hold_and_boost_t_follow(tf_target, a_ego)
     tf_safe = float(tf_adjusted * self.mySafeFactor)
     tf_final = self._clip_t_follow(tf_safe)
+    if auto_gap:
+      # Match the existing normal rise rate when shortening the base gap.
+      tf_final = max(tf_final, min(self._tf_applied, self.t_follow_last) - .1 * DT_MDL)
     self._tf_applied = float(tf_final)
     return self.apply_t_follow(tf_final)
 

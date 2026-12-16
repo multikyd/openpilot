@@ -221,7 +221,7 @@ class Controls:
              all(0. <= mode_now-self.sm.logMonoTime[k]*1e-9 <= .2 for k in ('carState', 'modelV2')))
     e2e_long = (ready and CS.e2eMode in (2, 3) and CC.longActive and long_plan.e2eLongActive and
                 self.sm.all_checks(['longitudinalPlan']) and 0. <= mode_now-self.sm.logMonoTime['longitudinalPlan']*1e-9 <= .2)
-    self.e2e_lat = bool(ready and CC.latActive and (CS.e2eMode == 1 or (CS.e2eMode == 3 and e2e_long)) and
+    self.e2e_lat = bool(ready and CC.latActive and CS.e2eMode in (1, 3) and
                         not self.sm.valid['lateralManeuverPlan'] and model_v2.action.e2eLateral and
                         math.isfinite(model_v2.action.desiredCurvature))
     self.e2e_mode = int(self.e2e_lat) | (2 if e2e_long else 0)
