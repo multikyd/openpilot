@@ -29,9 +29,11 @@ class StopApproach:
   def update(self, lead, other, speed, accel, desired_distance, stop_distance, stamp, now, enabled):
     values = (speed, accel, desired_distance, stop_distance, stamp, now,
               lead.dRel, lead.vRel, lead.vLead, lead.aLeadK, lead.modelProb, lead.dPath)
+    # KYD: Allow small signed radar drift only on a settled, continuously tracked approach.
+    radar_drift = -.25 < lead.vLead < -.1 and abs(lead.aLeadK) < .5 and speed > .3
     if (not enabled or not all(math.isfinite(x) for x in values) or not 0. <= now-stamp <= .2 or
         not lead.present or not lead.radar or lead.radarTrackId < 0 or lead.modelProb < .9 or
-        abs(lead.dPath) > 1.2 or not 2. < lead.dRel < 100. or lead.vLead < -.1 or
+        abs(lead.dPath) > 1.2 or not 2. < lead.dRel < 100. or (lead.vLead < -.1 and not radar_drift) or
         not 2. <= stop_distance <= 10. or abs(lead.vLead-speed-lead.vRel) > 1.5 or
         (other.present and not self.same_lead(lead, other) and (not math.isfinite(other.dRel) or other.dRel < lead.dRel+5.))):
       self.reset()
@@ -54,7 +56,10 @@ class StopApproach:
 
     # Settle toward a comfort target over the approach, without commanding a
     # stop at a fixed distance. Keep a small margin above 2 m in slow queues.
-    if self.confirm >= .5 and .1 < speed <= 3. and -.1 <= lead.vLead <= .3 and lead.dRel <= 10.:
+    if radar_drift and not self.approached_from_distance:
+      self.bias = self.stop_bias = self.easing_confirm = 0.
+      return 0.
+    if self.confirm >= .5 and .1 < speed <= 3. and lead.vLead <= .3 and lead.dRel <= 10.:
       stop_target = 2.5 if self.approached_from_distance else 2.1
       target_bias = max(0., stop_distance-stop_target)
       self.stop_bias = min(target_bias, self.stop_bias+1.0*dt)
@@ -113,6 +118,70 @@ def stop_approach_reference(bias, speed_plan, lead_speed_plan, lead_obstacle, ot
     stopped = np.clip((.5-lead_speed)/.2, 0., 1.)
     return bias*stopped*clear*(lead_x <= cruise_x)/(np.maximum(0., speed)+10.)
   return -min(.8, bias)*moving*clear/(np.maximum(0., speed)+10.)
+
+
+class LeadTransition:
+  '''KYD: Shape only the E2E candidate during a continuous radar stop and restart.'''
+
+  def __init__(self):
+    self.reset()
+
+  def reset(self):
+    self.track = self.stamp = None
+    self.distance = self.relative = self.still = self.opening = self.settled = 0.
+    self.stopped_gap = None
+    self.trim = 0.
+
+  def update(self, radar, speed, candidate, stamp, now, *, enabled, stopping, standstill, approach, gap):
+    lead, other = radar.leadOne, radar.leadTwo
+    if (not enabled or not lead.present or not lead.radar or lead.radarTrackId < 0 or
+        not all(math.isfinite(x) for x in (speed, candidate, stamp, now, gap, lead.dRel, lead.vRel,
+                                           lead.vLead, lead.modelProb, lead.dPath, lead.aLeadK)) or
+        not 0. <= now-stamp <= .2 or not -.05 <= speed <= 4. or not 1.8 <= gap <= 2.5 or
+        not 1.8 < lead.dRel <= 12. or lead.modelProb < .95 or abs(lead.dPath) > .7 or
+        abs(lead.vLead-speed-lead.vRel) > .5 or
+        (other.present and not StopApproach.same_lead(lead, other) and
+         (not math.isfinite(other.dRel) or other.dRel < lead.dRel+5.))):
+      self.reset()
+      return candidate
+
+    dt = stamp-self.stamp if self.stamp is not None else 0.
+    if (self.track != lead.radarTrackId or not 0. <= dt <= .2 or
+        abs(lead.dRel-self.distance-.5*(lead.vRel+self.relative)*dt) > .45):
+      self.reset()
+      dt = 0.
+    self.track, self.stamp = lead.radarTrackId, stamp
+    self.distance, self.relative = lead.dRel, lead.vRel
+    stationary = abs(lead.vLead) < .25 and abs(lead.aLeadK) < .5
+    self.settled = self.settled+dt if stationary else 0.
+    self.still = self.still+dt if stationary and standstill and speed < .1 else 0.
+    if self.still >= .5:
+      self.stopped_gap = lead.dRel
+    if speed > .1 or (not standstill and self.opening < .2) or lead.dRel > 8. or lead.aLeadK < -.3:
+      self.stopped_gap = None
+    opening = (self.stopped_gap is not None and lead.vLead > .6 and lead.vRel > .5 and
+               lead.aLeadK >= 0. and lead.dRel >= max(4., self.stopped_gap+.25))
+    self.opening = self.opening+dt if opening else 0.
+    if stopping:
+      self.opening = self.trim = 0.
+      return candidate
+
+    if self.opening >= .2 and 0. < candidate < .45:
+      # Do not initiate motion or override the planner's tighter acceleration ceiling.
+      self.trim = min(.20, self.trim+.45*dt, .45-candidate)
+      return candidate+self.trim
+
+    if (approach and not standstill and self.settled >= .3 and .3 < speed <= 3. and
+        -2. < candidate < -.35 and lead.vRel < -.15 and lead.dRel <= 10.):
+      # Account for closing speed and actuator travel before tapering excess braking.
+      closing = max(speed, -lead.vRel)
+      room = lead.dRel-gap-.35*closing
+      required = closing**2/(2.*max(room, .01))
+      if room > 0. and required < 1.5:
+        self.trim = min(.4, self.trim+.6*dt, max(0., -candidate-max(.35, 1.15*required)))
+        return candidate+self.trim
+    self.trim = 0.
+    return candidate
 
 
 class TerminalStopRelease:

@@ -66,6 +66,29 @@ class TestStopApproach(unittest.TestCase):
     l.dRel = 3.7
     self.assertEqual(self.ease(1, **values), [0.])
 
+  def test_signed_radar_drift_preserves_approach_but_reverse_motion_resets(self):
+    self.distance = 9.
+    l = lead(dRel=9., vLead=-.16, vRel=-3.36, aLeadK=0.)
+    self.ease(15, lead=l, speed=3.2, stop_distance=3.)
+    self.assertTrue(self.h.approached_from_distance)
+    l.vRel = -2.66
+    self.assertAlmostEqual(self.ease(12, lead=l, speed=2.5, stop_distance=3.)[-1], -.5)
+    l.vLead = -.4
+    self.assertEqual(self.ease(1, lead=l, speed=2.5), [0.])
+    self.assertFalse(self.h.approached_from_distance)
+
+  def test_transition_rejects_close_gap_braking_and_unreliable_tracks(self):
+    for change in ({'dRel': 4.}, {'aLeadK': -.8}, {'vLead': -.4}, {'modelProb': .8}, {'radar': False}):
+      h = m.LeadTransition()
+      l = lead(dRel=7., vLead=0., vRel=-2.5, aLeadK=0.)
+      radar = NS(leadOne=l, leadTwo=lead(present=False))
+      for i in range(20):
+        t = i * .05
+        for k, v in change.items():
+          setattr(l, k, v)
+        self.assertEqual(h.update(radar, 2.5, -1.6, t, t, enabled=True, stopping=False,
+                                  standstill=False, approach=True, gap=2.5), -1.6)
+
   def test_new_target_requires_own_history(self):
     self.arm();self.assertEqual(self.ease(20,lead=lead(radarTrackId=60,aLeadK=-.5)),[0.]*20)
   def test_no_braking_history_means_no_change(self):
@@ -327,6 +350,22 @@ class TestTerminalStopRelease(unittest.TestCase):
     output,_,_=obj.update(True,cs,plan,(-3.5,2.),0.,radar,radar_stamp=self.t,
                          observation_time=self.t,terminal_stop_ready=True)
     self.assertAlmostEqual(output,previous+.006)
+    # KYD: Cruise can win the first MPC node even with the same confirmed lead.
+    plan.longitudinalPlanSource = 'cruise'
+    plan.e2eLongActive = plan.hasLead = True
+    plan.aTarget = -.2
+    self.l.dRel = 4.3
+    obj.last_output_accel = -.8
+    for _ in range(14):
+      self.t += .05
+      previous = obj.last_output_accel
+      output, _, _ = obj.update(True, cs, plan, (-3.5, 2.), 0., radar, self.t, self.t, True)
+    self.assertAlmostEqual(output, previous+.006)
+    plan.e2eLongActive = False
+    previous = output
+    self.t += .05
+    output, _, _ = obj.update(True, cs, plan, (-3.5, 2.), 0., radar, self.t, self.t, True)
+    self.assertAlmostEqual(output, previous-.008)
     # At standstill the original .8 m/s^3 hold build resumes; soft hold stays native.
     cs.standstill=True;cs.vEgo=0.;self.l.vRel=0.;self.t+=.05
     previous=float(output)

@@ -23,6 +23,7 @@ from openpilot.selfdrive.controls.lib.cutin_anticipation import CutInAnticipatio
 from openpilot.selfdrive.controls.lib.lead_gap_reserve import LeadGapReserve, NormalStopGap, apply_lead_gap_cap, brake_light_accel_cap
 from openpilot.selfdrive.controls.lib.turn_exit_recovery import TurnExitRecovery
 from openpilot.selfdrive.controls.lib.launch_follow import LaunchFollow
+from openpilot.selfdrive.controls.lib.stop_approach import LeadTransition
 from openpilot.selfdrive.controls.lib.overtake_plan import OvertakeAcceleration
 from openpilot.selfdrive.selfdrived.events import EventName
 from openpilot.selfdrive.kisapilot.driving_policy import TrafficState, XState
@@ -106,6 +107,7 @@ class LongitudinalPlanner:
     self.bump_brake_entry = BumpBrakeEntry()
     self._bump_entry_limited = False
     self.accel_boost = AccelBoost(self.dt)
+    self.lead_transition = LeadTransition()
     self.curve_speed = CurveSpeed(self.dt)
     self.e2e_long_active = False
     self.signal_stop_feedback = SignalStopFeedback()
@@ -464,7 +466,12 @@ class LongitudinalPlanner:
         output_a_target, output_v_target_now, output_j_target, light_cap,
         cs.vEgo, action_t, self.output_a_target, self.dt)
     self.output_a_target, self.output_v_target_now, self.output_j_target_now = self._apply_e2e(
-      sm, fresh, reset_state, action_t, output_a_target, output_v_target_now, output_j_target, follow_profile)
+      sm, fresh, reset_state, action_t, output_a_target, output_v_target_now, output_j_target, follow_profile,
+      allow_transition=(self.mpc.mode == 'acc' and not self.fcw and not force_slow_decel and
+                        driving_policy.myDrivingMode.value == 3 and driving_policy.xState == XState.lead and
+                        driving_policy.signal_follow.strength <= 0. and driving_policy.desireState <= .1 and
+                        not (cs.leftBlinker or cs.rightBlinker or cs.steeringPressed or cs.softHoldActive) and
+                        abs(cs.steeringAngleDeg) < 20. and nav.desiredSource != 'bump'))
 
   def _e2e_long_ready(self, sm, fresh, reset_state, now):
     cs, cc, action = sm['carState'], sm['carControl'], sm['modelV2'].action
@@ -478,7 +485,8 @@ class LongitudinalPlanner:
       len(sm['modelV2'].velocity.x) == ModelConstants.IDX_N and
       math.isfinite(action.desiredAcceleration) and math.isfinite(action.desiredCurvature))
 
-  def _apply_e2e(self, sm, fresh, reset_state, action_t, output_a_target, output_v_target_now, output_j_target, follow_profile):
+  def _apply_e2e(self, sm, fresh, reset_state, action_t, output_a_target, output_v_target_now, output_j_target, follow_profile,
+                 allow_transition=False):
     cs, action = sm['carState'], sm['modelV2'].action
     now = time.monotonic()
     self.e2e_long_active = self._e2e_long_ready(sm, fresh, reset_state, now)
@@ -487,9 +495,11 @@ class LongitudinalPlanner:
     # Apply v1.0 corrections only to the model candidate. A stale preview
     # falls back to the uncorrected model and cannot retain a previous boost.
     model_accel = action.desiredAcceleration
-    if (self.e2e_long_active and sm.all_checks(['vehicleParameters']) and
-        0. <= now-sm.logMonoTime['vehicleParameters']*1e-9 <= .2 and
-        math.isfinite(cs.vEgo) and valid_preview(sm['modelV2'], sm['vehicleParameters'].roll)):
+    offset = 0.
+    preview_ready = (self.e2e_long_active and sm.all_checks(['vehicleParameters']) and
+                     0. <= now-sm.logMonoTime['vehicleParameters']*1e-9 <= .2 and
+                     math.isfinite(cs.vEgo) and valid_preview(sm['modelV2'], sm['vehicleParameters'].roll))
+    if preview_ready:
       offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)
       model_accel += offset
       if self.output_should_stop or action.shouldStop or cs.standstill or (self.auto_gap.level and model_accel <= 0.):
@@ -500,6 +510,18 @@ class LongitudinalPlanner:
       self.curve_speed.reset()
       self.accel_boost.reset()
 
+    # KYD: Adjust only the model candidate. All upstream MPC and obstacle caps still win.
+    if allow_transition and preview_ready and offset == 0.:
+      obs = sm['leadBrakeObservation'] if sm.valid.get('leadBrakeObservation', False) else None
+      brake_light = obs is not None and obs.braking and 0. <= now-obs.frameMonoTime*1e-9 <= .25
+      model_accel = self.lead_transition.update(
+        sm['radarState'], cs.vEgo, model_accel, sm.logMonoTime['radarState']*1e-9, now,
+        enabled=action.desiredAcceleration > -2.,
+        stopping=(self.output_should_stop or action.shouldStop or
+                  (cs.vEgo <= .1 and (brake_light or action.desiredAcceleration <= 0.))),
+        standstill=cs.standstill, approach=self.normal_stop_gap.armed, gap=self.normal_stop_gap.target_gap)
+    else:
+      self.lead_transition.reset()
     if self.e2e_long_active:
       model_cap = max(ACCEL_MIN, min(ACCEL_MAX, model_accel))
       output_a_target, output_v_target_now, output_j_target = apply_lead_gap_cap(

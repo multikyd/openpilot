@@ -6,6 +6,7 @@ import unittest
 
 from openpilot.cereal import log
 from openpilot.selfdrive.controls.lib.e2e_auto_gap import E2EAutoGap
+from openpilot.selfdrive.controls.lib.stop_approach import LeadTransition
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost, valid_preview
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.lead_gap_reserve import apply_lead_gap_cap
@@ -35,6 +36,7 @@ class TestE2E(unittest.TestCase):
                       output_should_stop=False, dt=.05, output_a_target=0.)
     self.planner._e2e_long_ready = lambda *args: self.ready(self.planner, *args)
     self.planner.auto_gap = E2EAutoGap()
+    self.planner.lead_transition = LeadTransition()
     self.cs = NS(e2eRequested=True, e2eMode=3, latEnabled=True, canValid=True, vEgo=20., standstill=False,
                  gasPressed=False, brakePressed=False, steerFaultTemporary=False, steerFaultPermanent=False)
     self.action = NS(desiredAcceleration=-1., desiredCurvature=.001, shouldStop=False)
@@ -47,6 +49,62 @@ class TestE2E(unittest.TestCase):
 
   def tick(self, accel=.2):
     return self.apply(self.planner, self.sm, True, False, .5, accel, 20., 0., self.sm['selfdriveState'].personality)
+
+  def test_confirmed_radar_stop_and_restart_respect_existing_caps(self):
+    self.cs.vEgo = 2.5
+    self.sm.valid = {}
+    self.planner.normal_stop_gap = NS(armed=True, target_gap=2.5)
+    radar = self.sm['radarState']
+    lead = radar.leadOne = NS(present=True, radar=True, radarTrackId=43, dRel=9.5, modelProb=.99,
+                              vRel=-2.6, vLead=-.1, aLeadK=0., dPath=.1)
+    radar.leadTwo = lead
+    self.action.desiredAcceleration = -1.6
+    self.sm['modelV2'].position.x = [0.] * 33
+    def tick(accel, allow=True):
+      # The planner refreshes the MPC stop flag before each model update.
+      self.planner.output_should_stop = False
+      self.sm.logMonoTime['radarState'] += 50_000_000
+      for k in self.sm:
+        self.sm.logMonoTime[k] = self.sm.logMonoTime['radarState']
+      return self.apply(self.planner, self.sm, True, False, .2, accel, 1., 0.,
+                        self.sm['selfdriveState'].personality, allow_transition=allow)[0]
+
+    clock = self.apply.__globals__['time']
+    self.addCleanup(setattr, clock, 'monotonic', clock.monotonic)
+    clock.monotonic = lambda: self.sm.logMonoTime['radarState'] * 1e-9
+    for _ in range(19):
+      lead.dRel -= .13
+      result = tick(-1.3)
+    self.assertGreater(result, -1.6)
+    self.assertLessEqual(result, -1.3)
+    self.assertEqual(tick(-2.), -2.)
+    self.assertEqual(tick(-1., False), -1.6)
+    self.cs.standstill = self.action.shouldStop = True
+    self.cs.vEgo = lead.vLead = lead.vRel = 0.
+    lead.dRel = 4.3
+    self.action.desiredAcceleration = 0.
+    for _ in range(15):
+      self.assertEqual(tick(.8), 0.)
+    self.action.shouldStop = False
+    self.action.desiredAcceleration = .1
+    lead.vLead = lead.vRel = 1.
+    lead.dRel = 4.6
+    for _ in range(14):
+      lead.dRel += .05
+      result = tick(.8)
+    self.assertAlmostEqual(result, .3)
+    self.assertEqual(tick(.12), .12)
+    self.assertEqual(tick(-.7), -.7)
+    self.sm.valid['leadBrakeObservation'] = True
+    self.sm['leadBrakeObservation'] = NS(braking=True, frameMonoTime=self.sm.logMonoTime['radarState'])
+    self.assertEqual(tick(.8), .1)
+    self.sm.valid.clear()
+    lead.radarTrackId += 1
+    for _ in range(12):
+      self.assertEqual(tick(.8), .1)
+    self.action.shouldStop = True
+    self.assertEqual(tick(.8), .1)
+    self.assertTrue(self.planner.output_should_stop)
 
   def test_auto_gap_sequence_and_release(self):
     profiles = log.LongitudinalPersonality
