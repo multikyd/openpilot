@@ -1,4 +1,4 @@
-"""Display-only geometry for the selected phone navigation session."""
+"""Projected geometry for the selected phone navigation session."""
 import math
 
 import numpy as np
@@ -11,6 +11,8 @@ class RoutePreview:
 
   def __init__(self, points):
     self.points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    self.geometry = ()
+    self.error_m = math.inf
     self.origin = (0., 0.)
     self.cursor = None
     self.previous = None
@@ -38,6 +40,8 @@ class RoutePreview:
     if distance[i] > 50.:
       self.cursor = self.previous = None
       return ""
+    self.error_m = float(distance[i])
+    self.geometry = ()
     self.cursor = start + i
     self.previous = (lon, lat, heading)
     self.preview = ""
@@ -63,6 +67,8 @@ class RoutePreview:
       path.append((forward, right, travel))
       prev = pos
     if len(path) > 1:
+      # KYD: use unrounded coordinates before simplifying the HUD line.
+      self.geometry = path
       if len(path) > 96:
         path = [path[j] for j in np.linspace(0, len(path)-1, 96, dtype=int)]
       self.preview = ";".join(f"{x:.1f},{y:.1f},{d:.1f}" for x, y, d in path)

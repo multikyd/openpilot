@@ -21,6 +21,7 @@ from openpilot.selfdrive.kisapilot.section_preview import section_preview
 from openpilot.selfdrive.kisapilot.signal_memory import SignalMemory, GREEN, blank as blank_signal
 from openpilot.selfdrive.kisapilot.tbt_blinker import TbtBlinker
 from openpilot.selfdrive.kisapilot.turn_progress import TurnProgress
+from openpilot.selfdrive.kisapilot.route_curve import route_target
 from openpilot.selfdrive.kisapilot.turn_speed import TurnSpeed, lane_numbers, turn_factor, turn_target
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from opendbc.car.common.conversions import Conversions as CV
@@ -135,6 +136,8 @@ class NavigationGuidance:
     self.section_camera = False
 
   def _initialize_position_tracking(self):
+    self.curve_fix = None
+    self.curve_fix_stamp = 0.
     self.vpPosPointLat = self.vpPosPointLon = self.vpPosPointLatNavi = self.vpPosPointLonNavi = 0.0
     self.nPosSpeed = self.nPosAngle = self.nPosAnglePhone = 0.0
     self.bearing_offset = self.bearing_measured = self.bearing = 0.0
@@ -804,7 +807,7 @@ class NavigationGuidance:
       return sdi_speed, sdi_source
     return desired_speed, source
 
-  def update_navi(self, remote_ip, sm, pm, vturn_speed, coords, distances, route_speed, gps_service):
+  def update_navi(self, remote_ip, sm, pm, vturn_speed, gps_service):
 
     limit_speed = 200
     self.debugText = ""
@@ -1041,12 +1044,6 @@ class NavigationGuidance:
     if self.turnSpeedControlMode in [1,2]:
       speed_n_sources.append((max(abs(vturn_speed), curve_lower_limit), "vturn"))
 
-    route_speed = max(route_speed * self.mapTurnSpeedFactor, self.autoCurveSpeedLowerLimit)
-    route_mode = self.turnSpeedControlMode
-    use_route_speed = route_mode in (3, 4) or (route_mode == 2 and -500 < self.xDistToTurn < 500)
-    if use_route_speed:
-      speed_n_sources.append((route_speed, "route"))
-
     model_turn_speed = max(sm['modelV2'].meta.modelTurnSpeed, self.autoCurveSpeedLowerLimit)
     if model_turn_speed < 200 and abs(vturn_speed) < 120:
       speed_n_sources.append((model_turn_speed, "model"))
@@ -1113,8 +1110,6 @@ class NavigationGuidance:
 
       desired_speed, source = self._apply_speed_overrides(desired_speed, source, sdi_speed, sdi_source)
 
-      self.debugText += f"route={route_speed:.1f}"#f"desired={desired_speed:.1f},{source},g={self.gas_override_speed:.0f}"
-
     left_spd_sec, left_tbt_sec = self._update_countdown(v_ego, v_ego_kph, source, nav_bump_passed)
 
     tbt_now = time.monotonic()
@@ -1180,8 +1175,8 @@ class NavigationGuidance:
     msg.kisaNavigation.nGoPosDist = self.nGoPosDist
     msg.kisaNavigation.nGoPosTime = self.nGoPosTime
 
-    coords_str = ";".join([f"{x:.2f},{y:.2f},{d:.2f}" for (x, y), d in zip(coords, distances, strict=False)])
-    # KYD: the map preview never feeds the route speed or steering calculations.
+    coords_str = ""
+    # KYD: the phone route is independent of the HUD and the background map.
     preview = self.route_preview
     if preview is not None and msg.kisaNavigation.naviSource in ("naver-map", "tmap"):
       coords_str = preview.project(self.vpPosPointLon, self.vpPosPointLat, self.bearing)
@@ -1189,6 +1184,11 @@ class NavigationGuidance:
         coords_str = ""
       elif coords_str:
         msg.kisaNavigation.previewLongitude, msg.kisaNavigation.previewLatitude = preview.origin
+        target = route_target(sm, msg.kisaNavigation, preview, time.monotonic(), self.curve_fix_stamp,
+                              self.turnSpeedControlMode, self.mapTurnSpeedFactor, self.autoCurveSpeedLowerLimit,
+                              self.autoNaviSpeedDecelRate)
+        if self.route_preview is preview:
+          msg.kisaNavigation.routeCurveSpeed = target
     msg.kisaNavigation.naviPaths = coords_str
 
     self._nav_bump_passed = nav_bump_passed
@@ -1267,6 +1267,10 @@ class NavigationGuidance:
     self.turn_speed.lanes, self.turn_speed.current = lane_numbers(payload)
     self.vpPosPointLatNavi = float(payload.get("vpPosPointLat", 0.0))
     self.vpPosPointLonNavi = float(payload.get("vpPosPointLon", 0.0))
+    # KYD: repeated packets carrying a frozen location must not refresh the curve forecast.
+    fix = (self.vpPosPointLonNavi, self.vpPosPointLatNavi)
+    if fix != self.curve_fix:
+      self.curve_fix, self.curve_fix_stamp = fix, now
     if self.vpPosPointLatNavi != 0.0:
       self.last_update_gps_time_navi = self.last_calculate_gps_time = now
       self.nPosAngle = float(payload.get("nPosAngle", self.nPosAngle))
@@ -1300,6 +1304,8 @@ class NavigationGuidance:
     """Clear guidance tied to the previous app when the selected source changes."""
     self.turn_speed.reset()
     self.route_preview = None
+    self.curve_fix = None
+    self.curve_fix_stamp = 0.
     self.nGoPosDist = self.nGoPosTime = 0
     self.navi_source = source if source in ("tmap", "naver-map") else ""
     self.navi_highway_stamp = None

@@ -65,6 +65,7 @@ struct KisaNavigation @0x81c2f05a394cf4af {
   # KYD: geographic anchor for the display-only phone route, independent of the raw GPS fix.
   previewLongitude @51 :Float64;
   previewLatitude @52 :Float64;
+  routeCurveSpeed @53 :Float32; # KYD: matched route speed ceiling in m/s, zero when unavailable
 }
 
 struct SignalDisplay {

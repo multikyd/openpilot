@@ -5,6 +5,7 @@ import json
 import os
 import time
 from openpilot.common.swaglog import cloudlog
+from openpilot.selfdrive.kisapilot.route_curve import RouteCeiling
 from openpilot.selfdrive.kisapilot.signal_follow import SignalFollowAssist
 
 from openpilot.cereal import log
@@ -80,6 +81,7 @@ CRUISE_ACCEL_SPEED_POINTS = [0., 10 * CV.KPH_TO_MS, 40 * CV.KPH_TO_MS, 60 * CV.K
 
 class KisaLongitudinalPolicy:
   def __init__(self):
+    self.route_ceiling = RouteCeiling()
     self.params = Params()
     self.params_count = 0
     self.frame = 0
@@ -539,6 +541,8 @@ class KisaLongitudinalPolicy:
 
     v_cruise_kph = self.cruise_eco_control(v_ego_cluster_kph, v_cruise_kph)
     v_cruise_kph, atc_active = self._update_navigation(sm, v_ego_kph, v_cruise_kph)
+    # KYD: constrain both MPC modes without changing stops, lead limits or the E2E acceleration candidate.
+    v_cruise_kph = self.route_ceiling.update(sm, v_cruise_kph, time.monotonic(), DT_MDL)
     
     #if atc_active and not self.atc_active and self.xState not in [XState.e2eStop, XState.e2eStopped, XState.lead]:
     #  if self.atcType in ["turn left", "turn right", "atc left", "atc right"]:

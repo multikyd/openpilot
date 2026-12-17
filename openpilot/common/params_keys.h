@@ -229,7 +229,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"ManualSteeringRatio", {PERSISTENT, FLOAT, "0.0"}},
     {"ManualStopLineTarget", {CLEAR_ON_MANAGER_START | DONT_LOG, STRING}},
     {"ManualVehicleSelection", {PERSISTENT, STRING, ""}},
-    {"MapCurveTargetPct", {PERSISTENT, INT, "90"}},
+    {"MapCurveTargetPct", {PERSISTENT, INT, "100"}},
     {"MaxAccelAt0Kph", {PERSISTENT, FLOAT, "1.65"}},
     {"MaxAccelAt10Kph", {PERSISTENT, FLOAT, "1.55"}},
     {"MaxAccelAt110Kph", {PERSISTENT, FLOAT, "0.3"}},

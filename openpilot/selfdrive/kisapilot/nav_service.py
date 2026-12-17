@@ -217,8 +217,7 @@ class NavigationService:
     remote_addr = self.remote_addr
     remote_ip = remote_addr[0] if remote_addr is not None else ""
     model_curve_speed = self.calculate_curve_speed(self.sm)
-    # KYD: Publish the existing vision-based speed preview without enabling route geometry control.
-    self.guidance.update_navi(remote_ip, self.sm, self.pm, model_curve_speed, [], [], 300, self.gps_location_service)
+    self.guidance.update_navi(remote_ip, self.sm, self.pm, model_curve_speed, self.gps_location_service)
     self._refresh_signal_context()
     return remote_addr
 
