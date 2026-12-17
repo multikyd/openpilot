@@ -29,7 +29,7 @@ class TestNavSourceBadge(unittest.TestCase):
     ray.Vector2 = lambda x, y: NS(x=x, y=y)
     state = NS(sm=sm, started=True, started_frame=10)
     env = dict(rl=ray, ui_state=state, time=NS(monotonic=lambda: 100.), HEADER_TOP=4,
-               measure_text_cached=lambda font, text, size: NS(x=len(text)*size*.6))
+               measure_text_cached=lambda font, text, size: NS(x=len(text)*size*(.78 if text == 'NAV' else .6)))
     exec(compile(ast.Module(body=[cls], type_ignores=[]), str(path), 'exec'), env)
     hud = env['HudRenderer']()
     hud._can_draw_top_icons = True
@@ -42,6 +42,9 @@ class TestNavSourceBadge(unittest.TestCase):
                                   (3, 0, .1, 'E2E'), (1, 1, .1, 'E2E'), (3, 2, .3, 'E2E')):
       ray = self.draw('tmap', highway=True, mode=mode, lat=True, active=True, auto_gap=gap, plan_age=age)
       self.assertEqual([c.args[1] for c in ray.draw_text_ex.call_args_list], ['NAV', label, 'T', 'HWay'])
+      nav, e2e = (call.args for call in ray.draw_text_ex.call_args_list[:2])
+      self.assertEqual(nav[2].y, e2e[2].y)
+      self.assertEqual(nav[3], e2e[3])
 
   def test_e2e_badge_without_axis_suffix(self):
     for mode, lat, active in ((1, True, False), (3, True, False), (2, False, True), (3, False, True), (3, True, True)):

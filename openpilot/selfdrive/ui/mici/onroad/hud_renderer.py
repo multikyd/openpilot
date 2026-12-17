@@ -290,6 +290,7 @@ class HudRenderer(Widget):
     connected = fresh and getattr(sm['kisaNavigation'], 'naviConnected', False)
     highway = connected and sm['kisaNavigation'].naviHighway
     badges = [("NAV", 48, connected)]
+    label_size = None
     # Show the selected lateral mode even before longitudinal control engages.
     cs = sm['carState']
     selected = (sm.valid['carState'] and sm.alive['carState'] and
@@ -304,7 +305,11 @@ class HudRenderer(Widget):
               sm.recv_frame['longitudinalPlan'] >= ui_state.started_frame and
               0 <= time.monotonic()-sm.recv_time['longitudinalPlan'] < .2 and
               sm['longitudinalPlan'].e2eLongActive and 1 <= sm['longitudinalPlan'].e2eAutoGap <= 3)
-      badges.append(("E2E AUTO", 120, True) if auto else ("E2E", 54, True))
+      # KYD: Match NAV to the E2E baseline even when the badge widths differ.
+      label, width = ("E2E AUTO", 120) if auto else ("E2E", 54)
+      label_size = 24 * min(1., (width-6)/max(1., measure_text_cached(self._font_bold, label, 24).x))
+      nav_width = max(48, measure_text_cached(self._font_bold, "NAV", label_size).x+6)
+      badges = [("NAV", nav_width, connected), (label, width, True)]
     source = getattr(sm["kisaNavigation"], "naviSource", "") if connected else ""
     source_letter = {"tmap": "T", "naver-map": "N"}.get(source)
     if source_letter:
@@ -315,9 +320,11 @@ class HudRenderer(Widget):
     total_width = sum(width for _, width, _ in badges) + gap * (len(badges)-1)
     x = rect.x + (rect.width-total_width)/2
     for text, badge_width, active in badges:
-      size = 24
-      measured = measure_text_cached(self._font_bold, text, size)
-      size *= min(1., (badge_width-6)/max(1., measured.x))
+      if label_size is not None and text in ("NAV", "E2E", "E2E AUTO"):
+        size = label_size
+      else:
+        measured = measure_text_cached(self._font_bold, text, 24)
+        size = 24 * min(1., (badge_width-6)/max(1., measured.x))
       width = measure_text_cached(self._font_bold, text, size).x
       if text in ("N", "T"):
         fill = rl.Color(0, 150, 75, 255) if text == "N" else rl.Color(40, 120, 230, 255)
