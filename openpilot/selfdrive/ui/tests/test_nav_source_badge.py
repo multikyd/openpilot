@@ -37,11 +37,10 @@ class TestNavSourceBadge(unittest.TestCase):
     hud._draw_navigation_status(NS(x=0, y=0, width=536))
     return ray
 
-  def test_e2e_auto_only_for_active_long_and_fresh_auto_plan(self):
-    for mode, gap, age, label in ((2, 1, .1, 'E2E AUTO'), (3, 2, .1, 'E2E AUTO'), (3, 3, .1, 'E2E AUTO'),
-                                  (3, 0, .1, 'E2E'), (1, 1, .1, 'E2E'), (3, 2, .3, 'E2E')):
+  def test_gap_selection_keeps_e2e_label_and_nav_baseline(self):
+    for mode, gap, age in ((2, 1, .1), (3, 2, .1), (3, 3, .1), (3, 0, .1), (1, 1, .1), (3, 2, .3)):
       ray = self.draw('tmap', highway=True, mode=mode, lat=True, active=True, auto_gap=gap, plan_age=age)
-      self.assertEqual([c.args[1] for c in ray.draw_text_ex.call_args_list], ['NAV', label, 'T', 'HWay'])
+      self.assertEqual([c.args[1] for c in ray.draw_text_ex.call_args_list], ['NAV', 'E2E', 'T', 'HWay'])
       nav, e2e = (call.args for call in ray.draw_text_ex.call_args_list[:2])
       self.assertEqual(nav[2].y, e2e[2].y)
       self.assertEqual(nav[3], e2e[3])

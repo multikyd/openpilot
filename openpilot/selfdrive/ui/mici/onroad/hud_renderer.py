@@ -300,13 +300,8 @@ class HudRenderer(Widget):
                        sm.recv_frame['controlsState'] >= ui_state.started_frame and
                        0 <= time.monotonic()-sm.recv_time['controlsState'] < .2 and sm['controlsState'].e2eActive)
     if selected and ((cs.latEnabled and cs.e2eMode in (1, 3)) or controls_active):
-      auto = (controls_active and cs.e2eMode in (2, 3) and sm['controlsState'].e2eMode in (2, 3) and
-              sm.valid['longitudinalPlan'] and sm.alive['longitudinalPlan'] and
-              sm.recv_frame['longitudinalPlan'] >= ui_state.started_frame and
-              0 <= time.monotonic()-sm.recv_time['longitudinalPlan'] < .2 and
-              sm['longitudinalPlan'].e2eLongActive and 1 <= sm['longitudinalPlan'].e2eAutoGap <= 3)
-      # KYD: Match NAV to the E2E baseline even when the badge widths differ.
-      label, width = ("E2E AUTO", 120) if auto else ("E2E", 54)
+      # KYD: Keep NAV and E2E aligned regardless of the cluster's gap display.
+      label, width = "E2E", 54
       label_size = 24 * min(1., (width-6)/max(1., measure_text_cached(self._font_bold, label, 24).x))
       nav_width = max(48, measure_text_cached(self._font_bold, "NAV", label_size).x+6)
       badges = [("NAV", nav_width, connected), (label, width, True)]
@@ -320,7 +315,7 @@ class HudRenderer(Widget):
     total_width = sum(width for _, width, _ in badges) + gap * (len(badges)-1)
     x = rect.x + (rect.width-total_width)/2
     for text, badge_width, active in badges:
-      if label_size is not None and text in ("NAV", "E2E", "E2E AUTO"):
+      if label_size is not None and text in ("NAV", "E2E"):
         size = label_size
       else:
         measured = measure_text_cached(self._font_bold, text, 24)
