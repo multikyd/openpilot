@@ -32,14 +32,7 @@ def interrupt_loop(sensors: list[tuple[Sensor, str, bool]], event) -> None:
   fd = gpiochip_get_ro_value_fd("sensord", 0, 84)
 
   # Configure IRQ affinity
-  try:
-    irqs = get_irqs_for_action("sensord")
-  except OSError:
-    irqs = []
-  if not irqs:
-    # KYD: Fall back to the known IRQ paths if discovery finds no sensor IRQ.
-    irqs = [irq for irq in ("336", "335") if os.path.exists(f"/proc/irq/{irq}/smp_affinity_list")][:1]
-  for irq in irqs:
+  for irq in get_irqs_for_action("sensord"):
     sudo_write('2\n', f"/proc/irq/{irq}/smp_affinity_list")
 
   offset = time.time_ns() - time.monotonic_ns()

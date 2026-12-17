@@ -65,6 +65,7 @@ class Car:
 
   def __init__(self, CI=None, RI=None) -> None:
     self.can_sock = messaging.sub_sock('can', timeout=20)
+    # KYD: share navigation, planning and perception inputs with the cruise helper and controller.
     self.sm = messaging.SubMaster(['pandaStates', 'carControl', 'onroadEvents', 'kisaNavigation', 'longitudinalPlan', 'radarState', 'modelV2'])
     self.pm = messaging.PubMaster(['sendcan', 'carState', 'carParams', 'carOutput', 'radarTracks'])
 
@@ -78,6 +79,7 @@ class Car:
 
     self.can_callbacks = can_comm_callbacks(self.can_sock, self.pm.sock['sendcan'])
 
+    # KYD: keep release vehicle selection and SecOC policy on custom branches.
     is_release = True
 
     if CI is None:
@@ -103,6 +105,7 @@ class Car:
       # continue onto next fingerprinting step in pandad
       self.params.put_bool("FirmwareQueryDone", True, block=True)
     else:
+      assert RI is not None
       self.CI, self.CP = CI, CI.CP
       self.RI = RI
 
@@ -165,9 +168,6 @@ class Car:
     # Update carState from CAN
     CS = self.CI.update(can_list)
 
-    # Update radar tracks from CAN
-    #RD: structs.RadarDataT | None = self.RI.update(can_list)
-
     self.sm.update(0)
 
     can_rcv_valid = len(can_strs) > 0
@@ -179,7 +179,10 @@ class Car:
     if can_rcv_valid and REPLAY:
       self.can_log_mono_time = messaging.log_from_bytes(can_strs[0]).logMonoTime
 
+    # KYD: align radar tracks with ego motion at CAN reception.
     RD: structs.RadarDataT | None = self.RI.update_with_ego_motion(CS.vEgo, CS.aEgo, rcv_time, can_list)
+
+    # KYD: publish the navigation-adjusted set speed and mirror soft hold to the interface.
     self.v_cruise_helper.update_kyd_cruise(CS, self.sm, self.is_metric)
     self.v_cruise_helper.publish_kyd_state(CS, self.sm["longitudinalPlan"])
 
@@ -212,7 +215,8 @@ class Car:
 
     if RD is not None:
       tracks_msg = messaging.new_message('radarTracks')
-      tracks_msg.valid = not any(RD.errors.to_dict().values())
+      # only CAN errors are invalid like carState, selfdrived handles the radar's own errors
+      tracks_msg.valid = not RD.errors.canError
       tracks_msg.radarTracks = RD
       self.pm.send('radarTracks', tracks_msg)
 
@@ -229,6 +233,7 @@ class Car:
     if self.sm.all_alive(['carControl']):
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
+      # KYD: pass only live, valid model data to the vehicle controller.
       model_v2 = self.sm['modelV2'] if self.sm.valid['modelV2'] and self.sm.alive['modelV2'] else None
       self.last_actuators_output, can_sends = self.CI.apply(CC, now_nanos, model_v2)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
@@ -264,7 +269,7 @@ class Car:
 
 
 def main():
-  #config_realtime_process(4, Priority.CTRL_HIGH)
+  # KYD: keep the CAN loop on core 6.
   config_realtime_process(6, Priority.CTRL_HIGH)
   car = Car()
   car.card_thread()

@@ -9,7 +9,7 @@ from openpilot.selfdrive.controls.lib.stop_approach import StopApproach, stop_ap
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.swaglog import cloudlog
 # WARNING: imports outside of constants will not trigger a rebuild
-from openpilot.selfdrive.modeld.constants import index_function
+from openpilot.selfdrive.modeld.constants import index_function, ModelConstants
 from openpilot.selfdrive.controls.radard import _LEAD_ACCEL_TAU
 # from openpilot.selfdrive.kisapilot.driving_policy import KisaLongitudinalPolicy
 from openpilot.selfdrive.kisapilot.driving_policy import XState
@@ -66,6 +66,12 @@ CRUISE_MIN_ACCEL = -1.2
 CRUISE_MAX_ACCEL = 1.6
 MIN_X_LEAD_FACTOR = 0.5
 
+# model/radar fusion
+RADAR_RESIDUAL_DECAY_T = 2.0
+RADAR_RESIDUAL_W = np.exp(-T_IDXS / RADAR_RESIDUAL_DECAY_T)
+CLIP_MODEL_LEAD_ACCEL = 2.0
+LEAD_FALLBACK_RANGE = [2.5, 3.5]
+
 def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
   if personality==log.LongitudinalPersonality.moreRelaxed:
     return 1.0
@@ -91,8 +97,8 @@ def get_T_FOLLOW(personality=log.LongitudinalPersonality.standard):
   else:
     raise NotImplementedError("Longitudinal personality not supported")
 
-def get_stopped_equivalence_factor(v_lead):
-  return (v_lead**2) / (2 * COMFORT_BRAKE)
+def get_stopped_equivalence_factor(v_lead, brake=COMFORT_BRAKE):
+  return (v_lead**2) / (2 * brake)
 
 def get_safe_obstacle_distance(v_ego, t_follow=None, comfort_brake=COMFORT_BRAKE, stop_distance=STOP_DISTANCE):
   if t_follow is None:
@@ -364,30 +370,33 @@ class LongitudinalMpc:
         self.solver.set(i, 'x', self.x0)
 
   @staticmethod
+  def integrate_lead(x_lead, v_lead, a_lead_traj):
+    v_lead_traj = np.clip(v_lead + np.cumsum(T_DIFFS * a_lead_traj), 0.0, 1e8)
+    x_lead_traj = x_lead + np.cumsum(T_DIFFS * v_lead_traj)
+    return np.column_stack((x_lead_traj, v_lead_traj))
+
+  @staticmethod
   def extrapolate_lead(x_lead, v_lead, a_lead, a_lead_tau, j_lead):
     j_lead_tau = np.interp(j_lead, [-2.0, 0.0, 2.0], [0.2, 2.0, 0.1]) # tau: 2: 2sec, 1: 4sec, 0.5: 10sec
     j_lead_traj = j_lead * np.exp(-j_lead_tau * (T_IDXS**2)/2.)
     a_lead_traj = a_lead * np.exp(-a_lead_tau * (T_IDXS**2)/2.) + j_lead_traj
-    v_lead_traj = np.clip(v_lead + np.cumsum(T_DIFFS * a_lead_traj), 0.0, 1e8)
-    x_lead_traj = x_lead + np.cumsum(T_DIFFS * v_lead_traj)
-    lead_xv = np.column_stack((x_lead_traj, v_lead_traj))
-    return lead_xv
+    return LongitudinalMpc.integrate_lead(x_lead, v_lead, a_lead_traj)
 
-  def process_lead(self, lead, j_lead):
+  def process_lead(self, lead, j_lead, model_lead=None):
     v_ego = self.x0[1]
     if lead is not None and lead.present:
       x_lead = lead.dRel
       v_lead = lead.vLead
       a_lead = lead.aLeadK
       a_lead_tau = lead.aLeadTau
-      if self.mode == 'acc':
-        a_lead_tau = recovering_lead_tau(lead, a_lead_tau)
+      model_prob = lead.modelProb
     else:
       # Fake a fast lead car, so mpc can keep running in the same mode
       x_lead = 50.0
       v_lead = v_ego + 10.0
       a_lead = 0.0
       a_lead_tau = _LEAD_ACCEL_TAU
+      model_prob = 0.0
 
     # MPC will not converge if immediate crash is expected
     # Clip lead distance to what is still possible to brake for
@@ -396,6 +405,29 @@ class LongitudinalMpc:
     v_lead = np.clip(v_lead, 0.0, 1e8)
     a_lead = np.clip(a_lead, -10., 5.)
 
+    # KYD: keep the measured stop until the lead moves. Never add jerk twice.
+    if (model_lead is not None and model_prob > 0.5 and lead.radar and v_lead > 0.5 and
+        model_lead.prob > 0.5 and len(model_lead.a) == len(ModelConstants.LEAD_T_IDXS) and np.isfinite(model_lead.a).all()):
+      a_radar = a_lead * np.exp(-a_lead_tau * (T_IDXS**2) / 2.)
+      radar_xv = self.integrate_lead(x_lead, v_lead, a_radar)
+      a_model = np.interp(T_IDXS, ModelConstants.LEAD_T_IDXS, np.clip(model_lead.a, -10., CLIP_MODEL_LEAD_ACCEL))
+      a_lead_traj = np.clip(a_model + (a_lead - a_model[0]) * RADAR_RESIDUAL_W, -10., np.maximum(a_radar, CLIP_MODEL_LEAD_ACCEL))
+      lead_xv = self.integrate_lead(x_lead, v_lead, a_lead_traj)
+
+      # smoothly fall back to the more pessimistic radar trajectory when radar requires hard braking
+      x_obs_radar = radar_xv[0, 0] + get_stopped_equivalence_factor(radar_xv[0, 1], brake=max(-ACCEL_MIN, -a_lead))
+      d_hi, d_lo = (STOP_DISTANCE + get_stopped_equivalence_factor(v_ego, brake=a) for a in LEAD_FALLBACK_RANGE)
+      w = np.interp(x_obs_radar, [d_lo, d_hi + 0.5], [1.0, 0.0])
+
+      x_obs_fused_comfort = lead_xv[:, 0] + get_stopped_equivalence_factor(lead_xv[:, 1])
+      x_obs_radar_comfort = radar_xv[:, 0] + get_stopped_equivalence_factor(radar_xv[:, 1])
+      pessimistic = np.where((x_obs_radar_comfort < x_obs_fused_comfort)[:, None], radar_xv, lead_xv)
+      lead_xv = (1.0 - w) * lead_xv + w * pessimistic
+      return lead_xv, v_lead
+
+    # KYD: retain the original prediction for unmatched tracks and missing previews.
+    if self.mode == 'acc' and lead is not None and lead.present:
+      a_lead_tau = recovering_lead_tau(lead, a_lead_tau)
     if a_lead < -2.0 and j_lead > 0.5:
       a_lead = a_lead + j_lead
       a_lead = min(a_lead, -0.5)
@@ -608,7 +640,7 @@ class LongitudinalMpc:
   def update(self, driving_policy, reset_state, radarstate, v_cruise, x, v, a, j, personality=log.LongitudinalPersonality.standard,
              prev_accel_constraint=True, future_curvature=None, allow_turn_resume=False, allow_congestion=False, cutin_accel_limit=None,
              turn_exit_strength=0., allow_stop_approach=False, radar_stamp=0., observation_time=0., highway_queue=False,
-             highway_restart_opening=False, auto_gap=False):
+             highway_restart_opening=False, auto_gap=False, model_leads=()):
     v_ego = self.x0[1]
     a_ego = self.x0[2]
     t_follow = driving_policy.get_T_FOLLOW(personality, v_ego, a_ego, auto_gap=auto_gap)
@@ -620,8 +652,9 @@ class LongitudinalMpc:
     else:
       self.j_lead = 0.0
 
-    lead_xv_0, lead_v_0 = self.process_lead(radarstate.leadOne, np.clip(self.j_lead * driving_policy.j_lead_factor, -1.0, 1.0))
-    lead_xv_1, _ = self.process_lead(radarstate.leadTwo, 0.0)
+    lead_jerk = np.clip(self.j_lead * driving_policy.j_lead_factor, -1.0, 1.0)
+    lead_xv_0, lead_v_0 = self.process_lead(radarstate.leadOne, lead_jerk, model_leads[0] if len(model_leads) else None)
+    lead_xv_1, _ = self.process_lead(radarstate.leadTwo, 0.0, model_leads[1] if len(model_leads) > 1 else None)
 
     mode = self.mode
     comfort_brake = driving_policy.comfort_brake

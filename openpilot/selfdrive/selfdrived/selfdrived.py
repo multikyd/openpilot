@@ -427,14 +427,14 @@ class SelfdriveD:
           self.events.add(EventName.cameraFrameRate)
     if not REPLAY and self.rk.lagging:
       self.events.add(EventName.selfdrivedLagging)
-    # KYD: Report radar errors from invalid radar messages regardless of longitudinal control mode.
-    if not self.sm.valid['radarState']:
-      if self.sm['radarState'].radarErrors.canError:
-        self.events.add(EventName.canError)
-      elif self.sm['radarState'].radarErrors.radarUnavailableTemporary:
-        self.events.add(EventName.radarTempUnavailable)
-      elif any(self.sm['radarState'].radarErrors.to_dict().values()):
-        self.events.add(EventName.radarFault)
+    # KYD: report sensor faults in all longitudinal modes, even on a valid CAN stream.
+    radar_errors = self.sm['radarState'].radarErrors
+    if radar_errors.canError:
+      self.events.add(EventName.canError)
+    elif radar_errors.radarUnavailableTemporary:
+      self.events.add(EventName.radarTempUnavailable)
+    elif radar_errors.radarFault or radar_errors.wrongConfig:
+      self.events.add(EventName.radarFault)
     if CS.canTimeout:
       self.events.add(EventName.canBusMissing)
     elif not CS.canValid:

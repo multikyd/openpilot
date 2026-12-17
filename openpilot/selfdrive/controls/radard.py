@@ -596,7 +596,10 @@ class RadarD:
       self.v_ego_hist.append(self.v_ego)
       self.last_v_ego_frame = sm.recv_frame['carState']
 
-    if vision_only_mode:
+    # KYD: a valid CAN packet can still report a failed sensor. Discard its
+    # tracks and rebuild from fresh measurements after recovery.
+    radar_fault = any(rr.errors.to_dict().values())
+    if vision_only_mode or radar_fault:
       self.tracks.clear()
     else:
       valid_ids = set()
@@ -634,7 +637,8 @@ class RadarD:
           )
 
     self.radar_state_valid = radar_state_valid
-    if not self.radar_state_valid:
+    # KYD: never retain a previous radar lead across a fault or a missing model preview.
+    if self.radar_state is None or not self.radar_state_valid or radar_fault or len(leads_v3) < 2:
       self.radar_state = log.RadarState.new_message()
 
     self.radar_state.mdMonoTime = sm.logMonoTime['modelV2']

@@ -362,7 +362,11 @@ class LongitudinalPlanner:
       sm, self._e2e_long_ready(sm, fresh, reset_state, time.monotonic()),
       inhibit=(self.fcw or force_slow_decel or self.output_should_stop or sm['modelV2'].action.shouldStop or
                driving_policy.desireState > .1 or driving_policy.xState in (XState.e2eStop, XState.e2eStopped)))
+    # KYD: only pair a recent model preview with the radar frame that used it.
+    use_preview = (self.CP.openpilotLongitudinalControl and fresh and sm.all_checks(['modelV2', 'radarState']) and
+                   0 < sm['radarState'].mdMonoTime and abs(sm.logMonoTime['modelV2'] - sm['radarState'].mdMonoTime) <= 100_000_000)
     self.mpc.update(driving_policy, reset_state, sm['radarState'], v_cruise, x, v, a, j, personality=follow_profile,
+                    model_leads=sm['modelV2'].leadsV3 if use_preview else (),
                     auto_gap=bool(self.auto_gap.level),
                     prev_accel_constraint=prev_accel_constraint, future_curvature=curvature_future,
                     turn_exit_strength=self.turn_exit_recovery.strength,
