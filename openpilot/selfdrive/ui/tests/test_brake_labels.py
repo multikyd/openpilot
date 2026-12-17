@@ -136,9 +136,14 @@ class LabelControlsTest(unittest.TestCase):
         base_release(pos)
     stub=ast.ClassDef(name='View',bases=[ast.Name(id='Base',ctx=ast.Load())],keywords=[],body=[method],decorator_list=[])
     module=ast.fix_missing_locations(ast.Module(body=[stub],type_ignores=[]))
-    env=dict(Base=Base, MousePos=object, ui_state=N(started=False))
+    spec=importlib.util.spec_from_file_location("label_hud_layout",UI/"mici/onroad/hud_layout.py")
+    layout=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(layout)
+    inside_target=layout.inside_target
+    env=dict(Base=Base, MousePos=object, ui_state=N(started=False), inside_target=inside_target)
     exec(compile(module,'actual_road_release','exec'),env)
     view=env['View']();view._bookmark_icon=N(interacting=lambda:False)
+    view._map_target=view._pressed_target=None
     pos=N(x=490,y=100)
     for bookmark,dragged in ((True,False),(False,True),(False,False)):
       view._bookmark_icon=N(interacting=lambda:bookmark)
@@ -149,6 +154,16 @@ class LabelControlsTest(unittest.TestCase):
         base_release.assert_not_called()
       else:
         base_release.assert_called_once_with(pos)
+
+    env.update(ui_state=N(started=True),time=N(monotonic=lambda:1.),cancel_active=lambda now:False)
+    view._map_hidden=False
+    for width,x,y,drag,hidden in ((156,370,50,True,False),(156,370,50,False,True),(0,490,100,False,False)):
+      view._pressed_target=view._map_target=layout.map_target(0,0,536,240,80,width)
+      view._touch_dragged=drag
+      base_release.reset_mock()
+      view._handle_mouse_release(N(x=x,y=y))
+      base_release.assert_not_called()
+      self.assertEqual(view._map_hidden,hidden)
 
 
 if __name__ == '__main__':

@@ -68,6 +68,19 @@ class LayoutTest(unittest.TestCase):
       self.assertAlmostEqual(x+w,width-20)
       self.assertGreaterEqual(x,width/2+40+8)
     self.assertIsNone(layout.signal_box(0,0,215))
+  def test_map_and_tbt_targets_do_not_include_speed_or_lead(self):
+    for dx,dy in ((0,0),(13,27)):
+      panel = layout.map_target(dx,dy,536,240,80,156)
+      compact = layout.map_target(dx,dy,536,240,80,0)
+      for x,y,show,hide in ((299,100,False,False),(300,10,True,False),(455,239,True,False),
+                            (456,69,False,False),(456,70,False,True),(535,131,False,True),(500,132,False,False)):
+        pt = NS(x=x+dx,y=y+dy)
+        self.assertEqual(layout.inside_target(panel,pt),show)
+        self.assertEqual(layout.inside_target(compact,pt),hide)
+      x,y,w,h = layout.signal_box(dx,dy,300)
+      self.assertGreaterEqual(x,dx+139)
+      self.assertLess(x+w,dx+300)
+
   def test_closer_notice_and_tie(self):
     for camera,bump,kind in ((200,100,"BUMP"),(100,200,"CAM"),(100,100,"BUMP")):
       self.assertEqual(layout.select_road_notice(1,50,50,camera,30,bump).kind,kind)
@@ -159,17 +172,19 @@ class DrawingTest(unittest.TestCase):
         self.assertLess(top.args[2].y+top.args[3], bottom.args[2].y)
   def test_four_slots_fixed_and_own_brake_lamps_preserved(self):
     boxes=[]
-    for gap in (1,4):
+    for gap in (1,2,3,4):
       self.ray.draw_rectangle_rounded.reset_mock()
       self.state.cruise_gap=gap
       self.hud._draw_car_stat(self.rect)
       calls=self.ray.draw_rectangle_rounded.call_args_list
-      self.assertEqual(len(calls),6)
+      self.assertEqual(len(calls),7)
       rects=[c.args[0] for c in calls]
-      self.assertEqual([r.y for r in rects[-4:]],[100,104,108,112])
+      self.assertEqual([r.y for r in rects[-4:]],[96,103,110,117])
       self.assertEqual((rects[0].x+rects[1].x+8)/2,46)
+      self.assertEqual(sum(c.args[-1] != (59,68,77,255) for c in calls[-4:]), gap)
+      self.assertTrue(all(r.width == 20 and r.height == 5 for r in rects[-4:]))
       boxes.append([(r.x,r.y,r.width,r.height) for r in rects[-4:]])
-    self.assertEqual(*boxes)
+    self.assertTrue(all(box == boxes[0] for box in boxes))
 
 
 if __name__ == "__main__":

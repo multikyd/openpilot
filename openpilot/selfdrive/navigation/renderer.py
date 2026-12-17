@@ -161,11 +161,11 @@ class MapRenderer:
       caps.append(ends_of_line)
     return np.concatenate(starts), np.concatenate(ends), np.concatenate(styles), np.concatenate(levels), np.concatenate(caps)
 
-  def view_tiles(self, longitude: float, latitude: float) -> list[tuple[int, int]]:
+  def view_tiles(self, longitude: float, latitude: float, *, reach: float = SIZE / math.sqrt(2) + FORWARD_OFFSET) -> list[tuple[int, int]]:
     """Tiles covering the view at a point for every heading."""
     origin = mercator(np.array([[longitude, latitude]]))[0]
     # A bounding circle includes all headings, forward offset and road stroke widths.
-    radius = (SIZE / math.sqrt(2) + FORWARD_OFFSET + 16) / (EARTH_CIRCUMFERENCE * math.cos(math.radians(latitude)))
+    radius = (reach + 16) / (EARTH_CIRCUMFERENCE * math.cos(math.radians(latitude)))
     count = 1 << self.zoom
     low = np.floor((origin - radius) * count).astype(int)
     high = np.floor((origin + radius) * count).astype(int)
@@ -180,10 +180,12 @@ class MapRenderer:
   def prefetch(self, route: np.ndarray):
     self.archive.prefetch((self.zoom, x, y) for x, y in self.route_tiles(route))
 
-  def render(self, longitude: float, latitude: float, bearing: float, route: np.ndarray) -> tuple[np.ndarray, bool]:
-    """The map image at a position and bearing, and whether every tile was present with a road near the ego."""
-    image = np.full((SIZE, SIZE), BACKGROUND, dtype=np.uint8)
-    loaded = [self.roads(x, y) for x, y in self.view_tiles(longitude, latitude)]
+  def render_roads(self, longitude: float, latitude: float, bearing: float, *, canvas: int = SIZE,
+                   meters_per_pixel: float = 1.) -> tuple[np.ndarray, bool]:
+    # KYD: share the stock road drawing pass with the offline UI, without model overlays.
+    image = np.full((canvas, canvas), BACKGROUND, dtype=np.uint8)
+    reach = SIZE / math.sqrt(2) + FORWARD_OFFSET if canvas == SIZE else canvas * meters_per_pixel / math.sqrt(2)
+    loaded = [self.roads(x, y) for x, y in self.view_tiles(longitude, latitude, reach=reach)]
     tiles = [tile for tile in loaded if tile is not None]
     # The training renderer's latitude-dependent style zoom: the web mercator zoom with one meter per pixel
     # at this latitude, under the 512-pixel tile convention. Tile zoom and style zoom are independent.
@@ -195,6 +197,10 @@ class MapRenderer:
       widths = stroke_widths(style_zoom, styles, levels)
       if len(starts):
         road_distance = nearest_segment(starts, ends, EGO)[2]
+      if canvas != SIZE:
+        starts = (starts - EGO) / meters_per_pixel + canvas / 2
+        ends = (ends - EGO) / meters_per_pixel + canvas / 2
+        widths = np.maximum(1., widths / meters_per_pixel)
       for level in np.unique(levels):
         chosen = levels == level
         if level > levels.min():
@@ -202,7 +208,12 @@ class MapRenderer:
           draw_segments(image, starts[chosen], ends[chosen], (widths[chosen] + CUT_WIDTH) / 2, BACKGROUND,
                         overlay=True, caps=~caps[chosen])
         draw_segments(image, starts[chosen], ends[chosen], widths[chosen] / 2, ROAD_INTENSITY)
+    return image, len(tiles) == len(loaded) and road_distance <= MAX_ROAD_DISTANCE
+
+  def render(self, longitude: float, latitude: float, bearing: float, route: np.ndarray) -> tuple[np.ndarray, bool]:
+    """The map image at a position and bearing, and whether every tile was present with a road near the ego."""
+    image, valid = self.render_roads(longitude, latitude, bearing)
     pixels = project(mercator(route), longitude, latitude, bearing)
     draw_segments(image, pixels[:-1], pixels[1:], ROUTE_WIDTH / 2, ROUTE_INTENSITY, overlay=True)
     draw_vehicle(image)
-    return image, len(tiles) == len(loaded) and road_distance <= MAX_ROAD_DISTANCE
+    return image, valid

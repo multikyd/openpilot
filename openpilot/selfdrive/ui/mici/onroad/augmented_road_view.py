@@ -10,9 +10,9 @@ from openpilot.selfdrive.ui.mici.onroad import SIDE_PANEL_WIDTH
 from openpilot.selfdrive.ui.mici.onroad.alert_renderer import AlertRenderer
 from openpilot.selfdrive.ui.mici.onroad.driver_state import DriverStateRenderer
 from openpilot.selfdrive.ui.mici.onroad.hud_renderer import HudRenderer
-from openpilot.selfdrive.ui.mici.onroad.long_indicator import LongIndicator
+from openpilot.selfdrive.ui.mici.onroad.hud_layout import inside_target, map_target
 from openpilot.selfdrive.ui.mici.onroad.model_renderer import ModelRenderer
-from openpilot.selfdrive.ui.mici.onroad.navigation import NavigationPanel, PANEL_WIDTH
+from openpilot.selfdrive.ui.mici.onroad.navigation import NavigationPanel, PANEL_WIDTH, external_guidance, preview_points
 # KYD UI: The right sidebar and lead tracking overlay replace the stock confidence ball.
 from openpilot.selfdrive.ui.mici.onroad.lead_brake_panel import LeadBrakePanel
 from openpilot.selfdrive.ui.onroad.brake_light_overlay import BrakeLightOverlay
@@ -183,11 +183,13 @@ class AugmentedRoadView(CameraView):
     # KYD UI: re-use the displayed camera and calibration for the tracked lead outline.
     self._brake_light_overlay = BrakeLightOverlay()
     self._hud_renderer = HudRenderer()
-    self._long_indicator = LongIndicator()
     self._alert_renderer = AlertRenderer()
     # KYD UI: retain the camera-overlay DM icon and the right-hand lead/brake strip.
     self._driver_state_renderer = DriverStateRenderer()
     self._lead_brake_panel = LeadBrakePanel()
+    self._map_hidden = False
+    self._map_target = None
+    self._pressed_target = None
     self._touch_press: MousePos | None = None
     self._touch_dragged = False
 
@@ -217,6 +219,7 @@ class AugmentedRoadView(CameraView):
 
   # KYD UI: Preserve the local swipe/bookmark and tap handling.
   def _handle_mouse_press(self, mouse_pos: MousePos):
+    self._pressed_target = self._map_target if inside_target(self._map_target, mouse_pos) else None
     self._touch_press = mouse_pos
     self._touch_dragged = False
     super()._handle_mouse_press(mouse_pos)
@@ -231,15 +234,23 @@ class AugmentedRoadView(CameraView):
     # A swipe remains a bookmark gesture, never a camera click.
     bookmark = self._bookmark_icon.interacting()
     self._touch_press = None
-    if bookmark or self._touch_dragged:
+    target, self._pressed_target = self._pressed_target, None
+    if self._touch_dragged or (ui_state.started and cancel_active(time.monotonic())):
       return
-    if ui_state.started and cancel_active(time.monotonic()):
+    if target is not None:
+      # KYD: consume the tap here so it cannot also open the home screen.
+      if target == self._map_target and inside_target(target, mouse_pos):
+        self._map_hidden = not self._map_hidden
+        self._map_target = None
       return
-    super()._handle_mouse_release(mouse_pos)
+    if not bookmark and not inside_target(self._map_target, mouse_pos):
+      super()._handle_mouse_release(mouse_pos)
 
   def _render(self, rect: rl.Rectangle):
     # KYD UI: render the centered offroad message and clear the last lead.
+    self._map_target = None
     if not ui_state.started:
+      self._map_hidden = False
       self._driver_state_renderer.set_warning(False)
       self._driver_state_renderer.set_show_under_alerts(False)
       self._alert_renderer.set_left_text_inset(0)
@@ -254,10 +265,18 @@ class AugmentedRoadView(CameraView):
     self._update_calibration()
 
     alert_to_render, animating_out = self._alert_renderer.will_render()
-    show_navigation = ui_state.navigation_enabled and ui_state.nav_destination_set and alert_to_render is None
-
-    # KYD UI: reserve the right strip whether or not the navigation panel is open.
-    content_width = rect.width - SIDE_PANEL_WIDTH - (PANEL_WIDTH if show_navigation else 0)
+    # KYD: keep the speed sidebar visible and give alerts the full camera area.
+    external = None
+    if ui_state.started and alert_to_render is None:
+      external = external_guidance(ui_state.sm, ui_state.started_frame, time.monotonic())
+    panel_width = 0
+    if external is not None:
+      if preview_points(external.naviPaths):
+        panel_width = 0 if self._map_hidden else 156
+        self._map_target = map_target(rect.x, rect.y, rect.width, rect.height, SIDE_PANEL_WIDTH, panel_width)
+    elif ui_state.navigation_enabled and ui_state.nav_destination_set and alert_to_render is None:
+      panel_width = PANEL_WIDTH
+    content_width = rect.width - SIDE_PANEL_WIDTH - panel_width
     if content_width <= 0 or rect.height <= 0:
       return
     self._content_rect = rl.Rectangle(rect.x, rect.y, content_width, rect.height)
@@ -311,12 +330,19 @@ class AugmentedRoadView(CameraView):
     finally:
       rl.end_scissor_mode()
 
-    if show_navigation:
-      self._navigation.render(rl.Rectangle(self._content_rect.x + self._content_rect.width, rect.y, PANEL_WIDTH, rect.height))
+    if panel_width:
+      panel = rl.Rectangle(self._content_rect.x + self._content_rect.width, rect.y, panel_width, rect.height)
+      if external is not None:
+        self._navigation.render_external(panel, external)
+        self._hud_renderer.draw_map_badges(rect)
+      else:
+        self._navigation.render(panel)
 
     # KYD UI: draw speed and lead/brake state outside the camera clipping region.
     self._hud_renderer.draw_current_speed_sidebar(rect)
     self._lead_brake_panel.render(rect, ui_state.sm, self._brake_light_overlay)
+    if external is not None and not panel_width:
+      self._navigation.render_compact(rect, external)
     self._bookmark_icon.render(rect)
 
   # KYD UI: use the projection of whichever road camera is on screen.
@@ -330,16 +356,13 @@ class AugmentedRoadView(CameraView):
     calibration = self.view_from_wide_calib if wide else self.view_from_calib
     self._brake_light_overlay.render(self, rect, ui_state.sm, camera, calibration, self.stream_type)
 
-  # KYD UI: Anchor driver monitoring and the gap indicator over the video.
+  # KYD UI: Anchor driver monitoring over the video.
   def _render_left_panel(self, rect: rl.Rectangle, draw_dm: bool):
-    # KYD places the driver monitor and gap indicator over the left of the video.
     draw_left_widgets = not self._hud_renderer.drawing_top_icons()
     if draw_dm:
       self._driver_state_renderer.set_should_draw(draw_left_widgets and (ui_state.status != UIStatus.DISENGAGED or ui_state.always_on_dm))
       self._driver_state_renderer.set_position(rect.x + DM_ICON_LEFT, rect.y + 4)
       self._driver_state_renderer.render()
-    self._long_indicator.set_should_draw(draw_left_widgets)
-    self._long_indicator.render(rect)
 
   def _render_driver_state(self, rect: rl.Rectangle):
     self._driver_state_renderer.set_should_draw(True)

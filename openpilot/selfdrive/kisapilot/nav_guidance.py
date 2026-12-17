@@ -89,6 +89,7 @@ _TURN_FIELDS = (
 
 class NavigationGuidance:
   def __init__(self):
+    self.route_preview = None
     self.params = Params()
     self.tbt_blinker = TbtBlinker()
     self.tbt_blinker_stamp = 0.
@@ -1179,8 +1180,15 @@ class NavigationGuidance:
     msg.kisaNavigation.nGoPosDist = self.nGoPosDist
     msg.kisaNavigation.nGoPosTime = self.nGoPosTime
 
-    #coords_str = ";".join([f"{x},{y}" for x, y in coords])
     coords_str = ";".join([f"{x:.2f},{y:.2f},{d:.2f}" for (x, y), d in zip(coords, distances, strict=False)])
+    # KYD: the map preview never feeds the route speed or steering calculations.
+    preview = self.route_preview
+    if preview is not None and msg.kisaNavigation.naviSource in ("naver-map", "tmap"):
+      coords_str = preview.project(self.vpPosPointLon, self.vpPosPointLat, self.bearing)
+      if self.route_preview is not preview:
+        coords_str = ""
+      elif coords_str:
+        msg.kisaNavigation.previewLongitude, msg.kisaNavigation.previewLatitude = preview.origin
     msg.kisaNavigation.naviPaths = coords_str
 
     self._nav_bump_passed = nav_bump_passed
@@ -1291,6 +1299,8 @@ class NavigationGuidance:
   def select_source(self, source):
     """Clear guidance tied to the previous app when the selected source changes."""
     self.turn_speed.reset()
+    self.route_preview = None
+    self.nGoPosDist = self.nGoPosTime = 0
     self.navi_source = source if source in ("tmap", "naver-map") else ""
     self.navi_highway_stamp = None
     self.navigation_packet_stamp = None

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import math
-import re
 import time
 import raylib_nb as rl
 from dataclasses import dataclass
@@ -149,8 +148,6 @@ class HudRenderer(Widget):
 
     self.setspeed_changed = False
     self.source_text = ""
-    self._camera_offset_text = "--"
-    self._camera_offset_frame = -1
 
   def set_wheel_critical_icon(self, critical: bool):
     """Set the wheel icon to critical or normal state."""
@@ -168,11 +165,10 @@ class HudRenderer(Widget):
     # whether we're drawing any top icons currently
     return bool(self._set_speed_alpha_filter.x > 1e-2)
 
-  # KYD UI: Use the local cruise, speed, and camera-offset display state.
+  # KYD UI: Use the local cruise and speed display state.
   def _update_state(self) -> None:
     """Update HUD state based on car state and controls state."""
     sm = ui_state.sm
-    self._update_camera_offset(sm)
     if sm.recv_frame["carState"] < ui_state.started_frame:
       self.is_cruise_set = False
       self.set_speed = SET_SPEED_NA
@@ -208,6 +204,8 @@ class HudRenderer(Widget):
   def _render(self, rect: rl.Rectangle) -> None:
     """Render HUD elements to the screen."""
 
+    # KYD: leave the road horizon clear by stacking transient notices above a low torque arc.
+    self._torque_bar.reserve_notice = bool(ui_state.bumpLearningText or ui_state.xSpdType == 4)
     self._torque_bar.render(rect)
 
     if self.is_cruise_set:
@@ -254,34 +252,22 @@ class HudRenderer(Widget):
           except ValueError:
             speed_kph = math.nan
           text = f"{prefix} {round(speed_kph * KM_TO_MILE)}" if math.isfinite(speed_kph) else "Impact saved"
-        size = 22
-        width = measure_text_cached(self._font_bold, text, size).x
-        rl.draw_rectangle_rounded(rl.Rectangle(rect.x+108, rect.y+188, 288, 46), .2, 8, rl.Color(0, 0, 0, 220))
-        rl.draw_text_ex(self._font_bold, text, rl.Vector2(rect.x+252-width/2, rect.y+198), size, 0,
-                        rl.Color(255, 220, 70, 255))
-
-  # KYD UI: Read the displayed camera offset from the recorded lateral plan.
-  def _update_camera_offset(self, sm) -> None:
-    # Parse planner telemetry only on a new plan, never once per rendered frame.
-    frame = sm.recv_frame['lateralPlan']
-    fresh = (sm.valid['lateralPlan'] and sm.alive['lateralPlan'] and
-             frame >= ui_state.started_frame and 0 <= time.monotonic()-sm.recv_time['lateralPlan'] < 1)
-    if not fresh:
-      self._camera_offset_text = "--"
-      self._camera_offset_frame = -1
-    elif frame != self._camera_offset_frame:
-      self._camera_offset_frame = frame
-      match = re.search(r'(?:^|\s)camEq=([^\s|]+)', sm['lateralPlan'].latDebugText)
-      try:
-        value = float(match.group(1)) if match else math.nan
-        # Suppress negative zero while retaining signed manual calibration values.
-        self._camera_offset_text = f"{0.0 if abs(value) < .005 else value:.2f}" if math.isfinite(value) else "--"
-      except ValueError:
-        self._camera_offset_text = "--"
+        left = rect.x + 93
+        width = min(288., rect.width - 183)
+        if width >= 90:
+          size = 19.
+          size *= min(1., (width-8)/max(1., measure_text_cached(self._font_bold, text, size).x))
+          measured = measure_text_cached(self._font_bold, text, size)
+          rl.draw_rectangle_rounded(rl.Rectangle(left, rect.y+166, width, 34), .2, 8, rl.Color(0, 0, 0, 220))
+          pos = rl.Vector2(left+(width-measured.x)/2, rect.y+183-measured.y/2)
+          rl.draw_text_ex(self._font_bold, text, pos, size, 0, rl.Color(255, 220, 70, 255))
 
   # KYD UI: Show NAV, an N/T provider badge, and HWay when present.
-  def _draw_navigation_status(self, rect: rl.Rectangle) -> None:
-    if not self._can_draw_top_icons or not ui_state.started or rect.width < 440:
+  def draw_map_badges(self, rect):
+    self._draw_navigation_status(rect, sidebar=True)
+
+  def _draw_navigation_status(self, rect: rl.Rectangle, sidebar=False) -> None:
+    if not self._can_draw_top_icons or not ui_state.started or (not sidebar and rect.width < 440):
       return
     sm = ui_state.sm
     fresh = (sm.valid['kisaNavigation'] and sm.alive['kisaNavigation'] and
@@ -289,7 +275,8 @@ class HudRenderer(Widget):
              0 <= time.monotonic()-sm.recv_time['kisaNavigation'] < 1)
     connected = fresh and getattr(sm['kisaNavigation'], 'naviConnected', False)
     highway = connected and sm['kisaNavigation'].naviHighway
-    badges = [("NAV", 48, connected)]
+    # KYD: omit disconnected navigation without hiding the independent E2E badge.
+    badges = [("NAV", 48, True)] if connected else []
     label_size = None
     # Show the selected lateral mode even before longitudinal control engages.
     cs = sm['carState']
@@ -304,16 +291,37 @@ class HudRenderer(Widget):
       label, width = "E2E", 54
       label_size = 24 * min(1., (width-6)/max(1., measure_text_cached(self._font_bold, label, 24).x))
       nav_width = max(48, measure_text_cached(self._font_bold, "NAV", label_size).x+6)
-      badges = [("NAV", nav_width, connected), (label, width, True)]
+      if connected:
+        badges[0] = ("NAV", nav_width, True)
+      badges.append((label, width, True))
     source = getattr(sm["kisaNavigation"], "naviSource", "") if connected else ""
     source_letter = {"tmap": "T", "naver-map": "N"}.get(source)
     if source_letter:
       badges.append((source_letter, 28, True))
     if highway:
       badges.append(("HWay", 64, True))
+    if not badges:
+      return
+    if sidebar:
+      # KYD: use the space between the speed unit and lead lamps when the map is open.
+      cx = rect.x + rect.width - SIDE_PANEL_WIDTH/2
+      for label, _, _ in badges:
+        if label == 'NAV':
+          continue
+        provider = label in ('N', 'T')
+        size = 21 if label == 'E2E' else 14
+        y = rect.y + (85 if label == 'E2E' else 113)
+        center = cx + (-25 if provider and highway else 12 if label == 'HWay' and source_letter else 0)
+        if provider:
+          fill = rl.Color(0, 150, 75, 255) if label == 'N' else rl.Color(40, 120, 230, 255)
+          rl.draw_circle_v(rl.Vector2(center, y), 11, fill)
+        measure = measure_text_cached(self._font_bold, label, size)
+        rl.draw_text_ex(self._font_bold, label, rl.Vector2(center-measure.x/2, y-measure.y/2), size, 0,
+                        rl.WHITE if provider else rl.Color(100, 235, 150, 255))
+      return
     gap = 4
     total_width = sum(width for _, width, _ in badges) + gap * (len(badges)-1)
-    x = rect.x + (rect.width-total_width)/2
+    x = rect.x + rect.width/2 - max(total_width/2, total_width-74)
     for text, badge_width, active in badges:
       if label_size is not None and text in ("NAV", "E2E"):
         size = label_size
@@ -426,6 +434,17 @@ class HudRenderer(Widget):
       set_speed *= KM_TO_MILE
 
     set_speed_text = CRUISE_DISABLED_CHAR if not self.is_cruise_set else str(round(set_speed))
+    if 300 <= rect.width < 440:
+      # KYD: keep three-digit speed changes and long source names clear of the signal panel.
+      target = min(ui_state.desiredSpeed, self.set_speed) if ui_state.has_longitudinal_control or ui_state.camera_scc > 0 else ui_state.vSetDis
+      limit = str(int(target)) if ui_state.enabled else CRUISE_DISABLED_CHAR
+      source = ui_state.desiredSource if ui_state.desiredSpeed <= self.set_speed else ''
+      for value, top, size, ink in ((set_speed_text, 0, 54, set_speed_color), (limit, 54, 45, max_color),
+                                    (source, 103, 25, rl.Color(255, 255, 0, int(255*alpha)))):
+        if value:
+          size *= min(1., 124/max(1., measure_text_cached(self._font_semi_bold, value, size).x))
+          rl.draw_text_ex(self._font_semi_bold, value, rl.Vector2(x+7, y+top), size, 0, ink)
+      return
     rl.draw_text_ex(
       self._font_display,
       set_speed_text,
@@ -462,7 +481,7 @@ class HudRenderer(Widget):
       )
 
   # 536 X 240
-  # KYD UI: Draw current speed and camera offset above the right-side brake panel.
+  # KYD UI: Draw current speed above the right-side brake panel.
   def draw_current_speed_sidebar(self, rect: rl.Rectangle) -> None:
     """Draw the current vehicle speed and unit."""
     s = ui_state
@@ -497,7 +516,7 @@ class HudRenderer(Widget):
       speed_color = COLORS.WHITE
 
     sidebar = rl.Rectangle(rect.x+rect.width-SIDE_PANEL_WIDTH, rect.y, SIDE_PANEL_WIDTH, rect.height)
-    LeadBrakePanel.draw_speed(sidebar, self.speed, s.is_metric, speed_color, offset_text=self._camera_offset_text)
+    LeadBrakePanel.draw_speed(sidebar, self.speed, s.is_metric, speed_color)
 
   # KYD UI: Draw the larger camera or bump speed and distance in the lower-left notice.
   def _draw_lower_left(self, rect: rl.Rectangle) -> None:
@@ -546,7 +565,7 @@ class HudRenderer(Widget):
     text(distance, cx, 73, 30, rl.WHITE, w-8, 30)
 
     # KYD: Keep the original limit and distance visible
-    if notice.kind != 'CAM' or s.xSpdType != 4 or rect.width < 360 or s.bumpLearningText:
+    if notice.kind != 'CAM' or s.xSpdType != 4 or rect.width < 300 or s.bumpLearningText:
       return
     nav = sm['kisaNavigation']
     reason = getattr(nav, 'sectionReason', '')
@@ -559,6 +578,10 @@ class HudRenderer(Widget):
     preview = str(round(speed*factor)) if 0 < speed < 255 else '--'
     label = 'SET' if active else 'REF'
     left, width = x+w+4, 104
+    # KYD: reserve the bottom strip for the torque arc at full deflection.
+    y = rect.y+147
+    h = 54
+    scale = h/89
     center = left+width/2
     rl.draw_rectangle_rounded(rl.Rectangle(left, y, width, h), .12, 8, rl.Color(0, 0, 0, 205))
     text(f'AVG {average}', center, 16, 19, rl.WHITE, width-8, 22)
@@ -603,12 +626,11 @@ class HudRenderer(Widget):
         else:
           col = rl.Color(0, 255, 0, 210)    # green
         text = fmt_val(value)
-      tsz = measure_text_cached(self._font_bold, text, font_size).x
-      rl.draw_text_ex(self._font_bold, text,
-                      rl.Vector2(offset_x-tsz/2, offset_y),
-                      font_size, 0, col)
+      size = font_size * min(1., 29/max(1., measure_text_cached(self._font_bold, text, font_size).x))
+      tsz = measure_text_cached(self._font_bold, text, size).x
+      rl.draw_text_ex(self._font_bold, text, rl.Vector2(offset_x-tsz/2, offset_y), size, 0, col)
 
-    x_offset = 22 if unit == 0 else 23  # left_right wheel distance
+    x_offset = 28
     y_offset_front = -img.height // 3.4  # front
     y_offset_rear = img.height // 4.2    # rear
 
@@ -653,8 +675,10 @@ class HudRenderer(Widget):
 
     if s.cruise_gap:
       gap_count = max(1, min(4, int(s.cruise_gap)))
-      color = {1: rl.Color(220,60,60,255), 2: rl.Color(230,200,60,255),
-               3: rl.Color(60,200,120,255), 4: rl.Color(230,230,230,255)}[gap_count]
+      # KYD: one high-contrast gap display on the vehicle, clear of TPMS and brake lamps.
+      rl.draw_rectangle_rounded(rl.Rectangle(x_center-12, icon_y+17, 24, 30), .28, 6, rl.Color(5, 10, 16, 245))
+      color = {1: rl.Color(255, 84, 78, 255), 2: rl.Color(255, 211, 55, 255),
+               3: rl.Color(65, 255, 139, 255), 4: rl.WHITE}[gap_count]
       for i, box in enumerate(gap_bar_boxes(rect.x, rect.y)):
-        ink = color if i < gap_count else rl.Color(70,80,90,140)
+        ink = color if i < gap_count else rl.Color(59, 68, 77, 255)
         rl.draw_rectangle_rounded(rl.Rectangle(*box), .25, 4, ink)

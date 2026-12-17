@@ -220,6 +220,12 @@ class NaviSourceMux:
         if key_in_payload not in payload:
           continue
         value = payload[key_in_payload]
+        if kind == "route":
+          # KYD: Tmap route summaries must never replace the vertex list, even in a background session.
+          if not isinstance(value, list):
+            continue
+          # Count wire packets once, before selection or cached replay.
+          self.received(session.source, {key_in_payload: value})
         if kind == "rgdata":
           if not valid_position(value):
             continue

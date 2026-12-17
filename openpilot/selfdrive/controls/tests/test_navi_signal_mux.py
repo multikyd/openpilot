@@ -19,6 +19,25 @@ class TestNaviSignalMux(unittest.TestCase):
     packet.update(extra)
     self.mux.feed(key, packet)
 
+  def test_route_summary_preserves_vertices_and_reselection(self):
+    rx = []
+    self.mux.received = lambda source, packet: rx.append((source, packet)) if "rgdata" not in packet else None
+    rg = dict(vpPosPointLat=37., vpPosPointLon=127.)
+    points = [dict(x=127., y=37.), dict(x=127., y=37.001)]
+    self.feed('t', vrtx=points)
+    self.feed('t', route={"distance": 100})
+    self.feed('t', rgdata=rg)
+    self.feed('t', route={"distance": 90})
+    self.feed('n', rgdata=rg, route=points)
+    self.feed('t', active=False)
+    self.feed('t', active=True, rgdata=rg)
+    self.assertEqual([(e['source'], e['route']) for e in self.events if 'route' in e],
+                     [('tmap', points), ('naver-map', points), ('tmap', points)])
+    self.assertEqual(rx, [('tmap', {'vrtx': points}), ('naver-map', {'route': points})])
+    self.feed('t', vrtx=[])
+    self.assertEqual(self.events[-1]['route'], [])
+    self.assertEqual(rx[-1], ('tmap', {'vrtx': []}))
+
   def test_background_first_then_other_new_signal(self):
     self.feed('n', 'RED_LIGHT_ON', active=False)
     self.feed('t', 'GREEN_LIGHT_ON')

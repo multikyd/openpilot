@@ -20,13 +20,17 @@ def lower_notice_box(x, y, height):
 
 def gap_bar_boxes(x, y):
   # Four fixed slots near the hood, inside the 40x70 car, never above its roof.
-  return tuple((x+LEFT_CENTER-7, y+100+i*4, 14, 2) for i in range(4))
+  return tuple((x+LEFT_CENTER-10, y+96+i*7, 20, 5) for i in range(4))
 
 
 def signal_box(x, y, width):
   # The NAV/HWay badge group ends at video center + 74. Keep an 8px gap.
-  if width < 440:
+  if width < 300:
     return None
+  if width < 440:
+    # KYD: badges move to the speed strip, leaving the right header for signals.
+    w = min(158., width-152)
+    return (x+width-w-8, y+HEADER_TOP, w, 74*w/232)
   available = width/2-NAV_STATUS_WIDTH/2-8-20
   w = min(190., available)
   return (x+width-20-w, y+HEADER_TOP, w, 74*w/232)
@@ -51,3 +55,16 @@ def select_road_notice(kind, original_limit, target_limit, distance, bump_target
   if valid(bump_target, bump_distance):
     candidates.append(RoadNotice('BUMP', bump_target, bump_distance))
   return min(candidates, key=lambda n: (n.distance, n.kind != 'BUMP')) if candidates else None
+
+# KYD: the hit area follows the currently rendered panel or compact instruction.
+def map_target(x, y, width, height, side, panel_width):
+  if panel_width:
+    return (x+width-side-panel_width, y, panel_width, height)
+  return (x+width-side, y+SPEED_HEADER_HEIGHT, side, 62)
+
+
+def inside_target(target, point):
+  if target is None or point is None:
+    return False
+  x, y, w, h = target
+  return x <= point.x < x+w and y <= point.y < y+h

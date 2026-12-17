@@ -155,6 +155,7 @@ class TorqueBar(Widget):
     self._torque_line_alpha_filter = FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps)
     self._status = StatusFade(0.1)
     self._hidden = False
+    self.reserve_notice = False
 
   def set_hidden(self, hidden: bool):
     self._hidden = hidden
@@ -187,6 +188,11 @@ class TorqueBar(Widget):
     # adjust y pos with torque
     torque_line_offset = np.interp(abs(self._torque_filter.x), [0.5, 1], [22, 26])
     torque_line_height = np.interp(abs(self._torque_filter.x), [0.5, 1], [14, 56])
+
+    if self.reserve_notice:
+      # KYD: preserve arc length and colour while keeping the top below the summary.
+      torque_line_offset = 16
+      torque_line_height = min(20, torque_line_height)
 
     # animate alpha and angle span
     line_alpha = self._torque_line_alpha_filter.update(not self._hidden) * (1 - self._status.weight(UIStatus.DISENGAGED))

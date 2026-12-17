@@ -29,6 +29,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.kisapilot.driving_policy import MyMovingAverage
 from openpilot.selfdrive.kisapilot.nav_diagnostics import debug_record, finite_number
 from openpilot.selfdrive.kisapilot.nav_guidance import NavigationGuidance
+from openpilot.selfdrive.kisapilot.nav_preview import RoutePreview
 from openpilot.selfdrive.kisapilot.nav_route import route_window, vehicle_coordinates, sample_path, first_curve_speed
 from openpilot.selfdrive.kisapilot.nav_signal_input import (SIGNAL_MOVEMENTS, LEGACY_LAMP_PRIORITY, directional_signal,
                                                            movement_phase, normalized_position, signal_from_sinf, usable_signal)
@@ -440,31 +441,14 @@ class NavigationService:
     return turnSpeed * curv_direction
 
   def handle_route(self, payload: list):
-    valid_entries = [point for point in payload if isinstance(point, dict) and point.get("valid", True)] if payload else []
-    self.navi_points_start_index = 0
-    # KYD: A packet with no valid entries clears the previous route.
-    if not valid_entries:
-      print("Received route: 0 valid" if payload else "Received route: 0")
-      self.navi_points = []
-      self.navi_points_active = self.navd_active = False
+    # KYD: keep the app geometry local. A destination alone would trigger a new Mapbox route.
+    if not isinstance(payload, list):
       return
-
-    route = []
-    for entry in valid_entries:
-      try:
-        point = float(entry.get("x")), float(entry.get("y"))
-      except Exception:
-        continue
-      route.append(point)
+    route = self._extract_route_points(payload)
+    self.navi_points_start_index = 0
     self.navi_points = route
-    self.navi_points_active = self.navd_active = True
-    print("Received points:", len(route))
-    if route:
-      lon, lat = route[-1]
-      try:
-        self.params.put("NavDestination", {"latitude": lat, "longitude": lon, "place_name": "External Navi"})
-      except Exception as error:
-        print("NavDestination put error:", error)
+    self.navi_points_active = self.navd_active = bool(route)
+    self.guidance.route_preview = RoutePreview(route) if len(route) >= 2 else None
 
   def _signal_context(self, now):
     serv = self.guidance
@@ -821,6 +805,13 @@ class NavigationService:
     cloudlog.event("navi_source_selected", source=source or "none", remote=str(addr))
 
   def _navi_transport_received(self, source, packet):
+    # KYD: log counts only. An explicit empty array is a real route clear.
+    for field in ("vrtx", "route"):
+      if field in packet:
+        points = packet[field]
+        cloudlog.event("navi_route_rx", source=source, field=field, received_count=len(points),
+                       valid_count=len(self._extract_route_points(points)))
+        return
     raw = packet.get("raw_naver")
     raw = raw if isinstance(raw, dict) else {}
     safety = raw.get("safety")

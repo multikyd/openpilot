@@ -62,11 +62,16 @@ class TestNavSourceBadge(unittest.TestCase):
       ray.draw_circle_v.assert_called_once()
       self.assertEqual(ray.draw_circle_v.call_args.args[1], 14)
 
-  def test_stale_disconnected_and_unknown_sources_have_no_badge(self):
-    for source, connected, age in (('tmap', False, .1), ('naver-map', True, 2.), ('legacy', True, .1), ('', True, .1)):
+  def test_stale_and_disconnected_have_no_badge(self):
+    for source, connected, age in (('tmap', False, .1), ('naver-map', True, 2.), ('', False, .1)):
       ray = self.draw(source, connected, age)
       ray.draw_circle_v.assert_not_called()
-      self.assertEqual([c.args[1] for c in ray.draw_text_ex.call_args_list], ['NAV'])
+      self.assertEqual([c.args[1] for c in ray.draw_text_ex.call_args_list], [])
+
+
+  def test_disconnected_keeps_e2e(self):
+    ray = self.draw('tmap', connected=False, mode=3, lat=True, active=True)
+    self.assertEqual([c.args[1] for c in ray.draw_text_ex.call_args_list], ['E2E'])
 
 
 if __name__ == '__main__':

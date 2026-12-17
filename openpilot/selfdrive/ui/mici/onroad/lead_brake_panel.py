@@ -1,4 +1,4 @@
-# KYD UI: Right sidebar current speed, camera offset, and lead/brake display.
+# KYD UI: Right sidebar speed, turn guidance and lead lamps.
 """C4 mici's former confidence-ball space, showing observation-only lead status."""
 import time
 import raylib_nb as rl
@@ -24,7 +24,7 @@ class LeadBrakePanel:
     self.draw(sidebar, state)
 
   @staticmethod
-  def draw_speed(rect, speed, metric, color, offset_text=None):
+  def draw_speed(rect, speed, metric, color):
     font = gui_app.font(FontWeight.BOLD)
     value = str(round(max(0., speed)))
     available = max(1., rect.width-6)
@@ -34,7 +34,7 @@ class LeadBrakePanel:
     effective = font_fallback(font)
     top_offset = 0.
     # Raylib positions text by its line box. Compensate glyph bearing so the
-    # visible digit tops align with the signal/offset box, including 3 digits.
+    # visible digit tops align with the signal box, including 3 digits.
     get_glyph_info = getattr(rl, 'get_glyph_info', None)
     if get_glyph_info is not None and getattr(effective, 'baseSize', 0) > 0:
       glyphs = [get_glyph_info(effective, ord(ch)) for ch in value]
@@ -51,22 +51,10 @@ class LeadBrakePanel:
     measured = measure_text_cached(font, unit, size)
     rl.draw_text_ex(font, unit, rl.Vector2(rect.x+(rect.width-measured.x)/2, rect.y+55),
                     size, 0, rl.Color(220, 226, 233, 255))
-    if offset_text is not None:
-      # The lead silhouette starts 23 px below its y=70 panel header. Use
-      # that blank strip below km/h without shrinking the existing car/status.
-      text = str(offset_text)
-      size = 18.
-      measured = measure_text_cached(font, text, size)
-      size *= min(1., (rect.width-10)/max(1., measured.x))
-      measured = measure_text_cached(font, text, size)
-      rl.draw_rectangle_rounded(rl.Rectangle(rect.x+4, rect.y+69, rect.width-8, 22),
-                                .2, 8, rl.Color(0, 0, 0, 190))
-      rl.draw_text_ex(font, text, rl.Vector2(rect.x+(rect.width-measured.x)/2, rect.y+69),
-                      size, 0, rl.Color(225, 232, 240, 255))
 
   @staticmethod
   def draw(rect, state):
-    # Wider strip gives larger speed digits, lamps and brake-state text.
+    # KYD: leave the first 62 pixels below the speed for compact turn guidance.
     scale = min(1., rect.width/80., rect.height/170.)
     if scale <= 0:
       return
@@ -90,7 +78,7 @@ class LeadBrakePanel:
     rl.begin_scissor_mode(int(rect.x), int(rect.y), int(rect.width), int(rect.height))
     try:
       w, h = 55*scale, 44*scale
-      y = top+23*scale
+      y = top+64*scale
       def point(x, yy):
         return rl.Vector2(cx+x*w, y+yy*h)
       # Rear-car silhouette, with recognizable left/right and high-center lamps.
@@ -107,8 +95,6 @@ class LeadBrakePanel:
           rl.draw_rectangle_rounded(rl.Rectangle(p.x-2*scale, p.y-2*scale, ww*w+4*scale, hh*h+4*scale),
                                     .4, 4, rl.Color(255, 174, 54, 38))
         rl.draw_rectangle_rounded(rl.Rectangle(p.x, p.y, ww*w, max(1., hh*h)), .35, 4, color)
-      text("BRAKE", 71, 16, color)
-      text(state.status_text, 91, 16, color)
       text(f"{state.distance:.1f} m", 115, 18, white)
       arrow_y = top+143*scale
       arrow_color = color if state.motion else muted

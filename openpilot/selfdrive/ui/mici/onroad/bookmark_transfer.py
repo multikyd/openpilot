@@ -27,11 +27,12 @@ class BookmarkTransferBanner:
       return
     size = 15
     measured = measure_text_cached(font, text, size)
-    size *= min(1., 250/max(1., measured.x))
+    compact = 300 <= rect.width < 440
+    size *= min(1., (rect.width-118 if compact else 250)/max(1., measured.x))
     measured = measure_text_cached(font, text, size)
-    center = rect.x+rect.width/2
-    # Below the existing camera-offset badge; clear of DM, speed and torque bar.
-    box = rl.Rectangle(center-measured.x/2-8, rect.y+49, measured.x+16, 25)
+    center = rect.x+(rect.width+(90 if compact else 120))/2
+    # KYD: leave the signal panel and its estimate rows clear.
+    box = rl.Rectangle(center-measured.x/2-8, rect.y+(84 if compact else 74), measured.x+16, 25)
     color = rl.Color(80, 255, 130, 255) if state == 'saved' else rl.Color(255, 190, 70, 255) if state == 'error' else rl.WHITE
     rl.draw_rectangle_rounded(box, .2, 8, rl.Color(0, 0, 0, 190))
     rl.draw_text_ex(font, text, rl.Vector2(center-measured.x/2, box.y+(box.height-measured.y)/2), size, 0, color)

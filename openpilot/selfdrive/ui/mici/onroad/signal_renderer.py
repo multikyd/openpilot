@@ -8,9 +8,10 @@ from openpilot.selfdrive.ui.mici.onroad.signal_presentation import signal_lamps,
 
 
 def draw_signal_panel(rect, font, display, stopped=False):
-  if rect.width < 440 or not signal_panel_visible(display):
+  box = signal_box(rect.x, rect.y, rect.width)
+  if box is None or not signal_panel_visible(display):
     return
-  x, y, width, height = signal_box(rect.x, rect.y, rect.width)
+  x, y, width, height = box
   # Reuse the established 232x74 drawing in a smaller top-aligned viewport.
   scale = width/232
   width, height = 232, 74
@@ -40,8 +41,9 @@ def draw_signal_panel(rect, font, display, stopped=False):
   def state_color(state):
     return red if state==1 else green if state==2 else amber if state==3 else rl.WHITE
 
-  _, state, value = countdown_rows(display)[0]
-  waiting = next_green_wait(display, stopped, state, value)
+  # KYD: the timer belongs to the selected movement, independent of the last lamp.
+  _, movement_state, value = countdown_rows(display)[0]
+  waiting = next_green_wait(display, stopped, movement_state, value)
   lamps=signal_lamps(display)
   for i,state in enumerate(lamps):
     cx,cy=x+21+i*36,y+height/2
@@ -57,7 +59,7 @@ def draw_signal_panel(rect, font, display, stopped=False):
 
   direction={'straight':'STRAIGHT','left':'LEFT','right':'RIGHT','observed':'OBS','other':'DIR ?'}.get(display.movement,'DIR ?')
   mode=display.operatingMode
-  color=green if waiting else state_color(state) if live else amber
+  color=green if waiting else state_color(movement_state) if live else amber
   location=getattr(display,'locationKind','')
   distance='NO RANGE' if location=='unknown' else f'{"QUEUE" if location=="queue" else "PT"} ~{display.distance:.0f}m' if location in ('stop','queue') else f'~{display.distance:.0f}m' if location=='candidate' else f'{display.distance:.0f}m'
   detail=f'{signal_source_label(source)} / {direction} / {distance}'
