@@ -38,6 +38,7 @@ class OvertakeInput:
   change_completed: int = 0  # verified crossing AND settled in the adjacent lane
   rear_track_id: int = -1
   rear_gap: float = 0.
+  return_corridor_clear: bool = False
   original_ahead_right: bool = False
   change_finishing: int = 0
 
@@ -69,16 +70,48 @@ class OvertakePlan:
     self.previous = None
     self.since = 0.
     self.cooldown = 0.
-    self.slow = self.left_green = self.right_green = self.lamp = self.rear_clear = 0.
+    self.slow = self.left_green = self.lamp = self.rear_clear = 0.
     self.target_id = -1
     self.original_speed = 0.
     self.running_seen = False
     self.reason = "waiting"
     self.finishing_seen = False
     self.lane_change_observation = LaneChangeObservation()
+    self.restricted_until = -math.inf
     self.pass_advised = False
     self.announce_start = False
     self.announce_return = False
+
+  def restricted_left(self, now, marking, notice):
+    # KYD: a brief white reading must not erase a blue boundary or a reserved-lane warning.
+    if 30 <= marking < 40 or notice:
+      self.restricted_until = now + 6.
+    return now < self.restricted_until
+
+  def return_clear(self, speed, tracks):
+    # KYD: require positive evidence in the destination lane, including the original vehicle.
+    if self.target_id < 0 or not math.isfinite(speed) or speed <= 0.:
+      return False
+    identified = False
+    for car in tracks:
+      if not car.present or not car.radar:
+        continue
+      if not math.isfinite(car.dPath):
+        return False
+      if abs(car.dPath) > 5.:
+        continue
+      if car.radarTrackId < 0 or not math.isfinite(car.dRel) or not math.isfinite(car.vLead) or car.vLead < 0.:
+        return False
+      # Check the full merge horizon, including a different vehicle closing from behind.
+      future = car.dRel + 3. * (car.vLead - speed)
+      if car.dRel >= 0.:
+        if min(car.dRel, future) < max(15., 1.2 * speed):
+          return False
+      elif max(car.dRel, future) > -max(15., 1.2 * max(speed, car.vLead)):
+        return False
+      elif car.radarTrackId == self.target_id and abs(car.dPath) >= 1.8:
+        identified = True
+    return identified
 
   def decision(self, reason=None, blocked=()):
     direction = -1 if self.phase in ("signal_left","enter_left") else 1 if self.phase in ("signal_right","return_right") else 0
@@ -98,7 +131,7 @@ class OvertakePlan:
   def cancel(self, now, reason):
     self.transition("cooldown", now, reason)
     self.cooldown = now+30.
-    self.slow = self.left_green = self.right_green = self.rear_clear = 0.
+    self.slow = self.left_green = self.rear_clear = 0.
     return self.decision()
 
   def update(self, x):
@@ -125,7 +158,7 @@ class OvertakePlan:
       elif self.phase != "cooldown":
         self.transition("blocked",x.now,blockers[0])
       self.previous = x.now
-      self.slow = self.left_green = self.right_green = self.rear_clear = 0.
+      self.slow = self.left_green = self.rear_clear = 0.
       return self.decision(blockers[0],blockers)
     if self.previous is not None and x.now == self.previous:
       return self.decision()
@@ -143,10 +176,10 @@ class OvertakePlan:
     left_ok = x.left_ready and x.left_lane_valid and not x.left_bsm
     right_ok = x.right_ready and x.right_lane_valid and not x.right_bsm
     self.left_green = self.left_green+dt if left_ok else 0.
-    self.right_green = self.right_green+dt if right_ok else 0.
-    passed = (self.target_id >= 0 and not x.original_ahead_right and
+    passed = (x.return_corridor_clear and self.target_id >= 0 and not x.original_ahead_right and
               x.rear_track_id == self.target_id and x.rear_gap >= max(15.,1.2*x.speed))
-    self.rear_clear = self.rear_clear+dt if passed else 0.
+    # KYD: count simultaneous permission and clearance, including after a dropout.
+    self.rear_clear = self.rear_clear+dt if passed and right_ok else 0.
 
     if self.phase == "idle":
       slow = (x.traffic_eligible and x.lead_reliable and x.lead_id >= 0 and
@@ -179,13 +212,13 @@ class OvertakePlan:
         return self.cancel(x.now,"unexpected_change_direction")
       if (x.left_bsm if side < 0 else x.right_bsm):
         return self.cancel(x.now,"side_hazard_during_change")
-      if not self.running_seen and not (left_ok if side < 0 else right_ok and passed):
+      if not self.running_seen and not (left_ok and x.traffic_eligible if side < 0 else right_ok and passed):
         return self.cancel(x.now,"permission_lost_before_change")
       # OEM green may disappear as soon as its change status becomes active.
       # That alone never requests a reverse maneuver.
       if self.running_seen and x.change_completed == side:
         if side < 0:
-          self.rear_clear = self.right_green = 0.
+          self.rear_clear = 0.
           self.transition("passing",x.now,"left_change_completed")
         else:
           return self.cancel(x.now,"return_completed")
@@ -194,7 +227,7 @@ class OvertakePlan:
     elif self.phase == "passing":
       if x.now-self.since >= self.PASS_SECONDS:
         return self.cancel(x.now,"pass_completion_unverified")
-      if x.now-self.since >= 2. and self.rear_clear >= 1. and self.right_green >= 1.:
+      if x.now-self.since >= 4. and self.rear_clear >= 2.:
         self.transition("signal_right",x.now,"original_vehicle_cleared")
         self.announce_return = True
     return self.decision()

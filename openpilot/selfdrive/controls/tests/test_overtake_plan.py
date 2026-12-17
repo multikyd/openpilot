@@ -41,7 +41,8 @@ class TestOvertakePlan(unittest.TestCase):
 
   def test_complete_pass_requires_lamps_crossings_and_original_rear_track(self):
     self.passing()
-    self.assertEqual(self.tick(2.2,rear_track_id=40,rear_gap=40.).phase,'signal_right')
+    self.assertEqual(self.tick(2.2, rear_track_id=40, rear_gap=40., return_corridor_clear=True).phase, 'passing')
+    self.assertEqual(self.tick(2.).phase, 'signal_right')
     self.assertEqual(self.tick(1.7,right_lamp=True).phase,'return_right')
     self.tick(.3,change_running=1)
     result=self.tick(change_completed=1)
@@ -58,10 +59,39 @@ class TestOvertakePlan(unittest.TestCase):
     self.assertEqual(self.tick(1.45).phase,'passing')  # early green, target still ahead
     self.assertEqual(self.tick(6.65,right_ready=False,right_bsm=True).phase,'passing')
     self.assertEqual(self.tick(2.1,right_ready=True,right_bsm=False,
-                               original_ahead_right=False,rear_track_id=63,rear_gap=35.).phase,'signal_right')
+                               original_ahead_right=False,rear_track_id=63,rear_gap=35.,return_corridor_clear=True).phase,'signal_right')
     self.assertFalse(self.h.running_seen)
     self.assertEqual(self.tick(1.7,right_lamp=True).phase,'return_right')
     self.assertNotEqual(self.h.reason,'return_completed')
+
+  def test_paint_and_navigation_veto_survive_flicker(self):
+    self.assertFalse(self.h.restricted_left(1., 10, False))
+    self.assertTrue(self.h.restricted_left(2., 30, False))
+    self.assertTrue(self.h.restricted_left(7., 10, False))
+    self.assertTrue(self.h.restricted_left(8., 10, True))
+    self.assertTrue(self.h.restricted_left(13., 10, False))
+    self.assertFalse(self.h.restricted_left(14., 10, False))
+
+  def test_return_requires_original_in_right_lane_and_no_conflicting_track(self):
+    from types import SimpleNamespace as NS
+    self.h.target_id = 40
+    def car(track, distance, speed, path=-3.5):
+      return NS(present=True, radar=True, radarTrackId=track, dRel=distance, vLead=speed, dPath=path)
+    original = car(40, -45., 23.)
+    self.assertTrue(self.h.return_clear(27., [original, car(43, 50., 29.)]))
+    for vehicles in ([], [car(40, -55., 22., 0.)], [car(44, -50., 25.)], [car(40, -48., 36.)],
+                     [original, car(44, -60., 40.)], [original, car(45, 52., 15.)],
+                     [original, car(46, -50., float('nan'))], [original, car(40, 10., 20.)]):
+      self.assertFalse(self.h.return_clear(27., vehicles))
+
+  def test_return_restarts_confirmation_and_cancels_on_new_hazard(self):
+    self.passing()
+    self.assertEqual(self.tick(5., rear_track_id=40, rear_gap=45.).phase, 'passing')
+    self.tick(1.8, return_corridor_clear=True)
+    self.tick(right_bsm=True)
+    self.assertEqual(self.tick(1.8, right_bsm=False).phase, 'passing')
+    self.assertEqual(self.tick(.3).phase, 'signal_right')
+    self.assertEqual(self.tick(return_corridor_clear=False).phase, 'cooldown')
 
   def test_green_alone_never_bypasses_missing_capabilities(self):
     for kw,reason in ((dict(signal_verified=False),'signal_path_unverified'),
@@ -124,13 +154,14 @@ class TestOvertakePlan(unittest.TestCase):
 
   def test_another_rear_vehicle_is_not_the_original_vehicle(self):
     self.passing()
-    self.assertEqual(self.tick(5.,rear_track_id=41,rear_gap=50.).phase,'passing')
+    self.assertEqual(self.tick(5.,rear_track_id=41,rear_gap=50.,return_corridor_clear=True).phase,'passing')
 
   def test_return_requires_speed_dependent_gap_and_right_bsm_clear(self):
     self.passing()
-    self.assertEqual(self.tick(5.,rear_track_id=40,rear_gap=20.).phase,'passing')
+    self.assertEqual(self.tick(5.,rear_track_id=40,rear_gap=20.,return_corridor_clear=True).phase,'passing')
     self.assertEqual(self.tick(3.,rear_gap=40.,right_bsm=True).phase,'passing')
-    self.assertEqual(self.tick(1.2,right_bsm=False).phase,'signal_right')
+    self.assertEqual(self.tick(1.2, right_bsm=False).phase, 'passing')
+    self.assertEqual(self.tick(.9).phase, 'signal_right')
 
   def test_each_live_prerequisite_can_interrupt(self):
     for kw in (dict(enabled=False),dict(highway=False),dict(fresh=False),
@@ -161,7 +192,7 @@ class TestOvertakePlan(unittest.TestCase):
 
   def test_original_vehicle_still_ahead_blocks_return_despite_right_green(self):
     self.passing()
-    result = self.tick(3., rear_track_id=40, rear_gap=50., original_ahead_right=True)
+    result = self.tick(5., rear_track_id=40, rear_gap=50., original_ahead_right=True, return_corridor_clear=True)
     self.assertEqual(result.phase, 'passing')
     self.assertEqual(result.signal_direction, 0)
 
@@ -205,14 +236,14 @@ class TestOvertakePlan(unittest.TestCase):
     self.assertAlmostEqual(self.h.decision().target_speed*3.6, 130.)
     self.assertEqual(self.tick(.5, speed=129./3.6).phase, 'passing')
     # A high passing speed must not cancel the return just because boost ends.
-    self.assertEqual(self.tick(2., rear_track_id=40, rear_gap=60.).phase, 'signal_right')
+    self.assertEqual(self.tick(4., rear_track_id=40, rear_gap=60., return_corridor_clear=True).phase, 'signal_right')
     self.assertEqual(self.tick(.1).phase, 'signal_right')
 
   def test_return_announcement_occurs_once_after_clearance(self):
     self.passing()
     announcements = 0
-    for _ in range(46):
-      result = self.tick(rear_track_id=40, rear_gap=50.)
+    for _ in range(86):
+      result = self.tick(rear_track_id=40, rear_gap=50., return_corridor_clear=True)
       announcements += result.announce_return
     self.assertEqual(result.phase, 'signal_right')
     self.assertEqual(announcements, 1)
@@ -306,8 +337,19 @@ class TestOvertakePlan(unittest.TestCase):
     self.assertTrue(self.h.decision().pass_advised)
     self.assertFalse(self.h.decision().actuation_connected)
     self.assertEqual(self.h.phase,'blocked')
+    sm['kisaNavigation'].leftLaneRestricted = True
+    sm.logMonoTime={key:int(13.48e9) for key in SM.logMonoTime}
+    env['observe_overtake_plan'](sm,self.h,10.)
+    self.assertFalse(self.h.pass_advised)
+    sm['kisaNavigation'].leftLaneRestricted = False
+    for i in range(1, 190):
+      sm.logMonoTime={key:int((13.48+i*.05)*1e9) for key in SM.logMonoTime}
+      env['observe_overtake_plan'](sm,self.h,10.)
+      if i < 178:
+        self.assertFalse(self.h.pass_advised)
+    self.assertTrue(self.h.pass_advised)
     cs.steeringPressed=True
-    sm.logMonoTime={key:int(13.5e9) for key in SM.logMonoTime}
+    sm.logMonoTime={key:int(23.e9) for key in SM.logMonoTime}
     env['observe_overtake_plan'](sm,self.h,10.)
     self.assertFalse(self.h.pass_advised)
 

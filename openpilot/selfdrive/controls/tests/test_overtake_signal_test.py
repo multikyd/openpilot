@@ -125,6 +125,8 @@ class TestProductionSignalGuard(unittest.TestCase):
     probe = Probe(); run=env['update_overtake_signal_test']
     run(sm, probe, True, True, True)
     self.assertTrue(probe.arguments['eligible'])
+    run(sm, probe, True, True, False)
+    self.assertFalse(probe.arguments['eligible'])
     for field in ('steeringPressed', 'gasPressed', 'brakePressed', 'leftBlinkerStalk', 'leftBlindspot'):
       setattr(cs, field, True); run(sm, probe, True, True, True)
       self.assertFalse(probe.arguments['eligible']); setattr(cs, field, False)

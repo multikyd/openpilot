@@ -6,7 +6,7 @@ import unittest
 
 import numpy as np
 
-from openpilot.selfdrive.kisapilot.turn_speed import TurnSpeed, lane_numbers, turn_factor, turn_target
+from openpilot.selfdrive.kisapilot.turn_speed import TurnSpeed, lane_numbers, reserved_lane_hint, turn_factor, turn_target
 
 
 class Messages(dict):
@@ -23,6 +23,15 @@ class TestNavigationTurnSpeed(unittest.TestCase):
     self.sm = Messages()
     self.policy = TurnSpeed()
     self.policy.lanes, self.policy.current = 4, 1
+
+  def test_reserved_lane_uses_current_lane_and_provider(self):
+    for field in ('nSdiType', 'nSdiPlusType'):
+      for lane in (0, 1, 2):
+        self.assertTrue(reserved_lane_hint('tmap', {field: '9'}, lane))
+      self.assertFalse(reserved_lane_hint('tmap', {field: 9}, 3))
+      self.assertFalse(reserved_lane_hint('naver-map', {field: 9}, 2))
+    self.assertTrue(reserved_lane_hint('naver-map', {'szSdiDescr': '\ubc84\uc2a4 \uc804\uc6a9'}, 2))
+    self.assertFalse(reserved_lane_hint('tmap', {'nSdiPlusType': 22}, 0))
 
   def test_one_is_neutral(self):
     self.assertEqual(turn_factor(None), 1.)

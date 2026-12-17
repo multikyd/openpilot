@@ -66,7 +66,8 @@ def observe_overtake_plan(sm, plan, last_logged):
               cs.leftBlinkerStalk or cs.rightBlinkerStalk or (cs.leftBlinker and cs.rightBlinker))
   # These are geometrical candidates, not a claim that an unverified white
   # marking is legally crossable. Actuation prerequisites below remain false.
-  left_lane = (cs.leftLaneLine == 10 and md.meta.laneWidthLeft >= 2.8 and
+  restricted = plan.restricted_left(now, cs.leftLaneLine, getattr(nav, 'leftLaneRestricted', False))
+  left_lane = (not restricted and cs.leftLaneLine == 10 and md.meta.laneWidthLeft >= 2.8 and
                len(md.laneLineProbs) >= 4 and md.laneLineProbs[0] >= .7)
   right_lane = (cs.rightLaneLine == 10 and md.meta.laneWidthRight >= 2.8 and
                 len(md.laneLineProbs) >= 4 and md.laneLineProbs[3] >= .7)
@@ -76,11 +77,12 @@ def observe_overtake_plan(sm, plan, last_logged):
   # Corner-radar preference must not hide the original front-radar track
   # when that vehicle moves from our lead into the right-hand lane.
   radar = sm['radarState']
-  original_ahead, original_rear = observe_original_vehicle(
-    plan.target_id, (lead, *radar.leadsCenter, *radar.frontRadarLeadsRight, *radar.leadsRight))
+  right_tracks = (*radar.frontRadarLeadsRight, *radar.leadsRight)
+  original_ahead, original_rear = observe_original_vehicle(plan.target_id, (lead, *radar.leadsCenter, *right_tracks))
+  return_clear = plan.target_id >= 0 and plan.return_clear(cs.vEgo, right_tracks)
 
   traffic = assess_traffic(
-    fresh=fresh, limit_valid=bool(nav.roadLimitSpeedValid),
+    ego_speed=float(cs.vEgo), fresh=fresh, limit_valid=bool(nav.roadLimitSpeedValid),
     road_limit=float(nav.roadLimitSpeedRaw)/3.6, set_speed=float(cs.vCruise)/3.6, lead=lead,
     center=radar.leadsCenter,
     left=(*radar.frontRadarLeadsLeft, *radar.leadsLeft),
@@ -99,7 +101,7 @@ def observe_overtake_plan(sm, plan, last_logged):
     # Signal-path capability is separate from OEM traffic permission.
     signal_verified=False, signal_max_seconds=0.,
     oem_permission_valid=bool(cs.oemLaneChangeStateValid), rear_tracking_verified=False,
-    original_ahead_right=original_ahead,
+    original_ahead_right=original_ahead, return_corridor_clear=return_clear,
     rear_track_id=int(original_rear.radarTrackId) if original_rear is not None else -1,
     rear_gap=-float(original_rear.dRel) if original_rear is not None else 0.,
     change_running=change_running, change_finishing=change_finishing,
@@ -122,6 +124,7 @@ def observe_overtake_plan(sm, plan, last_logged):
                    road_limit_kph=float(nav.roadLimitSpeedRaw), limit_valid=bool(nav.roadLimitSpeedValid),
                    left_green=x.left_ready, right_green=x.right_ready,
                    left_geometry=left_lane, right_geometry=right_lane,
+                   reserved_left=restricted, return_corridor_clear=return_clear,
                    left_bsm=x.left_bsm, right_bsm=x.right_bsm,
                    oem_permission_valid=x.oem_permission_valid, signal_direction=result.signal_direction,
                    change_running=change_running, change_finishing=change_finishing,
@@ -139,7 +142,8 @@ def update_overtake_signal_test(sm, test, enabled, supported, candidate):
   services = ('carState', 'carControl', 'kisaNavigation', 'radarState', 'modelV2')
   fresh = sm.all_checks(services) and all(0. <= now-sm.logMonoTime[k]*1e-9 <= .3 for k in services)
   near_route = nav.xTurnInfo >= 0 and 0. <= nav.xDistToTurn <= max(500., 20.*cs.vEgo)
-  eligible = (fresh and nav.naviHighway and not near_route and cs.canValid and
+  # KYD: renew the optional test only while the advice is still valid.
+  eligible = (candidate and fresh and nav.naviHighway and not near_route and cs.canValid and
               cc.latActive and cc.longActive and 70./3.6 <= cs.vEgo <= 130./3.6 and
               str(cs.gearShifter) == 'drive' and not cs.doorOpen and not cs.seatbeltUnlatched and
               cs.blinkerStalkSupported and cs.blinkerStalkValid and

@@ -17,7 +17,28 @@ class TrafficAssessment:
   right_faster: bool = False
 
 
-def assess_traffic(*, fresh, limit_valid, road_limit, set_speed, lead, center, left, right):
+def _left_conflict(vehicles, ego_speed):
+  # KYD: veto only. Intersect the predicted travel interval with a one-second buffer.
+  # Missing tracks never provide positive evidence of an open lane.
+  if not math.isfinite(ego_speed) or ego_speed <= 0.:
+    return "invalid_ego_motion"
+  for obj in vehicles:
+    if not obj.present or not obj.radar:
+      continue
+    if not math.isfinite(obj.dPath):
+      return "left_track_uncertain"
+    if abs(obj.dPath) > 5.:
+      continue
+    if not all(map(math.isfinite, (obj.dRel, obj.vLead))) or obj.vLead < 0. or obj.radarTrackId < 0:
+      return "left_track_uncertain"
+    rear_margin = max(ego_speed, obj.vLead)
+    end = obj.dRel + 3. * (obj.vLead - ego_speed)
+    if min(obj.dRel, end) <= ego_speed and max(obj.dRel, end) >= -rear_margin:
+      return "left_gap_conflict"
+  return ""
+
+
+def assess_traffic(*, ego_speed, fresh, limit_valid, road_limit, set_speed, lead, center, left, right):
   if (not fresh or not limit_valid or not math.isfinite(road_limit) or
       not 70./3.6 <= road_limit <= 140./3.6):
     return TrafficAssessment(False, "road_limit_unavailable")
@@ -48,6 +69,9 @@ def assess_traffic(*, fresh, limit_valid, road_limit, set_speed, lead, center, l
   left_fast, right_fast = faster(left), faster(right)
   if next_car is not None and gap <= max(25., 2.*lead.vLead) and next_car.vLead <= lead.vLead+5./3.6:
     return TrafficAssessment(False, "following_traffic", gap, left_fast, right_fast)
+  conflict = _left_conflict(left, ego_speed)
+  if conflict:
+    return TrafficAssessment(False, conflict, gap, left_fast, right_fast)
   if next_car is not None and gap >= max(45., 3.*lead.vLead):
     return TrafficAssessment(True, "observed_large_ahead_gap", gap, left_fast, right_fast)
   if left_fast and right_fast:

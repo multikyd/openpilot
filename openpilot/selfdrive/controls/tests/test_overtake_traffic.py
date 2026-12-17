@@ -16,7 +16,7 @@ def vehicle(track, distance, speed, path=0.):
 
 class TestTrafficAssessment(unittest.TestCase):
   def setUp(self):
-    self.x = dict(fresh=True, limit_valid=True, road_limit=110./3.6, set_speed=120./3.6,
+    self.x = dict(ego_speed=100./3.6, fresh=True, limit_valid=True, road_limit=110./3.6, set_speed=120./3.6,
                   lead=vehicle(1, 40., 100.), center=[], left=[], right=[])
 
   def assess(self, **kw):
@@ -69,6 +69,26 @@ class TestTrafficAssessment(unittest.TestCase):
       result = self.assess(left=[item], right=[vehicle(3, 20., 115., -3.5)])
       self.assertFalse(result.left_faster)
       self.assertFalse(result.eligible)
+
+  def test_left_approach_is_not_an_invitation(self):
+    # KYD: both adjacent streams are faster, but the left car is catching us.
+    case = dict(ego_speed=100/3.6, left=[vehicle(2, -40., 136., 3.4)], right=[vehicle(3, 50., 115., -3.4)])
+    self.assertFalse(self.assess(**case).eligible)
+
+  def test_large_center_gap_does_not_override_a_left_conflict(self):
+    for distance, speed in ((0., 100.), (45., 70.), (-15., 80.), (-40., 136.), (-30., float('nan'))):
+      with self.subTest(distance=distance, speed=speed):
+        result = self.assess(ego_speed=100/3.6, center=[vehicle(2, 150., 110.)], left=[vehicle(3, distance, speed, 3.5)])
+        self.assertFalse(result.eligible)
+
+  def test_receding_and_distant_traffic_preserve_existing_decision(self):
+    for distance, speed in ((-60., 90.), (65., 120.), (-110., 120.)):
+      self.assertTrue(self.assess(ego_speed=100/3.6, center=[vehicle(2, 150., 110.)],
+                                  left=[vehicle(3, distance, speed, 3.5)]).eligible)
+
+  def test_invalid_ego_speed_cannot_confirm(self):
+    for speed in (float('nan'), -1., 0.):
+      self.assertFalse(self.assess(ego_speed=speed, center=[vehicle(2, 150., 110.)]).eligible)
 
 
 class TestAdviceConfirmation(unittest.TestCase):

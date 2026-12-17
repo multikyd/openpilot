@@ -23,6 +23,18 @@ def lane_numbers(payload):
   return count, current if current <= count else 0
 
 
+def reserved_lane_hint(source, payload, current):
+  # KYD: a camera notice can veto a recommendation, never authorize a lane change.
+  if current > 2:
+    return False
+  for code, description in (('nSdiType', 'szSdiDescr'), ('nSdiPlusType', 'szSdiPlusDescr')):
+    kind = payload.get(code)
+    text = ''.join(str(payload.get(description, '')).split())
+    if (source == 'tmap' and kind in (9, '9')) or '\ubc84\uc2a4\uc804\uc6a9' in text:
+      return True
+  return False
+
+
 def turn_geometry(sm, now, distance, speed, left):
   def fresh(name):
     return sm.valid[name] and 0. <= now-sm.recv_time[name] < .25

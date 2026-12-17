@@ -22,7 +22,7 @@ from openpilot.selfdrive.kisapilot.signal_memory import SignalMemory, GREEN, bla
 from openpilot.selfdrive.kisapilot.tbt_blinker import TbtBlinker
 from openpilot.selfdrive.kisapilot.turn_progress import TurnProgress
 from openpilot.selfdrive.kisapilot.route_curve import route_target
-from openpilot.selfdrive.kisapilot.turn_speed import TurnSpeed, lane_numbers, turn_factor, turn_target
+from openpilot.selfdrive.kisapilot.turn_speed import TurnSpeed, lane_numbers, reserved_lane_hint, turn_factor, turn_target
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai.values import Buttons
@@ -1138,6 +1138,7 @@ class NavigationGuidance:
     msg.kisaNavigation.guidanceLevel = self.guidance_level
     navigation_stamp = getattr(self, 'navigation_packet_stamp', None)
     msg.kisaNavigation.naviConnected = navigation_stamp is not None and 0. <= time.monotonic()-navigation_stamp < 3.
+    msg.kisaNavigation.leftLaneRestricted = msg.kisaNavigation.naviConnected and getattr(self, 'left_restricted', False)
     msg.kisaNavigation.naviSource = getattr(self, "navi_source", "") if msg.kisaNavigation.naviConnected else ""
     self._write_section_average(msg.kisaNavigation, tbt_now)
     msg.kisaNavigation.nRoadLimitSpeed = int(self.nRoadLimitSpeed)
@@ -1265,6 +1266,7 @@ class NavigationGuidance:
     from openpilot.selfdrive.kisapilot.signal_follow import lane_guidance
     self.signal_lane_points = lane_guidance(payload)
     self.turn_speed.lanes, self.turn_speed.current = lane_numbers(payload)
+    self.left_restricted = reserved_lane_hint(getattr(self, 'navi_source', ''), payload, self.turn_speed.current)
     self.vpPosPointLatNavi = float(payload.get("vpPosPointLat", 0.0))
     self.vpPosPointLonNavi = float(payload.get("vpPosPointLon", 0.0))
     # KYD: repeated packets carrying a frozen location must not refresh the curve forecast.
@@ -1307,6 +1309,7 @@ class NavigationGuidance:
     self.curve_fix = None
     self.curve_fix_stamp = 0.
     self.nGoPosDist = self.nGoPosTime = 0
+    self.left_restricted = False
     self.navi_source = source if source in ("tmap", "naver-map") else ""
     self.navi_highway_stamp = None
     self.navigation_packet_stamp = None

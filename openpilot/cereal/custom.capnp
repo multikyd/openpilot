@@ -66,6 +66,7 @@ struct KisaNavigation @0x81c2f05a394cf4af {
   previewLongitude @51 :Float64;
   previewLatitude @52 :Float64;
   routeCurveSpeed @53 :Float32; # KYD: matched route speed ceiling in m/s, zero when unavailable
+  leftLaneRestricted @54 :Bool; # KYD: possible reserved lane to the left, never a crossing permission
 }
 
 struct SignalDisplay {
