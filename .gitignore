@@ -57,6 +57,7 @@ compare_runtime*.html
 openpilot/selfdrive/modeld/models/tg_input_devices.json
 
 # build artifacts
+/prebuilt
 docs/_site/
 openpilot/selfdrive/pandad/pandad
 openpilot/cereal/services.h

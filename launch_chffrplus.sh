@@ -5,26 +5,6 @@ DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null && pwd )"
 source "$DIR/launch_env.sh"
 
 function agnos_init {
-  # prebuilt recreate
-  if [ -f "/data/ks" ]; then
-    sudo rm /data/ks
-    if [ -f "$DIR/prebuilt" ]; then
-      sudo rm $DIR/prebuilt
-    fi
-  elif [ -f "/data/kisa_starting" ]; then
-    if [ -f "$DIR/prebuilt" ]; then
-      sudo rm $DIR/prebuilt
-    fi
-  else
-    if [ -f "/data/params/d/PutPrebuiltOn" ]; then
-      PREBUILT_CHECK=$(cat /data/params/d/PutPrebuiltOn)
-      if [[ "$PREBUILT_CHECK" == "1" && ! -f "$DIR/prebuilt" ]]; then
-        touch /data/kisa_starting
-        touch $DIR/prebuilt
-      fi
-    fi
-  fi
-
   # TODO: move this to agnos
   sudo rm -f /data/etc/NetworkManager/system-connections/*.nmmeta
   rm -f /data/scons_cache/config.lock
@@ -158,9 +138,21 @@ function launch {
 
   # start manager
   cd openpilot/system/manager
-  if [ ! -f "$DIR/prebuilt" ]; then
-    ./build.py
+  # KYD: consume the last good boot before starting anything that might fail.
+  unset KYD_BOOT_KEY
+  local plan=build
+  if [ -f /AGNOS ]; then
+    plan=$(python3 ./kyd_prebuilt.py) || plan=build
+  elif [ -f "$DIR/prebuilt" ]; then
+    plan=release
   fi
+  case "$plan" in
+    reuse:*|release) ;;
+    *) ./build.py || exit 1 ;;
+  esac
+  case "$plan" in
+    build:*|reuse:*) export KYD_BOOT_KEY="${plan#*:}" ;;
+  esac
   # Hand the early logging agent over to the process manager.
   if [ -n "${KISA_BOOT_AGENT_PID:-}" ]; then
     kill "$KISA_BOOT_AGENT_PID" 2>/dev/null || true

@@ -163,7 +163,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"CruiseCancelAction", {PERSISTENT, INT, "0"}},
     {"CruiseRecoverySpeedBoost", {PERSISTENT, INT, "0"}},
     {"CurveSpeedFloorKph", {PERSISTENT, INT, "40"}},
-    {"CurveSpeedSourceMode", {PERSISTENT, INT, "1"}},
+    {"CurveSpeedSourceMode", {PERSISTENT, INT, "2"}},
     {"DetectedCanFingerprint", {PERSISTENT | CLEAR_ON_MANAGER_START, STRING}},
     {"DisplayBrightnessPct", {PERSISTENT, INT, "50"}},
     {"DrivingProfile", {PERSISTENT, INT, "3"}},

@@ -219,6 +219,7 @@ def manager_thread(kisa_flask: KisaAgentFlaskSetup) -> None:
   ignition_prev = False
   reported_kisa_exits = {}
   kisa_navigation_recovery = KisaNavigationRecovery()
+  boot_key = os.environ.pop("KYD_BOOT_KEY", "")
 
   while True:
     sm.update(1000)
@@ -258,6 +259,11 @@ def manager_thread(kisa_flask: KisaAgentFlaskSetup) -> None:
     processes = [p.get_process_state_msg() for p in managed_processes.values()]
     msg.managerState.processes = processes
     pm.send('managerState', msg)
+
+    # KYD: a failed startup must leave the next boot on the normal build path.
+    if boot_key:
+      from openpilot.system.manager.kyd_prebuilt import confirm_on_startup
+      boot_key = confirm_on_startup(boot_key, sm.all_checks(['deviceState']), processes)
 
     # KYD: Record each crash once in the current drive, including the local fatal stack.
     if started:
