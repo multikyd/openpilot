@@ -518,7 +518,8 @@ class LongitudinalPlanner:
         sm['radarState'], cs.vEgo, model_accel, sm.logMonoTime['radarState']*1e-9, now,
         enabled=action.desiredAcceleration > -2.,
         stopping=(self.output_should_stop or action.shouldStop or
-                  (cs.vEgo <= .1 and (brake_light or action.desiredAcceleration <= 0.))),
+                  (cs.vEgo < .7 and (cs.vEgo <= .1 or model_accel > 0.) and
+                   (brake_light or action.desiredAcceleration <= 0.))),
         standstill=cs.standstill, approach=self.normal_stop_gap.armed, gap=self.normal_stop_gap.target_gap)
     else:
       self.lead_transition.reset()

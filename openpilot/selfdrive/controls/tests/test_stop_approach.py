@@ -115,6 +115,58 @@ class TestStopApproach(unittest.TestCase):
     self.assertEqual(tick(5.05, .1, .2), .2)
     self.assertEqual(tick(5.1, 1., -.1), -.1)
 
+  def test_stationary_lead_does_not_trigger_launch_when_stop_flag_clears(self):
+    helper = m.LeadTransition()
+    l = lead(dRel=4.5, vRel=0., vLead=0., aLeadK=0.)
+    radar = NS(leadOne=l, leadTwo=lead(present=False))
+    for i in range(60):
+      candidate = -.1 if i < 20 else 0. if i < 40 else .05
+      result = helper.update(radar, 0., candidate, i*.05, i*.05, enabled=True, stopping=i < 20,
+                             standstill=True, approach=False, gap=2.5)
+      self.assertEqual(result, candidate)
+      self.assertIsNone(helper.launch_request)
+
+  def test_departure_response_and_handoff(self):
+    for veto in ('normal', 'braking', 'closing', 'stop', 'track', 'stale', 'disabled', 'negative'):
+      with self.subTest(veto=veto):
+        helper = m.LeadTransition()
+        l = lead(dRel=3.45, vRel=0., vLead=0., aLeadK=0.)
+        radar = NS(leadOne=l, leadTwo=lead(present=False))
+
+        def tick(speed, candidate, *, enabled=True, stopping=False, age=0.):
+          self.t += .05
+          l.vLead = speed+l.vRel
+          return helper.update(radar, speed, candidate, self.t, self.t+age, enabled=enabled,
+                               stopping=stopping, standstill=speed < .1, approach=False, gap=2.5)
+
+        for _ in range(15):
+          tick(0., -.1, stopping=True)
+        l.aLeadK = 2.6
+        for i in range(17):
+          l.vRel = 1.1+.13*i
+          l.dRel += .05*l.vRel
+          result = tick(0., .2+.04*i)
+        self.assertGreater(result, 1.)
+        self.assertAlmostEqual(result, 1.2)
+        if veto == 'braking':
+          l.aLeadK = -.1
+        if veto == 'closing':
+          l.vRel = -.1
+        if veto == 'track':
+          l.radarTrackId += 1
+        candidate = -.5 if veto == 'negative' else .95
+        handoff = tick(.14, candidate, enabled=veto != 'disabled', stopping=veto == 'stop',
+                       age=.25 if veto == 'stale' else 0.)
+        if veto != 'normal':
+          self.assertEqual(handoff, candidate)
+        else:
+          self.assertGreater(handoff, candidate)
+          self.assertLessEqual(handoff, result)
+          for _ in range(15):
+            l.dRel += l.vRel*.05
+            handoff = tick(.25, candidate)
+          self.assertEqual(handoff, candidate)
+
   def test_new_target_requires_own_history(self):
     self.arm();self.assertEqual(self.ease(20,lead=lead(radarTrackId=60,aLeadK=-.5)),[0.]*20)
   def test_no_braking_history_means_no_change(self):

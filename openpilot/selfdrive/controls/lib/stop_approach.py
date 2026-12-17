@@ -130,6 +130,7 @@ class LeadTransition:
     self.track = self.stamp = None
     self.distance = self.relative = self.still = self.opening = self.settled = 0.
     self.stopped_gap = None
+    self.launch_request = None
     self.trim = 0.
 
   def update(self, radar, speed, candidate, stamp, now, *, enabled, stopping, standstill, approach, gap):
@@ -163,16 +164,32 @@ class LeadTransition:
     opening = (self.stopped_gap is not None and lead.vLead > .6 and lead.vRel > .5 and
                lead.aLeadK >= 0. and lead.dRel >= self.stopped_gap+.25)
     self.opening = self.opening+dt if opening else 0.
+    previous_launch = self.launch_request
+    self.launch_request = None
     if stopping:
       self.opening = self.trim = 0.
       return candidate
 
-    if self.opening >= .2 and lead.dRel >= 4. and candidate > 0.:
-      # KYD: Keep the slow queue ceiling for a creeping lead. Allow a small
-      # ramp above it only as both range and relative speed increase.
+    if self.stopped_gap is not None and self.opening >= .2 and lead.dRel >= 4. and candidate > 0.:
+      # KYD: Keep the queue profile for a creeping lead. Require measured
+      # separation, opening speed and ongoing lead acceleration for extra response.
       headroom = min(.40, .4*max(0., lead.vRel-1.5), .5*(lead.dRel-4.))
-      ceiling = .45+headroom
-      self.trim = min(.20, self.trim+.45*dt, max(0., ceiling-candidate))
+      departure = max(0., min(1., (lead.vRel-1.)/1.2, (lead.aLeadK-.3)/1.2,
+                              (lead.dRel-self.stopped_gap-.25)/.6))
+      ceiling = .45+headroom+.35*departure
+      rate = .45+.8*departure
+      self.trim = min(.20+.20*departure, self.trim+rate*min(dt, .075), max(0., ceiling-candidate))
+      if self.trim > 0.:
+        self.launch_request = candidate+self.trim
+      return candidate+self.trim
+
+    # KYD: Hand off to the moving model without a step when standstill clears.
+    # Never build more assist here or carry it into a slowing or closing lead.
+    if (previous_launch is not None and .1 < speed < .7 and 4. <= lead.dRel < 9. and
+        lead.vRel > 1. and lead.aLeadK > .3 and 0. < candidate < previous_launch):
+      self.trim = max(0., min(self.trim-.7*dt, previous_launch-candidate))
+      if self.trim > 0.:
+        self.launch_request = candidate+self.trim
       return candidate+self.trim
 
     if (approach and not standstill and self.settled >= .3 and .3 < speed <= 3. and
