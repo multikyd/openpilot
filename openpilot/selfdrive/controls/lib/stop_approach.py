@@ -159,16 +159,20 @@ class LeadTransition:
       self.stopped_gap = lead.dRel
     if speed > .1 or (not standstill and self.opening < .2) or lead.dRel > 8. or lead.aLeadK < -.3:
       self.stopped_gap = None
+    # KYD: Confirm motion while the gap opens, but retain the 4 m actuation gate.
     opening = (self.stopped_gap is not None and lead.vLead > .6 and lead.vRel > .5 and
-               lead.aLeadK >= 0. and lead.dRel >= max(4., self.stopped_gap+.25))
+               lead.aLeadK >= 0. and lead.dRel >= self.stopped_gap+.25)
     self.opening = self.opening+dt if opening else 0.
     if stopping:
       self.opening = self.trim = 0.
       return candidate
 
-    if self.opening >= .2 and 0. < candidate < .45:
-      # Do not initiate motion or override the planner's tighter acceleration ceiling.
-      self.trim = min(.20, self.trim+.45*dt, .45-candidate)
+    if self.opening >= .2 and lead.dRel >= 4. and candidate > 0.:
+      # KYD: Keep the slow queue ceiling for a creeping lead. Allow a small
+      # ramp above it only as both range and relative speed increase.
+      headroom = min(.40, .4*max(0., lead.vRel-1.5), .5*(lead.dRel-4.))
+      ceiling = .45+headroom
+      self.trim = min(.20, self.trim+.45*dt, max(0., ceiling-candidate))
       return candidate+self.trim
 
     if (approach and not standstill and self.settled >= .3 and .3 < speed <= 3. and

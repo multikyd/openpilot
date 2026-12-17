@@ -89,6 +89,32 @@ class TestStopApproach(unittest.TestCase):
         self.assertEqual(h.update(radar, 2.5, -1.6, t, t, enabled=True, stopping=False,
                                   standstill=False, approach=True, gap=2.5), -1.6)
 
+  def test_fast_departure_confirms_before_four_meters_without_early_acceleration(self):
+    helper = m.LeadTransition()
+    l = lead(dRel=3.45, vRel=0., vLead=0., aLeadK=0.)
+    radar = NS(leadOne=l, leadTwo=lead(present=False))
+    def tick(distance, relative, candidate, stopping=False):
+      self.t += .05
+      l.dRel, l.vRel, l.vLead = distance, relative, relative
+      return helper.update(radar, 0., candidate, self.t, self.t, enabled=True, stopping=stopping,
+                           standstill=True, approach=False, gap=2.5)
+    for _ in range(15):
+      self.assertEqual(tick(3.45, 0., -.1, True), -.1)
+    for distance in (3.71, 3.76, 3.82, 3.89, 3.97):
+      self.assertEqual(tick(distance, 1.3, .3), .3)
+    self.assertAlmostEqual(tick(4., 1.6, .34), .34+.45*.05)
+    for i in range(1, 8):
+      result = tick(4.+.12*i, 2.5, .6)
+      if i <= 2:
+        self.assertEqual(result, .6)
+      else:
+        self.assertGreater(result, .6)
+        self.assertLessEqual(result, min(.8, .45+.06*i)+1e-9)
+    self.assertEqual(tick(4.95, 2.5, .92), .92)
+    self.assertEqual(tick(5., 1., .6), .6)
+    self.assertEqual(tick(5.05, .1, .2), .2)
+    self.assertEqual(tick(5.1, 1., -.1), -.1)
+
   def test_new_target_requires_own_history(self):
     self.arm();self.assertEqual(self.ease(20,lead=lead(radarTrackId=60,aLeadK=-.5)),[0.]*20)
   def test_no_braking_history_means_no_change(self):
