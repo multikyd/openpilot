@@ -102,6 +102,7 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     startupMaster @64;
     startupCruiseCanceled @105;
     fcw @65;
+    sleepWarning @106;
     steerSaturated @66;
     belowEngageSpeed @67;
     noGps @68;
@@ -142,26 +143,26 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     actuatorsApiUnavailableDEPRECATED @89;
 
     # KYD: Custom events keep their existing ordinals for log compatibility.
-    signalStopApproach @106;
-    assistStateChime @107;
-    assistRequestDenied @108;
-    brakeNowWarning @109;
-    laneChangeNotice @110;
-    signalReleaseChime @111;
-    signalPhaseNotice @112;
-    leftTurnInProgress @113;
-    rightTurnInProgress @114;
-    chimeAtResume @115;
-    laneChangeMerging @116;
-    laneChangeFinish @117;
-    standstillBrakeHeld @118;
-    bumpApproaching @119;
-    signalCoast @120;
-    tbtBlinkerLeft @121;
-    tbtBlinkerRight @122;
-    overtakeStart @123;
-    overtakeReturn @124;
-    e2eSignalStop @125;
+    signalStopApproach @107;
+    assistStateChime @108;
+    assistRequestDenied @109;
+    brakeNowWarning @110;
+    laneChangeNotice @111;
+    signalReleaseChime @112;
+    signalPhaseNotice @113;
+    leftTurnInProgress @114;
+    rightTurnInProgress @115;
+    chimeAtResume @116;
+    laneChangeMerging @117;
+    laneChangeFinish @118;
+    standstillBrakeHeld @119;
+    bumpApproaching @120;
+    signalCoast @121;
+    tbtBlinkerLeft @122;
+    tbtBlinkerRight @123;
+    overtakeStart @124;
+    overtakeReturn @125;
+    e2eSignalStop @126;
   }
 }
 
@@ -2316,7 +2317,9 @@ struct DriverMonitoringState {
   lockout @0 :Bool;
   lockoutCount @15 :Int8;
   lockoutMinutesRemaining @11 :Int8;
+  lockoutUntilRestart @16 :Bool;
   alert3Count @12 :Int8;
+  sleepAlert1Count @17 :Int8;
   noResponseCount @13 :Int8;
   noResponseForceDecel @14 :Bool;
 
@@ -2355,6 +2358,13 @@ struct DriverMonitoringState {
     pose @5 :Pose;
     wheeltouchFallbackPercent @6 :Int8;
     uncertainOffroadAlertPercent @7 :Int8;
+    alwaysOnSleep @8 :AlwaysOnSleep;
+
+    struct AlwaysOnSleep {
+      warning @0 :Bool;
+      validCount @1 :UInt32;
+      cooldownCount @2 :UInt32;
+    }
 
     struct DistractedTypes {
       pose @0: Bool;

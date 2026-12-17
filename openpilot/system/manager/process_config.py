@@ -73,7 +73,7 @@ def and_(*fns):
 # KYD: Enable the logger, encoders and deleter together through the local setting.
 EnableLogger = Params().get_bool('KisaEnableLogger')
 procs = [
-  DaemonProcess("manage_athenad", "openpilot.system.athena.manage_athenad", "AthenadPid"),
+  DaemonProcess("manage_athenad", "openpilot.system.athena.manage_athenad", "AthenadPid", always_run),
 
   #NativeProcess("loggerd", "openpilot/system/loggerd", ["./loggerd"], logging),
   #NativeProcess("encoderd", "openpilot/system/loggerd", ["./encoderd"], only_onroad),
