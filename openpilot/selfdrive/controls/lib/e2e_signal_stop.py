@@ -69,6 +69,8 @@ class SignalLaunchAssist:
 
   def reset_model(self):
     self.red_since = self.armed_at = self.move_since = self.assist_since = self.model_last = None
+    self.assist_base = None
+    self.move_samples = 0
 
   def model_update(self, now, model, accel, *, enabled, red_stop, green, should_stop):
     # The policy green is inferred from the trajectory, not an independent lamp observation.
@@ -77,6 +79,7 @@ class SignalLaunchAssist:
         (self.model_last is not None and not 0. < now-self.model_last <= .12)):
       self.reset_model()
       return accel
+    dt = min(.05, now-self.model_last) if self.model_last is not None else 0.
     self.model_last = now
     x, y, v = model.position.x, model.position.y, model.velocity.x
     if len(y) != 33 or not all(abs(y[i]) < 1. for i in range(21)):
@@ -88,7 +91,7 @@ class SignalLaunchAssist:
         self.red_since = now
       if now-self.red_since >= .8:
         self.armed_at = now
-      self.move_since = self.assist_since = None
+      self.move_since = self.assist_since = self.assist_base = None
       return accel
     self.red_since = None
     if self.armed_at is None or now-self.armed_at > 4.:
@@ -104,17 +107,25 @@ class SignalLaunchAssist:
       return accel
     if self.move_since is None:
       self.move_since = now
+      self.move_samples = 0
+    self.move_samples += 1
     if accel <= 0. or model.action.desiredAcceleration <= 0.:
       if self.assist_since is not None:
         self.reset_model()
       return accel
     if self.assist_since is None:
       self.assist_since = now
-    # Count positive action samples during path confirmation too.
-    if now-self.move_since < .2:
+    # Five 20 Hz predictions span 200 ms. Allow for publication jitter
+    # without letting a delayed message stand in for missing observations.
+    if self.move_samples < 5 or now-self.move_since < .19:
       return accel
-    elapsed = now-max(self.assist_since, self.move_since+.15)
-    return max(accel, min(.45, elapsed*1.5))
+    # Start at the positive request on the first eligible sample. A ramp
+    # from zero would spend extra frames catching up to the existing cap.
+    if self.assist_base is None:
+      self.assist_since = now-dt
+      self.assist_base = accel
+    self.assist_base = min(self.assist_base, accel)
+    return max(accel, min(.45, self.assist_base + (now-self.assist_since)*1.5))
 
   def update(self, now, light, speed, accel, *, enabled, signal_stop, should_stop):
     if (not enabled or not all(map(math.isfinite, (now, speed, accel))) or not -.05 <= speed < .45 or

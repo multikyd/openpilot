@@ -122,9 +122,23 @@ class TestSignalLaunch(unittest.TestCase):
       self.assertEqual(self.model_tick(i, green=False, stop=True), .05)
     for i in range(27, 43):
       self.assertEqual(self.model_tick(i, accel=-.02), -.02)
-    self.assertEqual(self.model_tick(43), .05)
-    for i in range(44, 51):
-      self.assertAlmostEqual(self.model_tick(i), min(.45, .075*(i-43)))
+    for i in range(43, 51):
+      self.assertAlmostEqual(self.model_tick(i), min(.45, .05 + .075*(i-42)))
+
+  def test_first_eligible_frame_requires_confirmed_path_and_positive_action(self):
+    self.arm_model()
+    for i in range(21, 25):
+      self.assertEqual(self.model_tick(i, accel=.08), .08)
+    self.assertEqual(self.model_tick(25, accel=0.), 0.)
+    self.assertEqual(self.model_tick(26, accel=.08), .08)
+    self.arm_model()
+    for i in range(21, 26):
+      self.assertEqual(self.model_tick(i, accel=0.), 0.)
+    self.assertEqual(self.model_tick(26, accel=-.001), -.001)
+    self.assertAlmostEqual(self.model_tick(27, accel=.08), .155)
+    self.assertAlmostEqual(self.model_tick(28, accel=.01), .16)
+    self.assertEqual(self.model_tick(29, stop=True), .05)
+    self.assertEqual(self.model_tick(30), .05)
 
   def test_model_abort_does_not_relaunch(self):
     for veto in (dict(green=False), dict(stop=True), dict(enabled=False), dict(distance=12.),
@@ -137,6 +151,16 @@ class TestSignalLaunch(unittest.TestCase):
         self.assertEqual(self.model_tick(34, **veto), veto.get('accel', .05))
         for i in range(35, 50):
           self.assertEqual(self.model_tick(i), .05)
+
+  def test_model_confirmation_counts_predictions_despite_publish_jitter(self):
+    self.arm_model()
+    for i in (21, 22, 23, 24):
+      self.assertEqual(self.model_tick(i), .05)
+    self.assertGreater(self.model_tick(24.96), .05)
+    self.arm_model()
+    for i in (21, 23, 25, 27):
+      self.assertEqual(self.model_tick(i), .05)
+    self.assertGreater(self.model_tick(28), .05)
 
   def test_model_stale_duplicate_and_expired(self):
     for frame in (20, 25):
