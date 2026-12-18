@@ -39,14 +39,14 @@ class TestLocalBumpEligibility(unittest.TestCase):
   def test_live_smooth_bump_progresses_to_40_and_keeps_learned_target(self):
     m=self.make();r=m.records[0]
     for i in range(9):
-      m.finish_pass(r,1.,0,100,r['target'],False,True,200.+i*100.)
+      m.finish_pass(r,1.,0,100,r['target'],False,True,200.+i*100.,front=dict(sharp=False, smooth=True))
       applied=m.tick(100.,30.,nav_distance=40.)
       self.assertEqual(applied['target'],r['target'])
       self.assertEqual(r['target'],min(40,30+5*((i+1)//2)))
 
   def test_manual_cap_and_rough_pass_still_reduce_target(self):
     m=self.make(cap=20);r=m.records[0];r['target']=20
-    for i in range(3):m.finish_pass(r,1.,0,100,20.,False,True,200.+i*100.)
+    for i in range(3):m.finish_pass(r,1.,0,100,20.,False,True,200.+i*100.,front=dict(sharp=False, smooth=True))
     self.assertEqual(r['target'],20.)
     m.finish_pass(r,4.,3,100,20.,False,True,600.)
     self.assertEqual(r['target'],15.)

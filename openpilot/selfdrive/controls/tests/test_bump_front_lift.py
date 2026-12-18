@@ -86,3 +86,32 @@ class TestFrontLift(unittest.TestCase):
 
   def test_opposite_pitch_rate_does_not_release(self):
     self.assertFalse(self.drive(reverse=True)[1])
+
+
+class TestEntryProfile(unittest.TestCase):
+  def profile(self, speed=30., rate=.13, pulse=2.6, delay=0.):
+    m = BumpMemory()
+    for i in range(-25, 41):
+      t = i*.01
+      m.vertical.append((100.+t, pulse if delay <= t < delay+.04 else 0.))
+      if i % 10 == 0:
+        m.pitch_sample(100.+t, rate)
+    return m.front_profile(100., speed)
+
+  def test_sharp_edge_requires_vertical_and_pitch_evidence(self):
+    self.assertTrue(self.profile()['sharp'])
+    self.assertFalse(self.profile(rate=0.)['sharp'])
+    self.assertFalse(self.profile(delay=.32)['sharp'])
+    self.assertFalse(self.profile(speed=60.)['sharp'])
+    self.assertFalse(self.profile(pulse=1., rate=.15)['smooth'])
+    self.assertTrue(self.profile(pulse=.5, rate=.02)['smooth'])
+    self.assertIsNone(BumpMemory().front_profile(100., 30.))
+
+  def test_front_hit_lowers_next_target_despite_gas(self):
+    for peak, expected in ((2.6, 23), (4., 23)):
+      m = BumpMemory()
+      record = m._record(37., 127., 0., True)
+      m.finish_pass(record, peak, 4, 200, 36., True, False, 100., .8, True, front=self.profile(pulse=peak))
+      self.assertEqual(record['target'], expected)
+      self.assertFalse(record.get('override_passes'))
+      self.assertEqual(BumpMemory(m.export()).records[0]['target'], expected)

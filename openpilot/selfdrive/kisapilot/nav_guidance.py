@@ -864,6 +864,13 @@ class NavigationGuidance:
     plus_distance = (plus_bump['distance'] if plus_bump is not None and
                      self.autoNaviSpeedCtrlMode >= 2 and self.roadcate > 1 else None)
     if learning_enabled and CS is not None and sm.valid['carState']:
+      # Keep learning telemetry available during a pedal override. This is
+      # separate from the stricter front-lift release gate below.
+      control = sm['carControl']
+      stamp = sm.logMonoTime['carControl'] * 1e-9
+      if (sm.valid['carControl'] and sm.alive['carControl'] and 0 <= bump_now-stamp < .2 and
+          len(control.angularVelocity) == 3):
+        self.bump_memory.pitch_sample(stamp, float(control.angularVelocity[1]))
       self.bump_memory.base = self.autoNaviSpeedBumpSpeed
       self.bump_memory.raise_limit = float(self.params.get("BumpLearningMaxIncreaseKph", return_default=True) or 0)
       button_changed = CS.cruiseButtons != self.bump_button_last and CS.cruiseButtons != 0

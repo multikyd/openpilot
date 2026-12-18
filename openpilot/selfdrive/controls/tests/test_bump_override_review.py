@@ -12,10 +12,17 @@ class TestBumpOverrideReview(unittest.TestCase):
   def passage(self, stamp, **kwargs):
     args = dict(record=self.record, peak=1., above=0, samples=100, speed=39.,
                 manual=True, eligible=False, now=stamp,
-                override_seconds=.8, override_eligible=True)
+                override_seconds=.8, override_eligible=True, front=dict(sharp=False, smooth=True))
     args.update(kwargs)
     with patch('openpilot.selfdrive.kisapilot.bump_learning.time.time', return_value=stamp):
       self.memory.finish_pass(**args)
+
+  def test_incomplete_or_abrupt_entry_cannot_raise_target(self):
+    for profile in (None, dict(sharp=False, smooth=False)):
+      self.passage(1000.)
+      self.passage(1400., front=profile)
+      self.assertEqual(self.record['target'], 30)
+      self.assertNotIn('override_passes', self.record)
 
   def test_two_independent_passes_apply_to_this_site(self):
     self.passage(1000.)
@@ -129,6 +136,9 @@ class TestBumpOverrideReview(unittest.TestCase):
       m.gps(now, lat, lon, 0., 1.)
       m.sensor_last = now
       m.samples.append((now, 1.))
+      m.pitch_sample(now, .02)
+      for j in range(5):
+        m.vertical.append((now-.04+j*.01, 1.))
       with patch('openpilot.selfdrive.kisapilot.bump_learning.time.time', return_value=1000.):
         m.tick(now, 40., distance if distance > 0 else None, True, False,
                gas_pressed=not after_only or distance < 0., override_eligible=True, brake_pressed=brake and index == 30)
@@ -155,6 +165,9 @@ class TestBumpOverrideReview(unittest.TestCase):
         m.gps(now, lat, lon, 0., 1.)
         m.sensor_last = now
         m.samples.append((now, 1.))
+        m.pitch_sample(now, .02)
+        for j in range(5):
+          m.vertical.append((now-.04+j*.01, 1.))
         with patch('openpilot.selfdrive.kisapilot.bump_learning.time.time', return_value=now):
           m.tick(now, speed, distance if distance > 0. else None, manual=True,
                  gas_pressed=not braking and 0. < distance < 15.,
@@ -180,6 +193,9 @@ class TestBumpOverrideReview(unittest.TestCase):
           m.gps(now, lat, lon, 0., 1.)
           m.sensor_last = now
           m.samples.append((now, 1.))
+          m.pitch_sample(now, .02)
+          for j in range(5):
+            m.vertical.append((now-.04+j*.01, 1.))
           brake = brake_distance is not None and abs(distance-brake_distance) < .17
           m.tick(now, 25., max(0., distance), manual=True, brake_pressed=brake,
                  brake_learning_eligible=eligible)

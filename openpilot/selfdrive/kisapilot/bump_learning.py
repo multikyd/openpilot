@@ -59,6 +59,8 @@ class BumpMemory:
     self.gravity = None
     self.sensor_start = self.sensor_last = None
     self.samples = deque(maxlen=1600)
+    self.vertical = deque(maxlen=1600)
+    self.pitch_rates = deque(maxlen=160)
     self.position = None
     self.pending = None
     self.cooldowns = {}
@@ -94,6 +96,33 @@ class BumpMemory:
     self.gravity = [g + alpha*(v-g) for v, g in zip(vector, self.gravity)]
     if stamp - self.sensor_start >= 2:
       self.samples.append((stamp, abs(vertical)))
+      self.vertical.append((stamp, vertical))
+
+  def pitch_sample(self, stamp, rate):
+    if math.isfinite(stamp) and math.isfinite(rate) and (not self.pitch_rates or stamp > self.pitch_rates[-1][0]):
+      self.pitch_rates.append((stamp, rate))
+
+  def front_profile(self, stamp, speed):
+    # Separate the leading edge from the rear axle. Rates are vehicle
+    # response proxies, not road grade. Use elapsed time, not sample counts.
+    end = stamp + min(.18, 1.8 / max(speed / 3.6, 1.))
+    vertical = [(t, a) for t, a in self.vertical if stamp-.12 <= t <= end]
+    pitch = [(t, r) for t, r in self.pitch_rates if stamp-.2 <= t <= end+.08]
+    if (len(vertical) < 8 or vertical[0][0] > stamp-.06 or vertical[-1][0] < end-.05 or
+        any(b-a > .05 for (a, _), (b, _) in zip(vertical, vertical[1:])) or
+        len(pitch) < 3 or pitch[0][0] > stamp or pitch[-1][0] < stamp+.06 or
+        any(b-a > .16 for (a, _), (b, _) in zip(pitch, pitch[1:]))):
+      return None
+    # A finite difference over 30-60 ms rejects single-tick timing noise.
+    jerk = max((abs(y-x)/(b-a) for a, x in vertical for b, y in vertical if .03 <= b-a <= .06), default=0.)
+    peak = max(abs(v) for _, v in vertical)
+    rate = max(abs(r) for _, r in pitch)
+    # Require a sustained vertical pulse and nose rise together. At higher
+    # speeds use a higher jerk threshold for the additional site penalty.
+    sharp = (sum(abs(v) >= 2. for _, v in vertical) >= 2 and
+             jerk >= 45. * max(.8, speed/30.) and max(r for _, r in pitch) >= .07)
+    return dict(peak=round(peak, 3), jerk=round(jerk, 2), pitch_rate=round(rate, 4),
+                speed=round(speed, 1), sharp=sharp, smooth=peak < SMOOTH_PEAK and jerk < 30. and rate < .1)
 
   def gps(self, stamp, lat, lon, heading, accuracy):
     if (all(math.isfinite(v) for v in (stamp, lat, lon, heading, accuracy)) and
@@ -141,6 +170,8 @@ class BumpMemory:
     if self.pending is not None and self.pending['record'] is record:
       self.pending['crossing'], self.pending['speed'] = event['impact_time'], event['speed']
       self.pending['sensor_crossing'] = True
+      if 'front_time' in event:
+        self.pending['front_time'] = event['front_time']
     if not position_accurate:
       return False
     record.setdefault('map_lat', record['lat']);record.setdefault('map_lon', record['lon'])
@@ -186,7 +217,7 @@ class BumpMemory:
     history = record.get('override_passes', [])
     history = history if isinstance(history, list) else []
     stamp = time.time()
-    history = [p for p in history if isinstance(p, dict) and
+    history = [p for p in history if isinstance(p, dict) and p.get('front_smooth') is True and
                all(isinstance(p.get(k), (int, float)) and math.isfinite(p[k]) for k in ('time', 'speed', 'peak')) and
                0 <= stamp-p['time'] <= 90*86400 and 10 <= p['speed'] <= 80 and 0 <= p['peak'] < SMOOTH_PEAK]
     # KYD: only the latest independent approach can pair with this one.
@@ -196,7 +227,7 @@ class BumpMemory:
               'same_encounter' if history and stamp-history[-1]['time'] < 60 else '')
     adjustment = None
     if not reason:
-      history.append(dict(time=stamp, speed=round(speed, 1), peak=round(peak, 3)))
+      history.append(dict(time=stamp, speed=round(speed, 1), peak=round(peak, 3), front_smooth=True))
       record['override_passes'] = history
       speeds = [p['speed'] for p in history]
       if len(history) == SPEED_LEARNING_PASSES and max(speeds)-min(speeds) <= 5:
@@ -217,7 +248,7 @@ class BumpMemory:
     self.override_events.append(event)
 
   def finish_pass(self, record, peak, above, samples, speed, manual, eligible, now,
-                  override_seconds=0., override_eligible=False, *, brake_override=False, road_limit=None):
+                  override_seconds=0., override_eligible=False, *, brake_override=False, road_limit=None, front=None):
     # Missing/undersampled IMU must never count as a smooth pass.
     if samples < 15 or speed < 10 or not all(math.isfinite(v) for v in (peak, speed)):
       return
@@ -228,31 +259,39 @@ class BumpMemory:
     ceiling = min(MAX_LEARNED_SPEED, self.base + self.raise_limit)
     if road_limit is not None and math.isfinite(road_limit) and road_limit > 0:
       ceiling = min(ceiling, road_limit)
+    record['last_front'] = front
+    sharp = front is not None and front['sharp']
+    smooth = front is not None and front['smooth'] and peak < SMOOTH_PEAK
     physical = peak >= ROUGH_PEAK and above >= 2
     if physical:
       record['physical_passes'] = min(100,record.get('physical_passes',0)+1)
       record['clear_passes'] = 0
-    elif peak < SMOOTH_PEAK and speed >= max(20.,old-2.):
+    elif smooth and speed >= max(20.,old-2.):
       # A clear pass is evidence even if the driver pressed the accelerator.
       # Do not count a crawl as proof that a real bump has disappeared.
       record['clear_passes'] = min(2,record.get('clear_passes',0)+1)
     lowered_by_brake = brake_override and speed < old - 1.
     # KYD: brake feedback or a non-smooth crossing invalidates earlier acceleration evidence.
-    if brake_override or peak >= SMOOTH_PEAK:
+    if brake_override or not smooth:
       record.pop('override_passes', None)
     if lowered_by_brake:
       record['manual_cap'] = min(record['manual_cap'], max(10, round(speed)))
       record['target'] = min(old, record['manual_cap'])
       record['smooth'] = 0
     # A sustained hard impact reduces the target even after a driver's slowdown.
-    if peak >= ROUGH_PEAK and above >= 2:
+    if physical or sharp:
       record['impact_learned'] = True
-      record['target'] = max(10, min(record['target'] - 5, math.floor((speed - 5)/5)*5))
+      # Keep the original rough-pass and brake reductions. A sharp entry
+      # costs two more km/h relative to the impact target, not the pedal cap.
+      baseline = min(old - 5, math.floor((speed - 5)/5)*5) if physical else round(min(old, speed)) - 5
+      if physical and lowered_by_brake:
+        baseline = min(baseline, record['target'] - 5)
+      record['target'] = max(10, min(record['target'], baseline - (2 if sharp else 0)))
       record['smooth'] = 0
       self._notify(now, f"큰 충격 · 다음 {record['target']:.0f}")
     elif lowered_by_brake:
       self._notify(now, f"브레이크 개입 · 다음 {record['target']:.0f}")
-    elif peak < SMOOTH_PEAK and eligible and not manual and abs(speed-old) <= 2:
+    elif smooth and eligible and not manual and abs(speed-old) <= 2:
       record['smooth'] += 1
       if record['smooth'] >= SPEED_LEARNING_PASSES:
         record['target'] = max(old, min(old + 5, ceiling, record['manual_cap']))
@@ -267,7 +306,7 @@ class BumpMemory:
     record['last_time'] = now  # diagnostic monotonic only; never persisted as a cooldown
     self.dirty = True
     self.last_peak, self.last_pass_speed = peak, speed
-    self._override_candidate(record, peak, speed, override_seconds, override_eligible and not brake_override, now, ceiling)
+    self._override_candidate(record, peak, speed, override_seconds, override_eligible and not brake_override and smooth, now, ceiling)
 
   def tick(self, now, speed, nav_distance=None, manual=False, eligible=False,
            gas_pressed=False, override_eligible=False, brake_pressed=False, road_limit=None, passage_active=False,
@@ -347,11 +386,18 @@ class BumpMemory:
           coverage = (len(window) >= 15 and window[-1][0]-window[0][0] >= 1.5 and
                       max((b[0]-a[0] for a, b in zip(window, window[1:])), default=1) <= .1)
           if p['valid'] and coverage:
+            # Fall back to the first sustained pulse near the mapped crossing.
+            # Smooth passes may have no detectable axle pulse at all.
+            edge = p.get('front_time')
+            if edge is None:
+              pulses = [t for t, a in window if abs(t-p['crossing']) <= .5 and a >= SMOOTH_PEAK]
+              edge = next((a for a, b in zip(pulses, pulses[1:]) if b-a <= .05), p['crossing'])
+            profile = self.front_profile(edge, p['speed'])
             self.finish_pass(p['record'], max(a for _, a in window), sum(a >= ROUGH_PEAK for _, a in window),
                              len(window), p['speed'], p['manual'], p['eligible'], now,
                              p['override_seconds'], p['override_eligible'] and
                              (road_limit is None or 0 < p['speed'] <= road_limit),
-                             brake_override=p['brake_override'], road_limit=road_limit)
+                             brake_override=p['brake_override'], road_limit=road_limit, front=profile)
           self.cooldowns[id(p['record'])] = now
           self.pending = None
     # Keep the corrected point briefly if navigation clears its original map anchor.
@@ -533,6 +579,6 @@ class BumpPassage:
                        map_point=c['map_point'])
     _, crossing_speed = self._motion_at(impact_time)
     self.event = dict(**self.passed, observed_lat=observed_lat, observed_lon=observed_lon,
-                      impact_time=impact_time, speed=crossing_speed, remaining=distance,
+                      front_time=front['first'], impact_time=impact_time, speed=crossing_speed, remaining=distance,
                       axle_distance=rear_d-front_d, quiet_seconds=now-c['last_activity'])
     return True
