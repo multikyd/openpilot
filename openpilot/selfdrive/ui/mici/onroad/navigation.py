@@ -28,9 +28,11 @@ MAP_COLORS = np.repeat(np.round(np.arange(256) * 0.45).astype(np.uint8)[:, None]
 MAP_COLORS[ROUTE_INTENSITY - 1:ROUTE_INTENSITY + 2] = (72, 235, 132)
 
 
-def format_distance(meters: float) -> str:
+def format_distance(meters: float, *, maneuver: bool = False) -> str:
   """m / ft under 1000 m / 300 m, km / mi beyond."""
   if ui_state.is_metric:
+    if maneuver and meters < 1000:
+      return f'{round(meters)} m'
     return f'{round(meters / 10) * 10} m' if meters < 1000 else f'{meters / 1000:.1f} km'
   return f'{round(meters * CV.METER_TO_FOOT / 50) * 50} ft' if meters < 300 else f'{meters * CV.METER_TO_MILE:.1f} mi'
 
@@ -162,7 +164,7 @@ class NavigationPanel(Widget):
     x, y = rect.x + rect.width - SIDE_PANEL_WIDTH, rect.y + SPEED_HEADER_HEIGHT
     if nav.xTurnInfo in (1, 2, 3, 4, 5, 7, 8) and nav.xDistToTurn >= 0:
       draw_maneuver(rl.Vector2(x + SIDE_PANEL_WIDTH/2, y+19), nav.xTurnInfo, self._accent)
-      gui_label(rl.Rectangle(x, y+38, SIDE_PANEL_WIDTH, 23), format_distance(nav.xDistToTurn), 18, rl.WHITE,
+      gui_label(rl.Rectangle(x, y+38, SIDE_PANEL_WIDTH, 23), format_distance(nav.xDistToTurn, maneuver=True), 18, rl.WHITE,
                 FontWeight.BOLD, alignment=TextAlignment.CENTER)
 
     elif preview_points(nav.naviPaths):
@@ -184,28 +186,27 @@ class NavigationPanel(Widget):
     def label(text, top, height, size, color=rl.WHITE):
       gui_label(rl.Rectangle(x+4, y+top, w-8, height), text, size, color, FontWeight.BOLD, alignment=TextAlignment.CENTER)
 
-    if points:
-      if turn:
-        draw_maneuver(rl.Vector2(x+23, y+23), code, ink)
-        gui_label(rl.Rectangle(x+45, y, w-46, 46), format_distance(nav.xDistToTurn), 27, rl.WHITE, FontWeight.BOLD)
-      else:
-        label(provider, 0, 46, 23, accent)
-      draw_preview(rl.Rectangle(x+4, y+47, w-8, rect.height-101), points, nav.xDistToTurn if turn else 0, ink, self._background, nav)
+    if turn:
+      draw_maneuver(rl.Vector2(x+23, y+23), code, ink)
+      gui_label(rl.Rectangle(x+45, y, w-46, 46), format_distance(nav.xDistToTurn, maneuver=True), 27, rl.WHITE, FontWeight.BOLD)
     else:
-      label(provider, 50, 36, 20, accent)
+      label(provider, 0, 46, 23, accent)
+    if points:
+      draw_preview(rl.Rectangle(x+4, y+47, w-8, rect.height-101), points, nav.xDistToTurn if turn else 0, ink, self._background, nav)
 
     text = nav.szTBTMainText if turn else ''
-    name = text or nav.szPosRoadName or provider
-    if name.isascii() and len(name) <= 10:
+    name = text or nav.szPosRoadName
+    if name and name.isascii() and len(name) <= 10:
       label(name, rect.height-53, 26, 20)
-    else:
+    elif name:
       self._draw_road_name(rect, name)
     remaining = []
     if nav.nGoPosTime > 0:
       remaining.append(f'{max(1, round(nav.nGoPosTime/60))} min')
     if nav.nGoPosDist > 0 and (points or turn):
       remaining.append(format_distance(nav.nGoPosDist))
-    label(' / '.join(remaining) or provider, rect.height-27, 25, 16, self._muted)
+    if remaining:
+      label(' / '.join(remaining), rect.height-27, 25, 16, self._muted)
 
   def _update_state(self):
     if not self._client.is_connected():

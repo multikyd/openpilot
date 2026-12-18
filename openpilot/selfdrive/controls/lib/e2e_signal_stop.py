@@ -55,3 +55,34 @@ def signal_stop_cushion(command, previous, speed, room, dt):
   if remaining <= 0. or speed**2 > 2. * .3 * remaining:
     return command
   return max(command, min(-.4, previous + .6 * dt))
+
+
+class SignalLaunchAssist:
+  """Release a weak E2E acceleration cap after a nearby straight signal is confirmed green."""
+
+  def __init__(self):
+    self.reset()
+
+  def reset(self):
+    self.stopped_at = self.distance = self.green_since = self.last = None
+
+  def update(self, now, light, speed, accel, *, enabled, signal_stop, should_stop):
+    if (not enabled or not all(map(math.isfinite, (now, speed, accel))) or not -.05 <= speed < .45 or
+        (self.last is not None and not 0. < now-self.last <= .2)):
+      self.reset()
+      return accel
+    self.last = now
+    located = (light.movement == 'straight' and light.source in ('MODEL', 'LEARN', 'TMAP', 'VISION') and
+               4. <= light.distance <= 35.)
+    if signal_stop and located:
+      self.stopped_at, self.distance = now, light.distance
+    green = (located and self.stopped_at is not None and now-self.stopped_at <= 8. and
+             abs(light.distance-self.distance) <= 5. and light.source in ('TMAP', 'VISION') and
+             light.operatingMode == 'NORMAL' and light.straightState == 2 and accel >= 0. and not signal_stop and not should_stop)
+    if not green:
+      self.green_since = None
+      return accel
+    if self.green_since is None:
+      self.green_since = now
+    # A stable live green can ease the model cap. The upstream plan remains the limit.
+    return max(accel, min(.55, max(0., (now-self.green_since-.25)*1.5)))

@@ -27,7 +27,7 @@ from openpilot.selfdrive.controls.lib.stop_approach import LeadTransition
 from openpilot.selfdrive.controls.lib.overtake_plan import OvertakeAcceleration
 from openpilot.selfdrive.selfdrived.events import EventName
 from openpilot.selfdrive.kisapilot.driving_policy import TrafficState, XState
-from openpilot.selfdrive.controls.lib.e2e_signal_stop import SignalStopFeedback
+from openpilot.selfdrive.controls.lib.e2e_signal_stop import SignalLaunchAssist, SignalStopFeedback
 from openpilot.selfdrive.controls.lib.e2e_auto_gap import E2EAutoGap
 
 import time
@@ -111,6 +111,7 @@ class LongitudinalPlanner:
     self.curve_speed = CurveSpeed(self.dt)
     self.e2e_long_active = False
     self.signal_stop_feedback = SignalStopFeedback()
+    self.signal_launch_assist = SignalLaunchAssist()
     self.auto_gap = E2EAutoGap()
     self.output_a_target = 0.0
     self.output_v_target_now = 0.0
@@ -471,6 +472,7 @@ class LongitudinalPlanner:
         cs.vEgo, action_t, self.output_a_target, self.dt)
     self.output_a_target, self.output_v_target_now, self.output_j_target_now = self._apply_e2e(
       sm, fresh, reset_state, action_t, output_a_target, output_v_target_now, output_j_target, follow_profile,
+      driving_policy,
       allow_transition=(self.mpc.mode == 'acc' and not self.fcw and not force_slow_decel and
                         driving_policy.myDrivingMode.value == 3 and driving_policy.xState == XState.lead and
                         driving_policy.signal_follow.strength <= 0. and driving_policy.desireState <= .1 and
@@ -490,7 +492,7 @@ class LongitudinalPlanner:
       math.isfinite(action.desiredAcceleration) and math.isfinite(action.desiredCurvature))
 
   def _apply_e2e(self, sm, fresh, reset_state, action_t, output_a_target, output_v_target_now, output_j_target, follow_profile,
-                 allow_transition=False):
+                 driving_policy, allow_transition=False):
     cs, action = sm['carState'], sm['modelV2'].action
     now = time.monotonic()
     self.e2e_long_active = self._e2e_long_ready(sm, fresh, reset_state, now)
@@ -527,6 +529,22 @@ class LongitudinalPlanner:
         standstill=cs.standstill, approach=self.normal_stop_gap.armed, gap=self.normal_stop_gap.target_gap)
     else:
       self.lead_transition.reset()
+    radar = sm['radarState']
+    nav = sm['kisaNavigation']
+    model_stamp = sm.logMonoTime['modelV2'] * 1e-9
+    model_accel = self.signal_launch_assist.update(
+      model_stamp, nav.signalDisplay, cs.vEgo, model_accel,
+      enabled=(self.e2e_long_active and self.mpc.mode == 'acc' and not self.fcw and not self.overtake_active and
+               not sm['controlsState'].forceDecel and
+               driving_policy.trafficLightDetectMode == 2 and not driving_policy.soft_hold_active and
+               not driving_policy.navigation_hold_stop and driving_policy.user_stop_distance < 0. and
+               not (cs.leftBlinker or cs.rightBlinker or cs.steeringPressed or cs.softHoldActive) and
+               not (nav.xTurnInfo in (1, 2, 7) and 0 <= nav.xDistToTurn <= 35) and
+               abs(cs.steeringAngleDeg) <= 10. and sm.all_checks(['kisaNavigation']) and
+               abs(model_stamp-sm.logMonoTime['kisaNavigation']*1e-9) <= .3 and
+               all(not lead.present or lead.dRel >= 15. for lead in (radar.leadOne, radar.leadTwo))),
+      signal_stop=driving_policy.xState == XState.e2eStopped,
+      should_stop=self.output_should_stop or action.shouldStop)
     if self.e2e_long_active:
       model_cap = max(ACCEL_MIN, min(ACCEL_MAX, model_accel))
       output_a_target, output_v_target_now, output_j_target = apply_lead_gap_cap(

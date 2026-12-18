@@ -83,6 +83,14 @@ class TestNavigationTurnSpeed(unittest.TestCase):
     self.sm['modelV2'].orientationRate.z = [-.1]*33
     self.assertEqual(self.policy.update(self.sm, 101., 12, 15., 10., 1., 10., 50., True), 30.)
 
+  def test_fresh_local_junction_reduces_entry_speed_before_vision_sees_turn(self):
+    for code, expected in ((12, 25.), (13, 20.)):
+      self.policy.reset()
+      self.assertEqual(self.policy.update(self.sm, 100., code, 45., 10., 1.5, 8., 30., False), 30.)
+      self.assertEqual(self.policy.update(self.sm, 100., code, 45., 10., 1.5, 8., 30., True), expected)
+      self.policy.reset()
+      self.assertEqual(self.policy.update(self.sm, 100., code, 45., 10., 0., 8., 30., True), 0.)
+
   def test_approach_envelope_and_next_turn(self):
     path = Path(__file__).parents[2]/'kisapilot/nav_guidance.py'
     tree = ast.parse(path.read_text(encoding='utf8'))

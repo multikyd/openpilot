@@ -126,6 +126,31 @@ class TestStopApproach(unittest.TestCase):
       self.assertEqual(result, candidate)
       self.assertIsNone(helper.launch_request)
 
+  def test_close_launch_requires_fresh_same_track_and_clearance(self):
+    for veto in ('none', 'stop', 'braking', 'new_track', 'other_lead'):
+      with self.subTest(veto=veto):
+        helper = m.LeadTransition()
+        l = lead(dRel=2.4, vRel=.4, vLead=.4, aLeadK=.6)
+        radar = NS(leadOne=l, leadTwo=lead(present=False))
+        for frame in range(19):
+          t = frame * .05
+          l.dRel, l.vRel = 2.4 + .065*frame, .4 + .1*frame
+          l.vLead = l.vRel
+          if frame == 15:
+            if veto == 'braking':
+              l.aLeadK = -.5
+            if veto == 'new_track':
+              l.radarTrackId += 1
+            if veto == 'other_lead':
+              radar.leadTwo = lead(dRel=3.5, radarTrackId=l.radarTrackId+1)
+          result = helper.update(radar, 0., .25, t, t, enabled=True,
+                                 stopping=veto == 'stop', standstill=True, approach=False, gap=2.5)
+          if l.dRel < 3.2 or veto == 'stop' or (frame >= 15 and veto != 'none'):
+            self.assertEqual(result, .25)
+        if veto == 'none':
+          self.assertGreater(result, .25)
+          self.assertLess(l.dRel, 4.)
+
   def test_departure_response_and_handoff(self):
     for veto in ('normal', 'braking', 'closing', 'stop', 'track', 'stale', 'disabled', 'negative'):
       with self.subTest(veto=veto):

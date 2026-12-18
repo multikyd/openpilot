@@ -113,6 +113,9 @@ class TurnSpeed:
     target = turn_target(code, factor, lanes=self.lanes if fresh else 0, current=self.current if fresh else 0,
                          road_width=road_width if fresh else 0., lane_width=width, curvature=curvature,
                          gentle=gentle, road_limit=road_limit)
+    if fresh and 0. < distance and 0. < road_limit <= 30.:
+      # Reserve speed for the junction on a low-speed road even before curvature is visible.
+      target = min(target, 25. if code in (12, 16) else 20.)
     # Limit recovery when lane data flickers or the bend disappears from the preview.
     if self.last is not None and target > 0.:
       stamp, previous_code, previous_distance, previous_target = self.last

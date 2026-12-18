@@ -130,6 +130,7 @@ class LeadTransition:
     self.track = self.stamp = None
     self.distance = self.relative = self.still = self.opening = self.settled = 0.
     self.stopped_gap = None
+    self.rollout_origin = None
     self.launch_request = None
     self.trim = 0.
 
@@ -139,7 +140,7 @@ class LeadTransition:
         not all(math.isfinite(x) for x in (speed, candidate, stamp, now, gap, lead.dRel, lead.vRel,
                                            lead.vLead, lead.modelProb, lead.dPath, lead.aLeadK)) or
         not 0. <= now-stamp <= .2 or not -.05 <= speed <= 4. or not 1.8 <= gap <= 2.5 or
-        not 1.8 < lead.dRel <= 12. or lead.modelProb < .95 or abs(lead.dPath) > .7 or
+        not 1. <= lead.dRel <= 12. or lead.modelProb < .95 or abs(lead.dPath) > .7 or
         abs(lead.vLead-speed-lead.vRel) > .5 or
         (other.present and not StopApproach.same_lead(lead, other) and
          (not math.isfinite(other.dRel) or other.dRel < lead.dRel+5.))):
@@ -160,9 +161,14 @@ class LeadTransition:
       self.stopped_gap = lead.dRel
     if speed > .1 or (not standstill and self.opening < .2) or lead.dRel > 8. or lead.aLeadK < -.3:
       self.stopped_gap = None
-    # KYD: Confirm motion while the gap opens, but retain the 4 m actuation gate.
-    opening = (self.stopped_gap is not None and lead.vLead > .6 and lead.vRel > .5 and
-               lead.aLeadK >= 0. and lead.dRel >= self.stopped_gap+.25)
+    # A newly associated radar track has to establish its own starting range.
+    if not standstill or speed > .1 or lead.aLeadK < -.3 or lead.vRel < -.1:
+      self.rollout_origin = None
+    elif self.rollout_origin is None and lead.dRel <= 3.5 and 0. <= lead.vLead <= .75:
+      self.rollout_origin = lead.dRel
+    origin = self.stopped_gap if self.stopped_gap is not None else self.rollout_origin
+    opening = (origin is not None and lead.vLead > .6 and lead.vRel > .5 and
+               lead.aLeadK >= 0. and lead.dRel >= origin+.25)
     self.opening = self.opening+dt if opening else 0.
     previous_launch = self.launch_request
     self.launch_request = None
@@ -170,12 +176,15 @@ class LeadTransition:
       self.opening = self.trim = 0.
       return candidate
 
-    if self.stopped_gap is not None and self.opening >= .2 and lead.dRel >= 4. and candidate > 0.:
+    fast_opening = (opening and self.opening >= .35 and lead.vRel >= 1. and lead.aLeadK >= .5 and
+                    lead.dRel >= max(3.2, origin+.5))
+    regular_opening = self.stopped_gap is not None and self.opening >= .2 and lead.dRel >= 4.
+    if (fast_opening or regular_opening) and candidate > 0.:
       # KYD: Keep the queue profile for a creeping lead. Require measured
       # separation, opening speed and ongoing lead acceleration for extra response.
-      headroom = min(.40, .4*max(0., lead.vRel-1.5), .5*(lead.dRel-4.))
+      headroom = min(.40, .4*max(0., lead.vRel-1.5), .5*max(0., lead.dRel-4.))
       departure = max(0., min(1., (lead.vRel-1.)/1.2, (lead.aLeadK-.3)/1.2,
-                              (lead.dRel-self.stopped_gap-.25)/.6))
+                              (lead.dRel-origin-.25)/.6))
       ceiling = .45+headroom+.35*departure
       rate = .45+.8*departure
       self.trim = min(.20+.20*departure, self.trim+rate*min(dt, .075), max(0., ceiling-candidate))

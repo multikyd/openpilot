@@ -32,6 +32,23 @@ def drawing_class(state, ray, name="HudRenderer"):
 
 
 class LayoutTest(unittest.TestCase):
+  def test_external_maneuver_header_does_not_depend_on_map_geometry(self):
+    path = ROOT / 'mici/onroad/navigation.py'
+    tree = ast.parse(path.read_text(encoding='utf-8'))
+    panel = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'NavigationPanel')
+    render = next(node for node in panel.body if isinstance(node, ast.FunctionDef) and node.name == 'render_external')
+    rl = MagicMock(WHITE='white', Rectangle=NS)
+    rl.Rectangle = lambda x, y, width, height: NS(x=x, y=y, width=width, height=height)
+    label, arrow = MagicMock(), MagicMock()
+    scope = dict(rl=rl, gui_label=label, draw_maneuver=arrow, preview_points=lambda _: (),
+                 format_distance=lambda d, **kwargs: f'{d} m', FontWeight=NS(BOLD=0), TextAlignment=NS(CENTER=0))
+    exec(compile(ast.Module(body=[render], type_ignores=[]), str(path), 'exec'), scope)
+    nav = NS(xTurnInfo=2, xDistToTurn=12, naviSource='naver-map', naviPaths='', szTBTMainText='', szPosRoadName='',
+             nGoPosDist=0, nGoPosTime=0)
+    scope['render_external'](NS(_draw_road_name=MagicMock(), _muted=0), NS(x=0, y=0, width=156, height=400), nav)
+    self.assertEqual(arrow.call_args.args[1], 2)
+    self.assertEqual([call.args[1] for call in label.call_args_list], ['12 m'])
+
   def test_onroad_hud_texture_assets_exist(self):
     for filename in ("hud_renderer.py", "long_indicator.py"):
       source = ROOT / "mici/onroad" / filename

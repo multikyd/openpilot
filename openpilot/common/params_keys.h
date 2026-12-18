@@ -199,7 +199,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"KisaRebootRequest", {CLEAR_ON_MANAGER_START, STRING}},
     {"KisaSpeedTable", {PERSISTENT, BYTES}},
     {"KisaSSHLegacy", {PERSISTENT, BOOL, "1"}},
-    {"KisaStandstillDistance", {PERSISTENT, FLOAT, "3.3"}},
+    {"KisaStandstillDistance", {PERSISTENT, FLOAT, "2.5"}},
     {"KisaTurnDecel", {PERSISTENT, INT, "-1"}},
     {"LaneAssistButtonAction", {PERSISTENT, INT, "0"}},
     {"LaneCenterOffset", {PERSISTENT, FLOAT, "-0.03"}},

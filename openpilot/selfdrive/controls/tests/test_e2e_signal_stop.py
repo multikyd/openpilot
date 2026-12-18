@@ -6,7 +6,7 @@ import unittest
 import wave
 
 from openpilot.cereal import log
-from openpilot.selfdrive.controls.lib.e2e_signal_stop import SignalStopFeedback, signal_stop_cushion
+from openpilot.selfdrive.controls.lib.e2e_signal_stop import SignalLaunchAssist, SignalStopFeedback, signal_stop_cushion
 
 EventName = log.OnroadEvent.EventName
 
@@ -94,3 +94,29 @@ class TestSignalStop(unittest.TestCase):
     with wave.open(str(Path(__file__).parents[2] / 'assets/sounds/e2e_stop_ko.wav')) as w:
       self.assertEqual((w.getnchannels(), w.getsampwidth(), w.getframerate()), (1, 2, 48000))
       self.assertTrue(any(w.readframes(w.getnframes())))
+
+
+class TestSignalLaunch(unittest.TestCase):
+  def test_only_matching_live_green_eases_the_model_cap(self):
+    for source, movement, distance, state, stopped, model_stops, enabled in (
+      ('TMAP', 'straight', 22., 2, True, False, True),
+      ('MODEL', 'straight', 22., 2, True, False, True),
+      ('TMAP', 'left', 22., 2, True, False, True),
+      ('TMAP', 'straight', 31., 2, True, False, True),
+      ('TMAP', 'straight', 22., 1, True, False, True),
+      ('TMAP', 'straight', 22., 2, False, False, True),
+      ('TMAP', 'straight', 22., 2, True, True, True),
+      ('TMAP', 'straight', 22., 2, True, False, False),
+    ):
+      assist = SignalLaunchAssist()
+      light = NS(source='MODEL', movement='straight', distance=21., operatingMode='NORMAL', straightState=0)
+      assist.update(0., light, 0., -.05, enabled=True, signal_stop=stopped, should_stop=True)
+      light = NS(source=source, movement=movement, distance=distance, operatingMode='NORMAL', straightState=state)
+      for i in range(1, 21):
+        result = assist.update(i*.05, light, 0., .05, enabled=enabled, signal_stop=False, should_stop=model_stops)
+        if i <= 6:
+          self.assertEqual(result, .05)
+      expected = .55 if (source, movement, distance, state, stopped, model_stops, enabled) == (
+        'TMAP', 'straight', 22., 2, True, False, True) else .05
+      self.assertEqual(result, expected)
+      self.assertEqual(assist.update(2., light, 0., .05, enabled=True, signal_stop=False, should_stop=False), .05)
