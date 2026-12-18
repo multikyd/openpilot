@@ -1,14 +1,18 @@
 import math
 import time
+from typing import TYPE_CHECKING
 import numpy as np
 
 from opendbc.car.structs import car
 from openpilot.common.constants import CV
 
-from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.kisapilot.section_preview import EXTRA_KPH, lead_blocks_section_target
 from opendbc.car import structs
+
+if TYPE_CHECKING:
+  from openpilot.common.params import Params
+
 GearShifter = structs.CarState.GearShifter
 
 # WARNING: this value was determined based on the model's training distribution,
@@ -34,7 +38,7 @@ CRUISE_INTERVAL_SIGN = {
 
 
 class VCruiseHelper:
-  def __init__(self, CP, *, kyd_params: Params | None = None):
+  def __init__(self, CP, *, kyd_params: "Params | None" = None):
     self.CP = CP
     self.v_cruise_kph = V_CRUISE_UNSET
     self.v_cruise_cluster_kph = V_CRUISE_UNSET
@@ -151,6 +155,9 @@ class VCruiseHelper:
     self._metric_buttons = True
     self._held_switch = ButtonType.unknown
     self._gap_deadline = None
+    self._gap_second_pressed = False
+    self._gap_lfa_only = False
+    self._lfa_e2e = False
     self._e2e_requested = False
     self._e2e_always = False
     self._switch_ticks = 0
@@ -188,6 +195,7 @@ class VCruiseHelper:
     always = bool(params.get("E2EAlwaysOn") and getattr(self.CP, "openpilotLongitudinalControl", False))
     if always != self._e2e_always:
       self._gap_deadline = None
+      self._gap_second_pressed = self._lfa_e2e = False
       self._e2e_always = self._e2e_requested = always
     self._resume_policy = params.get("AutoCruiseResumeMode") * speed_conversion
     self._lead_speed_ceiling_ratio = params.get("LeadSpeedIncreaseLimitPct") * 0.01
@@ -267,8 +275,9 @@ class VCruiseHelper:
     car_state.softHoldActive = self._brake_hold_stage
     car_state.activateCruise = self._resume_request
     car_state.latEnabled = self._steering_assist_requested
-    car_state.e2eRequested = self._e2e_requested
-    car_state.e2eMode = self._e2e_mode if self._e2e_requested else 0
+    lateral_only = self._lfa_e2e and car_state.latEnabled
+    car_state.e2eRequested = self._e2e_requested or lateral_only
+    car_state.e2eMode = 1 if lateral_only else (self._e2e_mode if self._e2e_requested else 0)
     car_state.useLaneLineSpeed = self._selected_lane_minimum
     car_state.kisaCruise = int(self._traffic_speed_assist)
     car_state.cruiseGap = self._following_bars if plan.enableSpeedTF >= 0 else int(plan.personality + 1)
@@ -384,19 +393,39 @@ class VCruiseHelper:
     button_speed, button, held = self._read_kyd_switch(car_state.buttonEvents, target)
     # Resolve short GAP releases before navigation commands. A double tap must
     # never briefly change following distance. Long holds keep their profile action.
-    if not self._e2e_always and getattr(self.CP, "openpilotLongitudinalControl", False):
+    lfa_only = self._steering_assist_requested and not control.enabled
+    if not lfa_only:
+      self._lfa_e2e = False
+    can_toggle = lfa_only or getattr(self.CP, "openpilotLongitudinalControl", False)
+    if self._gap_deadline is not None and self._gap_lfa_only != lfa_only:
+      self._cycle_gap()
+      self._gap_deadline = None
+      self._gap_second_pressed = False
+    if not self._e2e_always and can_toggle:
       now = time.monotonic()
       gap_tap = button == ButtonType.gapAdjustCruise and not held
-      if self._gap_deadline is not None and (now > self._gap_deadline or
+      # Measure release-to-press, but commit only on a short second release.
+      if (self._gap_deadline is not None and now <= self._gap_deadline and
+          self._held_switch == ButtonType.gapAdjustCruise and self._switch_ticks == 1):
+        self._gap_second_pressed = True
+      if self._gap_deadline is not None and ((now > self._gap_deadline and not self._gap_second_pressed) or
           (button != ButtonType.unknown and not gap_tap)):
         self._cycle_gap()
         self._gap_deadline = None
+        self._gap_second_pressed = False
       if gap_tap:
         if self._gap_deadline is None:
           self._gap_deadline = now + .2
+          self._gap_lfa_only = lfa_only
         else:
           self._gap_deadline = None
-          self._e2e_requested = not self._e2e_requested
+          self._gap_second_pressed = False
+          if lfa_only:
+            # A selection made in LFA must not arm longitudinal E2E on a future SET.
+            self._lfa_e2e = not (self._lfa_e2e or (self._e2e_requested and self._e2e_mode in (1, 3)))
+            self._e2e_requested = False
+          else:
+            self._e2e_requested = not self._e2e_requested
         button = ButtonType.unknown
 
     manual_res = self._metric_buttons and button == ButtonType.accelCruise and not held
@@ -424,6 +453,8 @@ class VCruiseHelper:
           self._paddle_slowdown = True
     elif self._paddle_slowdown and not control.enabled:
       self._queue_cruise_request(1)
+    if not self._steering_assist_requested:
+      self._lfa_e2e = False
     return target
 
   def _handle_kyd_tap(self, car_state, control, button, target, button_speed, manual_res):

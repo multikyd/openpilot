@@ -343,6 +343,18 @@ class TestE2E(unittest.TestCase):
     self.action.e2eLateral = False
     exec(code, env)
     self.assertEqual(controls.e2e_mode, 2)
+    self.cs.gasPressed = True
+    self.cs.e2eMode = 1
+    self.sm['carControl'].longActive = False
+    for enabled, brake, expected in ((False, False, 1), (True, False, 0), (False, True, 0), (False, False, 1)):
+      self.sm['carControl'].enabled = enabled
+      self.cs.brakePressed = brake
+      exec(model_code, env)
+      self.action.e2eLateral = env['e2e_lateral']
+      self.tick()
+      self.assertFalse(self.planner.e2e_long_active)
+      exec(code, env)
+      self.assertEqual(controls.e2e_mode, expected)
     env['mode_now'] += .3
     exec(code, env)
     self.assertFalse(controls.e2e_active)

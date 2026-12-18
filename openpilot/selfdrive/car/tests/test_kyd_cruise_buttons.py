@@ -41,6 +41,51 @@ class TestKydCruiseButtons(unittest.TestCase):
       self.assertEqual(self.helper._e2e_requested, expected)
       self.assertEqual(self.params['LongitudinalPersonality'], 2)
 
+  def test_lfa_gap_replay_does_not_arm_longitudinal(self):
+    self.configure_gap()
+    self.control.enabled = False
+    self.cs.gasPressed = True
+    self.tick(80, True, ButtonType.lfaButton)
+    self.tick(80, False, ButtonType.lfaButton)
+    for first, second, release, expected in ((88.306, 88.404, 88.527, 1), (92.164, 92.247, 92.383, 0),
+                                             (94.328, 94.405, 94.543, 1)):
+      self.gap_tap(first)
+      self.clock.return_value = second
+      self.tick(80, True, ButtonType.gapAdjustCruise)
+      self.clock.return_value = first+.21
+      self.tick(80)
+      self.clock.return_value = release
+      self.tick(80, False, ButtonType.gapAdjustCruise)
+      self.helper.publish_kyd_state(self.cs, NS(enableSpeedTF=1))
+      self.assertTrue(self.cs.latEnabled)
+      self.assertEqual(self.cs.e2eMode, expected)
+      self.assertEqual(self.cs.e2eRequested, bool(expected))
+      self.assertEqual(self.params['LongitudinalPersonality'], 2)
+      self.assertEqual(self.cs.activateCruise, 0)
+    self.control.enabled = True
+    self.tick(80)
+    self.helper.publish_kyd_state(self.cs, NS(enableSpeedTF=1))
+    self.assertEqual(self.cs.e2eMode, 0)
+
+  def test_lfa_without_long_support_and_second_hold(self):
+    self.configure_gap()
+    self.control.enabled = self.helper.CP.openpilotLongitudinalControl = False
+    self.helper._steering_assist_requested = True
+    self.gap_tap(1.)
+    self.gap_tap(1.1)
+    self.helper.publish_kyd_state(self.cs, NS(enableSpeedTF=1))
+    self.assertEqual(self.cs.e2eMode, 1)
+    self.gap_tap(2.)
+    self.clock.return_value = 2.1
+    self.tick(80, True, ButtonType.gapAdjustCruise)
+    for i in range(80):
+      self.clock.return_value += .01
+      self.tick(80)
+    self.tick(80, False, ButtonType.gapAdjustCruise)
+    self.assertTrue(self.helper._lfa_e2e)
+    self.assertEqual(self.params['DrivingProfile'], 2)
+    self.assertEqual(self.params['LongitudinalPersonality'], 1)
+
   def test_gap_double_preserves_all_four_levels(self):
     self.configure_gap()
     for gap in range(4):

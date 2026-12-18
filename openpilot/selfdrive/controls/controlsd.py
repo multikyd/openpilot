@@ -216,7 +216,8 @@ class Controls:
              all(0. <= mode_now-self.sm.logMonoTime[name]*1e-9 <= .2
                  for name in ('carState', 'radarState', 'modelV2'))),
       enabled=(CC.latActive and model_v2.meta.laneChangeState == LaneChangeState.off))
-    ready = (CS.e2eRequested and CS.canValid and not (CS.gasPressed or CS.brakePressed) and
+    ready = (CS.e2eRequested and CS.canValid and not CS.brakePressed and
+             (not CS.gasPressed or (not CC.enabled and not CC.longActive)) and
              self.sm.all_checks(['carState', 'modelV2']) and
              all(0. <= mode_now-self.sm.logMonoTime[k]*1e-9 <= .2 for k in ('carState', 'modelV2')))
     e2e_long = (ready and CS.e2eMode in (2, 3) and CC.longActive and long_plan.e2eLongActive and

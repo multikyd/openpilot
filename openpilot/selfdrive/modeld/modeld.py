@@ -441,7 +441,8 @@ def main(demo=False):
     cs = sm['carState']
     e2e_lateral = bool(cs.e2eRequested and cs.e2eMode in (1, 3) and cs.canValid and cs.latEnabled and
                        sm['carControl'].latActive and
-                       not (cs.gasPressed or cs.brakePressed or cs.steerFaultTemporary or cs.steerFaultPermanent) and
+                       (not cs.gasPressed or (not sm['carControl'].enabled and not sm['carControl'].longActive)) and
+                       not (cs.brakePressed or cs.steerFaultTemporary or cs.steerFaultPermanent) and
                        sm.all_checks(['carControl', 'carState', 'lateralDelay']))
     if e2e_lateral:
       lat_delay = sm['lateralDelay'].lateralDelay
