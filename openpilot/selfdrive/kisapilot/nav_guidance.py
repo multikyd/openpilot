@@ -13,7 +13,7 @@ from openpilot.common.hardware import PC
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.kisapilot.bump_approach import BumpApproach
-from openpilot.selfdrive.kisapilot.bump_learning import BumpMemory, BumpPassage
+from openpilot.selfdrive.kisapilot.bump_learning import BumpMemory, BumpPassage, MIN_LEARNED_SPEED, MAX_LEARNED_SPEED
 from openpilot.selfdrive.kisapilot.manual_stop_line import ManualStopLineMemory
 from openpilot.selfdrive.kisapilot.nav_clock import sync_navigation_clock
 from openpilot.selfdrive.kisapilot.nav_source import fresh_section_average, section_target
@@ -166,7 +166,8 @@ class NavigationGuidance:
     self.debugText = ""
 
   def update_params(self):
-    self.autoNaviSpeedBumpSpeed = float(self.params.get("BumpTargetKph"))
+    bump_speed = float(self.params.get("BumpTargetKph"))
+    self.autoNaviSpeedBumpSpeed = max(MIN_LEARNED_SPEED, min(MAX_LEARNED_SPEED, bump_speed)) if bump_speed > 0 else 0.
     self.autoNaviSpeedBumpTime = float(self.params.get("BumpArrivalMarginSec"))
     self.bump_response_time = min(1.5, max(.8, float(self.params.get("LongitudinalDelaySec")) + .5))
     self.autoNaviSpeedCtrlEnd = float(self.params.get("EnforcementArrivalMarginSec"))

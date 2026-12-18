@@ -8,7 +8,8 @@ SPEED_LEARNING_PASSES = 2
 SMOOTH_PEAK = 1.5  # m/s^2, gravity-projected, high-pass acceleration
 ROUGH_PEAK = 3.0
 UNKNOWN_PEAK = 3.5
-MAX_LEARNED_SPEED = 40  # km/h; only repeated eligible smooth passes raise a target
+MIN_LEARNED_SPEED = 15
+MAX_LEARNED_SPEED = 45  # km/h; only repeated eligible smooth passes raise a target
 
 
 def offset(lat, lon, heading, meters):
@@ -39,7 +40,7 @@ class BumpMemory:
             continue
           clean = dict(r)
           clean.update(zip(('lat', 'lon', 'heading', 'target'), vals))
-          clean['target'] = max(10, min(MAX_LEARNED_SPEED, clean['target']))
+          clean['target'] = max(MIN_LEARNED_SPEED, min(MAX_LEARNED_SPEED, clean['target']))
           clean['passes'] = max(0, int(r.get('passes', 0)))
           clean['smooth'] = max(0, min(SPEED_LEARNING_PASSES - 1, int(r.get('smooth', 0))))
           clean['confirmed'] = bool(r.get('confirmed', False))
@@ -52,7 +53,7 @@ class BumpMemory:
           cap = float(r.get('manual_cap', 50))
           if not math.isfinite(cap):
             continue
-          clean['manual_cap'] = max(10, min(50, cap))
+          clean['manual_cap'] = max(MIN_LEARNED_SPEED, min(50, cap))
           self.records.append(clean)
         except (KeyError, TypeError, ValueError, OverflowError):
           continue
@@ -148,7 +149,7 @@ class BumpMemory:
   def _record(self, lat, lon, heading, known):
     r = self._find(lat, lon, heading)
     if r is None:
-      r = dict(lat=lat, lon=lon, heading=heading, target=self.base, confirmed=known,
+      r = dict(lat=lat, lon=lon, heading=heading, target=max(MIN_LEARNED_SPEED, min(MAX_LEARNED_SPEED, self.base)), confirmed=known,
                passes=0, smooth=0, manual_cap=50, impact_learned=not known, physical_passes=0, clear_passes=0)
       self.records.append(r)
       if len(self.records) > MAX_RECORDS:
@@ -275,7 +276,7 @@ class BumpMemory:
     if brake_override or not smooth:
       record.pop('override_passes', None)
     if lowered_by_brake:
-      record['manual_cap'] = min(record['manual_cap'], max(10, round(speed)))
+      record['manual_cap'] = min(record['manual_cap'], max(MIN_LEARNED_SPEED, round(speed)))
       record['target'] = min(old, record['manual_cap'])
       record['smooth'] = 0
     # A sustained hard impact reduces the target even after a driver's slowdown.
@@ -286,7 +287,7 @@ class BumpMemory:
       baseline = min(old - 5, math.floor((speed - 5)/5)*5) if physical else round(min(old, speed)) - 5
       if physical and lowered_by_brake:
         baseline = min(baseline, record['target'] - 5)
-      record['target'] = max(10, min(record['target'], baseline - (2 if sharp else 0)))
+      record['target'] = max(MIN_LEARNED_SPEED, min(record['target'], baseline - (2 if sharp else 0)))
       record['smooth'] = 0
       self._notify(now, f"큰 충격 · 다음 {record['target']:.0f}")
     elif lowered_by_brake:
@@ -469,7 +470,7 @@ class BumpPassage:
   def update(self, now, speed, distance, position, samples, sensor_last, enabled=True, pitch=None, map_distance=None):
     self.event = None
     self.release_event = None
-    valid = (enabled and math.isfinite(now) and math.isfinite(speed) and 8. <= speed <= 40. and
+    valid = (enabled and math.isfinite(now) and math.isfinite(speed) and 8. <= speed <= MAX_LEARNED_SPEED and
              position is not None and 0 <= now-position[0] <= 1. and
              sensor_last is not None and 0 <= now-sensor_last < .2)
     dt = now-self.last_time if self.last_time is not None else .1

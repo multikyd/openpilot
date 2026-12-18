@@ -56,7 +56,27 @@ class TestLocalBumpEligibility(unittest.TestCase):
     for i in range(6):m.finish_pass(r,0.,0,5,30.,False,True,200.+i*100.)
     self.assertEqual(r['target'],30)
 
-  def test_legacy_target_above_40_is_bounded(self):
+  def test_legacy_target_above_45_is_bounded(self):
     m=self.make();m.records[0]['target']=50.
     restored=BumpMemory(m.export())
-    self.assertEqual(restored.records[0]['target'],40.)
+    self.assertEqual(restored.records[0]['target'],45.)
+
+
+class TestBumpTargetRange(unittest.TestCase):
+  def test_impact_brake_and_reload_floor(self):
+    m = BumpMemory()
+    r = m._record(37., 127., 0., True)
+    m.finish_pass(r, 4., 3, 100, 11., True, False, 100., brake_override=True)
+    self.assertEqual((r['target'], r['manual_cap']), (15, 15))
+    r.update(target=10, manual_cap=10)
+    restored = BumpMemory(m.export()).records[0]
+    self.assertEqual((restored['target'], restored['manual_cap']), (15, 15))
+
+  def test_smooth_passes_respect_configured_increase_and_absolute_limit(self):
+    for increase, expected in ((0, 30), (10, 40), (15, 45)):
+      m = BumpMemory()
+      m.raise_limit = increase
+      r = m._record(37., 127., 0., True)
+      for i in range(10):
+        m.finish_pass(r, 1., 0, 100, r['target'], False, True, 100.*i, front=dict(sharp=False, smooth=True))
+      self.assertEqual(r['target'], expected)
