@@ -15,6 +15,28 @@ def lead(**kw):
 
 
 class TestStopApproach(unittest.TestCase):
+  def test_stationary_to_rolling_estimate_keeps_braking_continuous(self):
+    helper = m.LeadTransition()
+    car = lead(dRel=9., vLead=-.12, vRel=-2.02, aLeadK=0.)
+    radar = NS(leadOne=car, leadTwo=car)
+
+    def tick(frame):
+      car.dRel -= .1
+      car.vRel = car.vLead - 1.9
+      return helper.update(radar, 1.9, -1.1, frame*.05, frame*.05, enabled=True,
+                           stopping=False, standstill=False, approach=True, gap=2.5)
+
+    for i in range(14):
+      tick(i)
+    car.vLead = -.06
+    for i in range(14, 19):
+      tick(i)
+    for i in range(19, 24):
+      self.assertAlmostEqual(tick(i), -.7)
+    self.assertGreaterEqual(helper.slow_approach, .3)
+    car.radarTrackId += 1
+    self.assertEqual(tick(24), -1.1)
+
   def test_rolling_queue_eases_only_excess_model_braking_before_stop(self):
     helper = m.LeadTransition()
     car = lead(dRel=8., vLead=.8, vRel=-.8, aLeadK=-.2, dPath=-.75)

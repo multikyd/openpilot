@@ -160,7 +160,7 @@ class LeadTransition:
     slow = (approach and gap == 2.5 and not standstill and not stopping and .3 < speed <= 3. and
             -.1 <= lead.vLead <= 1.2 and lead.aLeadK > -.8 and lead.vRel < -.15)
     self.slow_approach = self.slow_approach+dt if slow else 0.
-    if not slow or not -1.5 < candidate < -.08:
+    if not approach or stopping or standstill or not .3 < speed <= 3. or lead.vRel >= -.15:
       self.approach_trim = 0.
     self.settled = self.settled+dt if stationary else 0.
     self.still = self.still+dt if stationary and standstill and speed < .1 else 0.
@@ -208,6 +208,7 @@ class LeadTransition:
         self.launch_request = candidate+self.trim
       return candidate+self.trim
 
+    self.trim = 0.
     if self.slow_approach >= .3 and -1.5 < candidate < -.08 and 3. < lead.dRel <= 10.:
       # Blend toward the closing speed while the lead rolls. Retain enough room
       # to stop behind a stationary obstacle at moderate braking.
@@ -218,20 +219,25 @@ class LeadTransition:
         return candidate
       effective = max(-lead.vRel, speed - .5*max(0., lead.vLead))
       required = effective**2 / (2.*room)
-      self.approach_trim = min(.4, self.approach_trim+.6*dt, max(0., -candidate-max(.08, required)))
-      return candidate+self.approach_trim
-
-    if (approach and not standstill and self.settled >= .3 and .3 < speed <= 3. and
-        -2. < candidate < -.35 and lead.vRel < -.15 and lead.dRel <= 10.):
+      braking = max(.08, required)
+    elif (approach and not standstill and self.settled >= .3 and .3 < speed <= 3. and
+          -2. < candidate < -.35 and lead.vRel < -.15 and lead.dRel <= 10.):
       # Account for closing speed and actuator travel before tapering excess braking.
       closing = max(speed, -lead.vRel)
       room = lead.dRel-gap-.35*closing
       required = closing**2/(2.*max(room, .01))
-      if room > 0. and required < 1.5:
-        self.trim = min(.4, self.trim+.6*dt, max(0., -candidate-max(.35, 1.15*required)))
-        return candidate+self.trim
-    self.trim = 0.
-    return candidate
+      if room <= 0. or required >= 1.5:
+        self.approach_trim = 0.
+        return candidate
+      braking = max(.35, 1.15*required)
+    else:
+      self.approach_trim = 0.
+      return candidate
+
+    # Both approaches follow the same radar track. Carry the ramp across the
+    # transition, clipping it immediately to the current braking requirement.
+    self.approach_trim = min(.4, self.approach_trim+.6*dt, max(0., -candidate-braking))
+    return candidate+self.approach_trim
 
 
 class TerminalStopRelease:
