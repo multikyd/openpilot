@@ -8,6 +8,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import MagicMock
 from openpilot.selfdrive.kisapilot.bump_approach import BumpApproach
+from openpilot.selfdrive.kisapilot.nav_source import section_target
 
 ROOT=Path(__file__).parents[2]
 PATH=ROOT/'kisapilot/nav_guidance.py'
@@ -17,7 +18,7 @@ UPDATE=next(n for n in SERV.body if isinstance(n,ast.FunctionDef) and n.name=='u
 METHODS={'_update_sdi','_live_plus_bump','_plus_bump_speed','_ui_bump_notice','calculate_current_speed','calculate_bump_speed'}
 body=[n for n in SERV.body if isinstance(n,ast.FunctionDef) and n.name in METHODS]
 cls=ast.ClassDef(name='RealMethods',bases=[],keywords=[],body=body,decorator_list=[]);ast.fix_missing_locations(cls)
-ENV={'math':math,'BumpApproach':BumpApproach};exec(compile(ast.Module(body=[cls],type_ignores=[]),str(PATH),'exec'),ENV)
+ENV={'math':math,'section_target':section_target,'BumpApproach':BumpApproach};exec(compile(ast.Module(body=[cls],type_ignores=[]),str(PATH),'exec'),ENV)
 
 
 def instance():

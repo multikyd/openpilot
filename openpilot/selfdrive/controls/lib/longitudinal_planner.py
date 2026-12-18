@@ -587,25 +587,31 @@ class LongitudinalPlanner:
                         braking_limit, action_t, output_a_target, output_v_target_now):
     # KYD: keep acceleration, target speed, and jerk in sync during bump entry.
     bump_active = nav.desiredSource == 'bump'
+    sources = log.LongitudinalPlan.LongitudinalPlanSource
+    following = self.mpc.source in (sources.lead0, sources.lead1)
+    lead_present = sm['radarState'].leadOne.present or sm['radarState'].leadTwo.present
     before_bump_entry = output_a_target
     distance = nav.bumpControlDistance
     target = nav.bumpControlTarget * CV.KPH_TO_MS
-    observation_age = now - sm.logMonoTime['kisaNavigation'] * 1e-9
+    # Navigation can arrive after the latest sensor stamp but before planning.
+    # Check freshness at consumption, project distance only to the sensor time.
+    nav_time = sm.logMonoTime['kisaNavigation'] * 1e-9
+    observation_age = time.monotonic() - nav_time
     if 0. <= observation_age <= .3:
-      distance -= cs.vEgo * observation_age
+      distance -= cs.vEgo * max(0., now - nav_time)
     output_a_target = self.bump_brake_entry.update(
       now, distance, target,
       cs.vEgo, output_a_target, self.output_a_target, cs.aEgo,
       active=bump_active,
       enabled=(self.CP.openpilotLongitudinalControl and self.mpc.mode == 'acc' and
-               self.mpc.source == log.LongitudinalPlan.LongitudinalPlanSource.cruise and not reset_state and not force_slow_decel and
+               (self.mpc.source == sources.cruise or following) and not reset_state and not force_slow_decel and
                not self.output_should_stop and not self.fcw and fresh and
                not (cs.gasPressed or cs.brakePressed) and
-               not (sm['radarState'].leadOne.present or sm['radarState'].leadTwo.present) and
                sm.all_checks(['carState', 'radarState', 'modelV2', 'kisaNavigation', 'carControl']) and
                sm['carControl'].longActive and 0. <= observation_age <= .3 and
                nav.bumpControlTarget <= nav.bumpSpeedCap),
-      max_decel=-braking_limit, response_delay=max(.15, min(action_t, 1.)))
+      brake_only=following or lead_present, max_decel=-braking_limit,
+      response_delay=max(.15, min(max(action_t, self.CP.longitudinalActuatorDelay), 1.)))
     output_j_target = self.j_desired_trajectory[0]
     if output_a_target > before_bump_entry+1e-6:
       # Keep the PID speed reference consistent with the softened acceleration.

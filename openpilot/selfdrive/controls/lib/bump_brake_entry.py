@@ -14,7 +14,7 @@ class BumpBrakeEntry:
     self.last_time = self.last_distance = None
 
   def update(self, now, distance, target, speed, desired, previous, measured, *, active, enabled,
-             max_decel=2., response_delay=0.):
+             max_decel=2., response_delay=0., brake_only=False):
     if not active:
       self.reset()
       return desired
@@ -34,6 +34,10 @@ class BumpBrakeEntry:
       self.output = min(previous, measured)
     if not enabled or distance <= 0. or target <= 0.:
       self.done = self.blocked = True
+    # Once a lead is seen, never resume brake softening on this approach,
+    # even if the radar track flickers. Distance compensation remains active.
+    if brake_only:
+      self.done = True
     if self.blocked or speed <= target+.3:
       return desired
 
@@ -42,13 +46,21 @@ class BumpBrakeEntry:
     if response_delay > 0. and max_decel > 0.:
       projected_speed = max(0., speed + measured * response_delay)
       delay_distance = .5 * (speed + projected_speed) * response_delay
-      room = max(1., distance - delay_distance - 2.)
+      # Aim to finish a few metres ahead of the reported bump, not at its centre.
+      room = max(1., distance - delay_distance - 4.)
       required = (target**2 - projected_speed**2) / (2. * room)
+      # Reserve the velocity lost to ramping up the extra braking, rather
+      # than demanding an instantaneous step when little road remains.
+      ramp = max(0., previous - max(required, -min(2., max_decel))) / self.JERK
+      if required < 0. and ramp > 0.:
+        required = (target**2 - projected_speed**2) / (2. * max(1., room - projected_speed * ramp * .5))
       if required < min(-.15, desired):
         # KYD: Add the missing deceleration progressively as the crossing approaches.
         # Keep the existing early response to a late report that already needs firm braking.
         seconds_left = room / max(projected_speed, 1.)
-        proximity = min(1., max(0., (3. - seconds_left) / 2.))
+        # Wait until the final approach unless the required deceleration
+        # already needs the available jerk / brake reserve.
+        proximity = min(1., max(0., 2.25 - seconds_left))
         urgency = min(1., max(0., (-required - 1.2) / .4))
         weight = max(proximity, urgency)
         if weight > 0.:

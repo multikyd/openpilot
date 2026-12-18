@@ -1,5 +1,6 @@
 import ast
 from pathlib import Path
+from types import SimpleNamespace as NS
 import unittest
 from openpilot.selfdrive.controls.lib.bump_brake_entry import BumpBrakeEntry
 
@@ -128,7 +129,64 @@ class TestBumpBrakeEntry(unittest.TestCase):
     self.assertLess(text.index('self._apply_bump_entry('), text.index('self.lead_gap_reserve.update('))
     self.assertLess(text.index('self._apply_bump_entry('), text.index('self.normal_stop_gap.update('))
     entry = next(n for n in planner.body if isinstance(n, ast.FunctionDef) and n.name == '_apply_bump_entry')
-    self.assertIn('self.mpc.source == log.LongitudinalPlan.LongitudinalPlanSource.cruise', ast.unparse(entry))
+    sources = NS(cruise=0, lead0=1, lead1=2, e2e=4)
+    scope = dict(log=NS(LongitudinalPlan=NS(LongitudinalPlanSource=sources)), CV=NS(KPH_TO_MS=1/3.6),
+                 time=NS(monotonic=lambda: 100.02), cloudlog=NS(event=lambda *a, **kw: None))
+    exec(compile(ast.Module(body=[entry], type_ignores=[]), str(p), 'exec'), scope)
+    cs = NS(gasPressed=False, brakePressed=False, vEgo=10., aEgo=0.)
+    nav = NS(desiredSource='bump', bumpControlTarget=30., bumpSpeedCap=30., bumpControlDistance=18.)
+
+    class Messages(dict):
+      def all_checks(self, keys):
+        return True
+
+    for source, lead1, lead2 in ((0, True, False), (0, False, True), (1, False, False), (2, True, True)):
+      sm = Messages(radarState=NS(leadOne=NS(present=lead1), leadTwo=NS(present=lead2)), carControl=NS(longActive=True))
+
+      def run(request, stamp=100.008, fcw=False, stop=False):
+        sm.logMonoTime = {'kisaNavigation': int(stamp*1e9)}
+        obj = NS(CP=NS(openpilotLongitudinalControl=True, longitudinalActuatorDelay=.5),
+                 mpc=NS(mode='acc', source=source), output_should_stop=stop, fcw=fcw,
+                 bump_brake_entry=BumpBrakeEntry(), output_a_target=0., dt=.05,
+                 j_desired_trajectory=[0.], _bump_entry_limited=False)
+        return scope[entry.name](obj, sm, 100., True, cs, nav, False, False, -2., .2, request, cs.vEgo)[0]
+
+      with self.subTest(source=source, lead1=lead1, lead2=lead2):
+        self.assertAlmostEqual(run(0.), -.075)
+        self.assertEqual(run(-2.6), -2.6)
+        self.assertEqual(run(0., stamp=99.6), 0.)
+        self.assertEqual(run(0., stamp=100.1), 0.)
+        self.assertEqual(run(0., fcw=True), 0.)
+        self.assertEqual(run(0., stop=True), 0.)
+        nav.bumpControlDistance = 80.
+        self.assertEqual(run(-1.5), -1.5)
+        self.assertEqual(run(0.), 0.)
+        nav.bumpControlDistance = 18.
+
+  def test_lead_dropout_does_not_resume_softening(self):
+    self.assertEqual(self.tick(brake_only=True), -2.)
+    self.assertEqual(self.tick(100.05, brake_only=False), -2.)
+    self.assertLess(self.tick(100.10, distance=18., speed=10., desired=0., response_delay=.5), 0.)
+
+  def test_late_approach_with_actuator_lag(self):
+    speed, distance, target = 38./3.6, 50., 30./3.6
+    queue = [0.] * 10
+    previous = 0.
+    for i in range(140):
+      measured = queue.pop(0)
+      command = self.h.update(100.+i*.05, distance, target, speed, 0., previous, measured,
+                              active=True, enabled=True, brake_only=True, response_delay=.5)
+      if distance > 35.:
+        self.assertEqual(command, 0.)
+      self.assertGreaterEqual(command, max(-2., previous-.075)-1e-9)
+      queue.append(command)
+      previous = command
+      distance -= speed*.05
+      speed += measured*.05
+      if distance <= 1.:
+        break
+    self.assertLessEqual(distance, 1.)
+    self.assertAlmostEqual(speed*3.6, 30., delta=1.)
 
 
 if __name__=='__main__':unittest.main()
