@@ -75,7 +75,7 @@ def get_lat_smooth_seconds_dynamic(model_output: dict[str, np.ndarray],
   return float(bounded_delay), uncertainty, additional_delay
 
 
-def launch_action_delay(sm, now, actuator_delay, paired_green):
+def launch_action_delay(sm, now, actuator_delay, paired_green, CP):
   # The configured actuator delay excludes the filter applied to the action head.
   # Never shift the plan samples used for stop detection or the MPC horizon.
   if not paired_green or not 0. <= actuator_delay <= .5:
@@ -88,6 +88,12 @@ def launch_action_delay(sm, now, actuator_delay, paired_green):
                                               cs.brakePressed or cs.steeringPressed or cs.leftBlinker or cs.rightBlinker)
       and sm.all_checks(services) and all(0 <= now-sm.logMonoTime[k]*1e-9 < .15 for k in services)
       and 0 <= now-plan.modelMonoTime*1e-9 < .15):
+    # On the IONIQ 5 PE the rolling delay setting can underestimate the
+    # standstill response. Use the vehicle calibration only for this action
+    # query, leaving stop sampling and the planner on the configured delay.
+    if (CP.carFingerprint == 'HYUNDAI_IONIQ_5_PE' and CP.openpilotLongitudinalControl and
+        actuator_delay < CP.longitudinalActuatorDelay <= .5):
+      actuator_delay = CP.longitudinalActuatorDelay
     return actuator_delay + LONG_SMOOTH_SECONDS
   return actuator_delay
 
@@ -519,7 +525,7 @@ def main(demo=False):
                   for buf in (buf_main, buf_extra)) if track_lamps else ()
     paired_green = signal_pair.update(views, signal_stride, signal_height, meta_main.timestamp_sof,
                                       meta_extra.timestamp_sof, track_lamps)
-    long_action_t = launch_action_delay(sm, time.monotonic(), long_delay, paired_green) + frame_delay + action_delay
+    long_action_t = launch_action_delay(sm, time.monotonic(), long_delay, paired_green, CP) + frame_delay + action_delay
     inputs: dict[str, np.ndarray] = {
       'desire_pulse': vec_desire,
       'traffic_convention': traffic_convention,

@@ -128,10 +128,18 @@ class TestE2E(unittest.TestCase):
     self.cs.standstill, self.cs.vEgo = True, 0.
     self.cs.cruiseState = NS(standstill=False)
     self.cs.leftBlinker = self.cs.rightBlinker = self.cs.softHoldActive = self.cs.steeringPressed = False
-    self.assertAlmostEqual(delay(self.sm, 10., .15, True), .45)
-    self.assertEqual(delay(self.sm, 10., .15, False), .15)
-    self.assertEqual(delay(self.sm, 10., .6, True), .6)
-    self.assertEqual(delay(self.sm, 10.2, .15, True), .15)
+    cp = NS(carFingerprint='HYUNDAI_IONIQ_5_PE', openpilotLongitudinalControl=True, longitudinalActuatorDelay=.5)
+    self.assertAlmostEqual(delay(self.sm, 10., .15, True, cp), .8)
+    self.assertAlmostEqual(delay(self.sm, 10., .5, True, cp), .8)
+    for field, value in (('carFingerprint', 'other'), ('openpilotLongitudinalControl', False),
+                         ('longitudinalActuatorDelay', .1), ('longitudinalActuatorDelay', .51),
+                         ('longitudinalActuatorDelay', float('nan'))):
+      with self.subTest(field=field, value=value):
+        other = NS(**{**vars(cp), field: value})
+        self.assertAlmostEqual(delay(self.sm, 10., .15, True, other), .45)
+    self.assertEqual(delay(self.sm, 10., .15, False, cp), .15)
+    self.assertEqual(delay(self.sm, 10., .6, True, cp), .6)
+    self.assertEqual(delay(self.sm, 10.2, .15, True, cp), .15)
     for obj, key, value in ((plan, 'shouldStop', True), (plan, 'fcw', True), (plan, 'allowThrottle', False),
                             (plan, 'compensateLaunchDelay', False), (plan, 'modelMonoTime', 9_700_000_000),
                             (self.cs, 'standstill', False), (self.cs, 'gasPressed', True), (self.cs, 'brakePressed', True),
@@ -139,7 +147,7 @@ class TestE2E(unittest.TestCase):
       with self.subTest(key=key):
         old = getattr(obj, key)
         setattr(obj, key, value)
-        self.assertEqual(delay(self.sm, 10., .15, True), .15)
+        self.assertEqual(delay(self.sm, 10., .15, True, cp), .15)
         setattr(obj, key, old)
 
   def test_confirmed_radar_stop_and_restart_respect_existing_caps(self):
