@@ -133,6 +133,11 @@ class SignalLaunchAssist:
           return candidate
       return accel
     self.recovering = False
+    # A smoothed positive command may outlive the underlying launch request.
+    # Drop the ramp and require a fresh sequence before assisting again.
+    if stationary and not (math.isfinite(current) and current > 0.):
+      self.assist_since = self.assist_base = self.move_since = None
+      return accel
     if self.assist_since is None:
       self.assist_since = now
     # Five 20 Hz predictions span 200 ms. Allow for publication jitter

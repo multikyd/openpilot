@@ -112,6 +112,7 @@ class LongitudinalPlanner:
     self.e2e_long_active = False
     self.signal_stop_feedback = SignalStopFeedback()
     self.signal_launch_assist = SignalLaunchAssist()
+    self.compensate_launch_delay = False
     self.auto_gap = E2EAutoGap()
     self.output_a_target = 0.0
     self.output_v_target_now = 0.0
@@ -556,20 +557,22 @@ class LongitudinalPlanner:
                  sm['modelV2'].velocity.x[11] >= .15 and sm['modelV2'].velocity.x[16] >= 1.5)
     model_accel = self.signal_launch_assist.update(
       model_stamp, light, cs.vEgo, model_accel, enabled=launch_ok, signal_stop=signal_stop, should_stop=should_stop or not live_path)
+    self.compensate_launch_delay = False
     if launch_ok and light.source in ('', 'MODEL', 'LEARN'):
       obs = sm['leadBrakeObservation'] if sm.valid.get('leadBrakeObservation', False) else None
       clear = (light.straightState == 0 and light.movement in ('', 'straight', 'observed') and
                driving_policy.desireState <= .1 and -.05 <= cs.vEgo < .45 and
                not (obs is not None and obs.braking and 0. <= now-obs.frameMonoTime*1e-9 <= .25) and
                all(not lead.present or (lead.dRel >= 20. and lead.vRel >= -.1) for lead in (radar.leadOne, radar.leadTwo)))
+      stationary = (cs.standstill and abs(cs.vEgo) < .05 and not cs.cruiseState.standstill and
+                    output_a_target > 0. and not self.auto_gap.level)
       model_accel = self.signal_launch_assist.model_update(
         model_stamp, sm['modelV2'], model_accel, enabled=clear,
         red_stop=signal_stop and cs.standstill and driving_policy.trafficState == TrafficState.red,
         green=(camera_green and driving_policy.trafficState == TrafficState.green and
                driving_policy.xState in (XState.e2eCruise, XState.lead)),
-        should_stop=should_stop,
-        stationary=(cs.standstill and abs(cs.vEgo) < .05 and not cs.cruiseState.standstill and
-                    output_a_target > 0. and not self.auto_gap.level))
+        should_stop=should_stop, stationary=stationary)
+      self.compensate_launch_delay = stationary and self.signal_launch_assist.move_since is not None
     else:
       self.signal_launch_assist.reset_model()
     if self.e2e_long_active:
@@ -688,6 +691,8 @@ class LongitudinalPlanner:
     longitudinalPlan.shouldStop = bool(self.output_should_stop)
     longitudinalPlan.allowBrake = True
     longitudinalPlan.allowThrottle = bool(self.allow_throttle and driving_policy.signal_follow.strength < 0.999)
+    longitudinalPlan.compensateLaunchDelay = bool(self.compensate_launch_delay and not self.output_should_stop and
+                                                  longitudinalPlan.allowThrottle and not self.fcw)
     longitudinalPlan.signalCoastActive = bool(
       self.mpc.mode == 'acc' and driving_policy.signal_follow.strength > 0 and
       driving_policy.signal_follow.reason.startswith('active') and self.output_a_target <= 0.05)

@@ -74,6 +74,24 @@ def get_lat_smooth_seconds_dynamic(model_output: dict[str, np.ndarray],
   bounded_delay = np.clip(base_lat_smooth_seconds + additional_delay, 0.0, 0.60)
   return float(bounded_delay), uncertainty, additional_delay
 
+
+def launch_action_delay(sm, now, actuator_delay, paired_green):
+  # The configured actuator delay excludes the filter applied to the action head.
+  # Never shift the plan samples used for stop detection or the MPC horizon.
+  if not paired_green or not 0. <= actuator_delay <= .5:
+    return actuator_delay
+  plan, cs = sm['longitudinalPlan'], sm['carState']
+  services = ['carState', 'carControl', 'longitudinalPlan']
+  if (plan.compensateLaunchDelay and plan.e2eLongActive and plan.allowThrottle and not (plan.shouldStop or plan.fcw)
+      and cs.standstill and abs(cs.vEgo) < .05 and cs.canValid and cs.e2eRequested and cs.e2eMode in (2, 3)
+      and sm['carControl'].longActive and not (cs.softHoldActive or cs.cruiseState.standstill or cs.gasPressed or
+                                              cs.brakePressed or cs.steeringPressed or cs.leftBlinker or cs.rightBlinker)
+      and sm.all_checks(services) and all(0 <= now-sm.logMonoTime[k]*1e-9 < .15 for k in services)
+      and 0 <= now-plan.modelMonoTime*1e-9 < .15):
+    return actuator_delay + LONG_SMOOTH_SECONDS
+  return actuator_delay
+
+
 def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
                           lat_action_t: float, long_action_t: float, v_ego: float, lat_smooth_seconds: float, vEgoStopping: float,
                           *, e2e_lateral: bool = False) -> log.ModelDataV2.Action:
@@ -348,7 +366,8 @@ def main(demo=False):
   # messaging
   pub_socks = ["modelV2", "drivingModelData", "cameraOdometry"] + (["chestnutGpuState"] if CHESTNUT else [])
   pm = PubMaster(pub_socks)
-  sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration", "driverMonitoringState", "carControl", "lateralDelay", "kisaNavigation", "radarState"])
+  sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration", "driverMonitoringState",
+                  "carControl", "lateralDelay", "kisaNavigation", "radarState", "longitudinalPlan"])
 
   publish_state = PublishState()
   params = Params()
@@ -495,7 +514,12 @@ def main(demo=False):
     frame_delay = DT_MDL # compensate for time passed since the frame was captured: current_time - timestamp_eof is 50ms on average
     action_delay = DT_MDL / 2 # middle of the interval between model output (current state) and next frame (expected state)
     lat_action_t = lat_delay + frame_delay + action_delay
-    long_action_t = long_delay + frame_delay + action_delay
+    track_lamps = signal_cameras and sm.valid['carState'] and cs.standstill and not vipc_dropped_frames
+    views = tuple(np.frombuffer(buf.data, np.uint8, count=model.frame_copy_size)
+                  for buf in (buf_main, buf_extra)) if track_lamps else ()
+    paired_green = signal_pair.update(views, signal_stride, signal_height, meta_main.timestamp_sof,
+                                      meta_extra.timestamp_sof, track_lamps)
+    long_action_t = launch_action_delay(sm, time.monotonic(), long_delay, paired_green) + frame_delay + action_delay
     inputs: dict[str, np.ndarray] = {
       'desire_pulse': vec_desire,
       'traffic_convention': traffic_convention,
@@ -545,9 +569,7 @@ def main(demo=False):
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
                      frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, extrinsics_calibration_seen)
       modelv2_send.modelV2.big = model.chestnut
-      modelv2_send.modelV2.pairedGreenTransition = signal_pair.update(
-        model.frames, signal_stride, signal_height, meta_main.timestamp_sof, meta_extra.timestamp_sof,
-        signal_cameras and sm.valid['carState'] and sm['carState'].standstill and not vipc_dropped_frames)
+      modelv2_send.modelV2.pairedGreenTransition = paired_green
 
       desire_state = modelv2_send.modelV2.meta.desireState
       l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]

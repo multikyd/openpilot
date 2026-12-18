@@ -70,8 +70,8 @@ class SignalPair:
   def update(self, frames, stride, y_height, narrow_ns, wide_ns, stationary):
     if (not stationary or min(narrow_ns, wide_ns) <= 0 or abs(narrow_ns-wide_ns) > 10_000_000 or
         (self.last is not None and not 0 < narrow_ns-self.last <= 85_000_000) or
-        stride < 1344 or y_height < 760 or frames.ndim != 2 or frames.shape[0] != 2 or
-        frames.shape[1] % stride or frames.shape[1] < stride*(y_height+380)):
+        stride < 1344 or y_height < 760 or len(frames) != 2 or
+        any(f.ndim != 1 or f.size % stride or f.size < stride*(y_height+380) for f in frames)):
       return self.reset()
     self.last = narrow_ns
     r, g = points(frames[0], stride, y_height, False)

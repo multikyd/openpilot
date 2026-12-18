@@ -58,7 +58,7 @@ class TestE2E(unittest.TestCase):
 
   def test_model_launch_without_signal_obeys_upstream_and_vetoes(self):
     self.cs.cruiseState = NS(standstill=False)
-    self.action.launchAcceleration = 0.
+    self.action.launchAcceleration = .04
     self.cs.vEgo = self.cs.steeringAngleDeg = 0.
     self.cs.standstill = True
     self.cs.leftBlinker = self.cs.rightBlinker = self.cs.steeringPressed = self.cs.softHoldActive = False
@@ -96,13 +96,51 @@ class TestE2E(unittest.TestCase):
         for _ in range(14):
           result = frame(False)
         self.assertAlmostEqual(result, .45)
+        self.assertTrue(self.planner.compensate_launch_delay)
+        self.action.launchAcceleration = 0.
+        self.assertAlmostEqual(frame(False), .04)
+        self.assertFalse(self.planner.compensate_launch_delay)
+        self.action.launchAcceleration = .04
+        for _ in range(4):
+          self.assertAlmostEqual(frame(False), .04)
+        for _ in range(8):
+          frame(False)
         self.assertAlmostEqual(frame(False, .12), .12)
         self.assertAlmostEqual(frame(False, -.3), -.3)
+        self.assertFalse(self.planner.compensate_launch_delay)
         previous = getattr(obj, key)
         setattr(obj, key, blocked)
         self.assertEqual(frame(False), .04)
+        self.assertFalse(self.planner.compensate_launch_delay)
         setattr(obj, key, previous)
         self.assertEqual(frame(False), .04)
+
+  def test_launch_horizon_is_local_to_a_fresh_stationary_release(self):
+    path = Path(__file__).parents[2] / 'modeld/modeld.py'
+    fn = next(n for n in ast.parse(path.read_text(encoding='utf8')).body
+              if isinstance(n, ast.FunctionDef) and n.name == 'launch_action_delay')
+    scope = dict(LONG_SMOOTH_SECONDS=.3)
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), 'exec'), scope)
+    delay = scope['launch_action_delay']
+    plan = self.sm['longitudinalPlan'] = log.LongitudinalPlan.new_message(
+      modelMonoTime=9_950_000_000, compensateLaunchDelay=True, e2eLongActive=True, allowThrottle=True)
+    self.sm.logMonoTime['longitudinalPlan'] = 9_970_000_000
+    self.cs.standstill, self.cs.vEgo = True, 0.
+    self.cs.cruiseState = NS(standstill=False)
+    self.cs.leftBlinker = self.cs.rightBlinker = self.cs.softHoldActive = self.cs.steeringPressed = False
+    self.assertAlmostEqual(delay(self.sm, 10., .15, True), .45)
+    self.assertEqual(delay(self.sm, 10., .15, False), .15)
+    self.assertEqual(delay(self.sm, 10., .6, True), .6)
+    self.assertEqual(delay(self.sm, 10.2, .15, True), .15)
+    for obj, key, value in ((plan, 'shouldStop', True), (plan, 'fcw', True), (plan, 'allowThrottle', False),
+                            (plan, 'compensateLaunchDelay', False), (plan, 'modelMonoTime', 9_700_000_000),
+                            (self.cs, 'standstill', False), (self.cs, 'gasPressed', True), (self.cs, 'brakePressed', True),
+                            (self.cs, 'rightBlinker', True), (self.sm['carControl'], 'longActive', False)):
+      with self.subTest(key=key):
+        old = getattr(obj, key)
+        setattr(obj, key, value)
+        self.assertEqual(delay(self.sm, 10., .15, True), .15)
+        setattr(obj, key, old)
 
   def test_confirmed_radar_stop_and_restart_respect_existing_caps(self):
     self.cs.vEgo = 2.5
