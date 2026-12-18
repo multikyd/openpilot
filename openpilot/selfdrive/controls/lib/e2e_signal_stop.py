@@ -70,6 +70,7 @@ class SignalLaunchAssist:
   def reset_model(self):
     self.red_since = self.armed_at = self.move_since = self.assist_since = self.model_last = None
     self.assist_base = None
+    self.stationary_launch = self.reconfirm = False
     self.move_samples = 0
     self.positive_samples = 0
     self.recovering = False
@@ -94,7 +95,7 @@ class SignalLaunchAssist:
       if now-self.red_since >= .8:
         self.armed_at = now
       self.move_since = self.assist_since = self.assist_base = None
-      self.recovering = False
+      self.recovering = self.stationary_launch = self.reconfirm = False
       return accel
     self.red_since = None
     if self.armed_at is None or now-self.armed_at > 4.:
@@ -104,11 +105,22 @@ class SignalLaunchAssist:
     moving = (green and not should_stop and not model.action.shouldStop and x[-1] >= 35. and
               v[11] >= .15 and v[16] >= 1.5 and v[-1] >= 5. and x[16] >= 1.)
     if not moving:
-      if self.recovering or self.assist_since is not None or (not green and now-self.armed_at > .7):
+      if self.recovering or self.reconfirm or self.assist_since is not None or (not green and now-self.armed_at > .7):
         self.reset_model()
       self.move_since = None
       return accel
-    if self.move_since is None:
+    # Hand a stationary launch back to normal control on motion or loss
+    # of eligibility. Never fall through to the rolling assist in that case.
+    if self.stationary_launch and not stationary:
+      self.reset_model()
+      return accel
+    self.stationary_launch |= stationary
+    # Keep the prediction horizon stable while the path remains valid.
+    # Loss of action agreement still cancels the acceleration ramp.
+    if self.reconfirm and (accel <= 0. or model.action.desiredAcceleration <= 0.):
+      self.reset_model()
+      return accel
+    if self.move_since is None or self.move_samples == 0:
       self.move_since = now
       self.move_samples = 0
       self.positive_samples = 0
@@ -136,7 +148,12 @@ class SignalLaunchAssist:
     # A smoothed positive command may outlive the underlying launch request.
     # Drop the ramp and require a fresh sequence before assisting again.
     if stationary and not (math.isfinite(current) and current > 0.):
-      self.assist_since = self.assist_base = self.move_since = None
+      if not math.isfinite(current):
+        self.reset_model()
+        return accel
+      self.reconfirm |= self.assist_base is not None
+      self.assist_since = self.assist_base = None
+      self.move_samples = 0
       return accel
     if self.assist_since is None:
       self.assist_since = now
@@ -144,6 +161,7 @@ class SignalLaunchAssist:
     # without letting a delayed message stand in for missing observations.
     if not confirmed:
       return accel
+    self.reconfirm = False
     # Start at the positive request on the first eligible sample. A ramp
     # from zero would spend extra frames catching up to the existing cap.
     if self.assist_base is None:

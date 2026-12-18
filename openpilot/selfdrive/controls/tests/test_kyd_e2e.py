@@ -99,7 +99,7 @@ class TestE2E(unittest.TestCase):
         self.assertTrue(self.planner.compensate_launch_delay)
         self.action.launchAcceleration = 0.
         self.assertAlmostEqual(frame(False), .04)
-        self.assertFalse(self.planner.compensate_launch_delay)
+        self.assertTrue(self.planner.compensate_launch_delay)
         self.action.launchAcceleration = .04
         for _ in range(4):
           self.assertAlmostEqual(frame(False), .04)

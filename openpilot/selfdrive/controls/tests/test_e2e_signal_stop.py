@@ -159,6 +159,36 @@ class TestSignalLaunch(unittest.TestCase):
     self.assertEqual(self.model_tick(29, stop=True), .05)
     self.assertEqual(self.model_tick(30), .05)
 
+  def test_stationary_launch_hands_off_on_motion(self):
+    self.arm_model()
+    for i in range(21, 51):
+      result = self.model_tick(i, stationary=True, current=.03)
+    self.assertAlmostEqual(result, .45)
+    self.assertEqual(self.model_tick(51, stationary=False), .05)
+    self.assertIsNone(self.helper.move_since)
+    for i in range(52, 65):
+      self.assertEqual(self.model_tick(i, stationary=True, current=.03), .05)
+
+  def test_continuous_stationary_launch_and_reconfirmation(self):
+    for veto in (dict(stop=True), dict(green=False), dict(distance=32.), dict(enabled=False),
+                 dict(stationary=False), dict(accel=-.01), dict(current=math.nan)):
+      self.arm_model()
+      def tick(i, **kw):
+        return self.model_tick(i, **dict(dict(current=.02, stationary=True), **kw))
+      for i in range(21, 61):
+        result = tick(i)
+        if i >= 31:
+          self.assertAlmostEqual(result, .45)
+      self.assertEqual(tick(61, current=0.), .05)
+      self.assertIsNotNone(self.helper.move_since)
+      for i in range(62, 66):
+        self.assertEqual(tick(i), .05)
+      self.assertAlmostEqual(tick(66), .125)
+      self.assertEqual(tick(67, current=0.), .05)
+      self.assertEqual(tick(68, **veto), veto.get('accel', .05))
+      for i in range(69, 82):
+        self.assertEqual(tick(i), .05)
+
   def test_model_abort_does_not_relaunch(self):
     for veto in (dict(green=False), dict(stop=True), dict(enabled=False), dict(distance=12.),
                  dict(lateral=1.2), dict(near=0.), dict(near=math.nan), dict(accel=-.05)):
