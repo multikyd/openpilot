@@ -48,7 +48,7 @@ class TestE2E(unittest.TestCase):
     self.action = NS(desiredAcceleration=-1., desiredCurvature=.001, shouldStop=False)
     self.sm = Messages(carState=self.cs, carControl=NS(latActive=True, longActive=True),
                        vehicleParameters=NS(roll=0.), selfdriveState=NS(personality=log.LongitudinalPersonality.standard),
-                       modelV2=NS(action=self.action, velocity=NS(x=[20.]*33), orientationRate=NS(z=[0.]*33),
+                       modelV2=NS(action=self.action, pairedGreenTransition=False, velocity=NS(x=[20.]*33), orientationRate=NS(z=[0.]*33),
                                   position=NS(t=list(ModelConstants.T_IDXS), x=[21.*t for t in ModelConstants.T_IDXS])),
                        radarState=NS(), controlsState=NS(forceDecel=False), kisaNavigation=NS(signalDisplay=NS()))
     self.sm.logMonoTime = dict.fromkeys(self.sm, 10_000_000_000)
@@ -67,6 +67,7 @@ class TestE2E(unittest.TestCase):
     light = NS(source='', movement='', straightState=0)
     self.sm['kisaNavigation'] = NS(signalDisplay=light, xTurnInfo=-1, xDistToTurn=-1.)
     model = self.sm['modelV2']
+    model.pairedGreenTransition = True
     model.position.y = [0.]*33
     clock = self.apply.__globals__['time']
     self.addCleanup(setattr, clock, 'monotonic', clock.monotonic)
@@ -80,9 +81,11 @@ class TestE2E(unittest.TestCase):
       model.velocity.x = [0.]*33 if red else list(ModelConstants.T_IDXS)
       for key in self.sm:
         self.sm.logMonoTime[key] += 50_000_000
+      model.timestampEof = self.sm.logMonoTime['modelV2'] - 50_000_000
       return self.tick(cap)[0]
 
-    for obj, key, blocked in ((self.sm['radarState'].leadOne, 'present', True), (light, 'straightState', 1),
+    for obj, key, blocked in ((model, 'pairedGreenTransition', False),
+                              (self.sm['radarState'].leadOne, 'present', True), (light, 'straightState', 1),
                               (self.cs, 'leftBlinker', True), (self.planner, 'fcw', True),
                               (self.sm['controlsState'], 'forceDecel', True), (self.policy, 'navigation_hold_stop', True)):
       with self.subTest(key=key):

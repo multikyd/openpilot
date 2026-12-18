@@ -546,9 +546,17 @@ class LongitudinalPlanner:
                  abs(cs.steeringAngleDeg) <= 10. and sm.all_checks(['kisaNavigation']) and
                  abs(model_stamp-sm.logMonoTime['kisaNavigation']*1e-9) <= .3 and
                  all(not lead.present or lead.dRel >= 15. for lead in (radar.leadOne, radar.leadTwo)))
+    # A color transition can only veto additional assistance. Keep tracking
+    # the stopped approach before a transition, without overriding a stop.
+    camera_green = (sm['modelV2'].pairedGreenTransition and
+                    0. <= now-sm['modelV2'].timestampEof*1e-9 <= .15)
+    launch_ok = launch_ok and preview_ready and offset == 0. and (signal_stop or camera_green)
+    live_path = (launch_ok and driving_policy.trafficState == TrafficState.green and
+                 action.desiredAcceleration > 0. and sm['modelV2'].position.x[-1] >= 35. and
+                 sm['modelV2'].velocity.x[11] >= .15 and sm['modelV2'].velocity.x[16] >= 1.5)
     model_accel = self.signal_launch_assist.update(
-      model_stamp, light, cs.vEgo, model_accel, enabled=launch_ok, signal_stop=signal_stop, should_stop=should_stop)
-    if launch_ok and preview_ready and offset == 0. and light.source in ('', 'MODEL', 'LEARN'):
+      model_stamp, light, cs.vEgo, model_accel, enabled=launch_ok, signal_stop=signal_stop, should_stop=should_stop or not live_path)
+    if launch_ok and light.source in ('', 'MODEL', 'LEARN'):
       obs = sm['leadBrakeObservation'] if sm.valid.get('leadBrakeObservation', False) else None
       clear = (light.straightState == 0 and light.movement in ('', 'straight', 'observed') and
                driving_policy.desireState <= .1 and -.05 <= cs.vEgo < .45 and
@@ -557,7 +565,7 @@ class LongitudinalPlanner:
       model_accel = self.signal_launch_assist.model_update(
         model_stamp, sm['modelV2'], model_accel, enabled=clear,
         red_stop=signal_stop and cs.standstill and driving_policy.trafficState == TrafficState.red,
-        green=(driving_policy.trafficState == TrafficState.green and
+        green=(camera_green and driving_policy.trafficState == TrafficState.green and
                driving_policy.xState in (XState.e2eCruise, XState.lead)),
         should_stop=should_stop)
     else:

@@ -44,6 +44,7 @@ from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
 from openpilot.selfdrive.modeld.constants import LAT_SMOOTH_SECONDS, ModelConstants, Plan
 from openpilot.selfdrive.modeld.pipeline_timing import PipelineTiming
+from openpilot.selfdrive.modeld.signal_pair import SignalPair
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR, chestnut_present, chestnut_compiled, modeld_pkl_path, load_oob, wait_for_chestnut
 
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
@@ -360,6 +361,10 @@ def main(demo=False):
   buf_main, buf_extra = None, None
   meta_main = FrameMeta()
   meta_extra = FrameMeta()
+  signal_pair = SignalPair()
+  signal_stride, signal_height, _, _ = get_nv12_info(cam_w, cam_h)
+  signal_cameras = (use_extra_client and not main_wide_camera and (cam_w, cam_h) == (1344, 760) and
+                    (vipc_client_extra.width, vipc_client_extra.height) == (cam_w, cam_h))
 
   if demo:
     CP = get_demo_car_params()
@@ -534,6 +539,9 @@ def main(demo=False):
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
                      frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, extrinsics_calibration_seen)
       modelv2_send.modelV2.big = model.chestnut
+      modelv2_send.modelV2.pairedGreenTransition = signal_pair.update(
+        model.frames, signal_stride, signal_height, meta_main.timestamp_sof, meta_extra.timestamp_sof,
+        signal_cameras and sm.valid['carState'] and sm['carState'].standstill and not vipc_dropped_frames)
 
       desire_state = modelv2_send.modelV2.meta.desireState
       l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]
