@@ -32,6 +32,7 @@ class TestBookmarkUpload(unittest.TestCase):
     self.root=Path(self.tmp.name);self.params=Params();self.now=100.;self.marks=set();self.sent=[]
     class Client:
       def __init__(client,*args,**kwargs):pass
+      def is_complete(client,digest,remote_name,size):return False
       def upload(client,path,digest,remote_name=None):self.sent.append((path.read_bytes(),digest,remote_name));return 'saved'
     self.factory=Client
     self.worker=self.new_worker();self.worker.load()
@@ -151,6 +152,52 @@ class TestBookmarkUpload(unittest.TestCase):
     self.assertEqual(self.worker.summary()['state'],'error')
     restarted=self.new_worker();restarted.load()
     self.assertEqual(next(iter(restarted.state['jobs'].values()))['error'],'NETWORK')
+
+  def test_restart_verifies_final_before_retry_even_without_local_zip(self):
+    self.segment(0,True);self.prepare()
+    job=self.job()
+    job.update(state='retry',retry_at=self.now+300,error='SFTP_SPACE_OR_QUOTA')
+    self.worker.save()
+    (self.worker.spool/job['archive']).unlink()
+    self.factory=SftpClient
+    restarted=self.new_worker();restarted.load()
+    with patch.object(SftpClient,'stat',return_value=job['size']) as stat, patch.object(SftpClient,'upload') as upload:
+      self.assertTrue(restarted.upload_step())
+      stat.assert_called_once_with('/incoming/'+job['remote_name'])
+      upload.assert_not_called()
+    again=self.new_worker();again.load()
+    summary=again.summary()
+    self.assertEqual((summary['done'],summary['pending'],summary['error']),(1,0,''))
+    self.assertEqual(status_text(dict(summary,ts=self.now),self.now)[0],'')
+
+  def test_probe_does_not_acknowledge_partial_or_conflicting_file(self):
+    self.segment(0,True);self.prepare()
+    job=self.job()
+    job.update(state='retry',retry_at=self.now+300,error='SFTP_SPACE_OR_QUOTA')
+    self.worker.save()
+    self.factory=SftpClient
+    for size in (None,job['size']-1):
+      restarted=self.new_worker();restarted.load()
+      with patch.object(SftpClient,'stat',return_value=size) as stat, patch.object(SftpClient,'upload') as upload:
+        self.assertFalse(restarted.upload_step())
+        self.assertFalse(restarted.upload_step())
+        stat.assert_called_once_with('/incoming/'+job['remote_name'])
+        upload.assert_not_called()
+      self.assertEqual(restarted.summary()['pending'],1)
+      self.assertTrue((restarted.spool/job['archive']).exists())
+
+  def test_lost_ack_is_rechecked_without_reboot_or_second_upload(self):
+    self.segment(0,True);self.prepare()
+    self.worker.client_factory=SftpClient
+    with patch.object(SftpClient,'upload',side_effect=TransferError('NETWORK')) as upload, \
+         patch.object(SftpClient,'stat',return_value=self.job()['size']):
+      self.worker.upload_step()
+      self.assertEqual(self.worker.summary()['state'],'error')
+      self.worker.upload_step()
+      upload.assert_called_once()
+    self.assertEqual(self.worker.summary()['state'],'saved')
+    self.now+=11
+    self.assertEqual(self.worker.summary()['state'],'stopped')
 
   def test_acknowledged_bookmark_is_not_queued_again(self):
     self.segment(0,True);self.prepare();self.worker.upload_step()

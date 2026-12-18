@@ -42,6 +42,7 @@ class BookmarkUploader:
     self.cancel=threading.Event()
     self.state={'version':1,'jobs':{}}
     self.observed={}
+    self.verify_pending=set()
     self.error=''
     self.last_done=0.
     self.threads=[]
@@ -60,6 +61,8 @@ class BookmarkUploader:
       self.state=state
       for job in self.state['jobs'].values():
         if job['state']=='uploading': job.update(state='ready',retry_at=0)
+        if job['state']=='retry' and job.get('size',0)>0:
+          self.verify_pending.add(job['id'])
     self.loaded=True
 
   def save(self):
@@ -209,31 +212,57 @@ class BookmarkUploader:
     config=self.config()
     with self.lock:
       jobs=[j for j in self.state['jobs'].values() if j['destination']==destination_id(config) and
-            j['state'] in ('ready','retry') and self.clock()>=j['retry_at']]
+            j['state'] in ('ready','retry') and (j['id'] in self.verify_pending or self.clock()>=j['retry_at'])]
       if not jobs:return False
-      job=min(jobs,key=lambda j:j['created'])
+      job=min(jobs,key=lambda j:(j['id'] not in self.verify_pending,j['created']))
       identity=job['id']
       archive=self.spool/job['archive']
-      if archive.parent!=self.spool or archive.is_symlink() or not archive.is_file() or hash_file(archive)!=job['sha256']:
+      verify=identity in self.verify_pending
+      self.verify_pending.discard(identity)
+      if archive.parent!=self.spool or archive.is_symlink():
         job.update(state='waiting',error='',retry_at=0)
         self.save()
         return False
-      job.update(state='uploading',error='')
       self.cancel.clear()
-      self.save()
+      early_probe=verify and self.clock()<job['retry_at']
     try:
-      self.client_factory(config,key_dir=self.key_dir,cancel=self.cancel).upload(archive,job['sha256'],job.get('remote_name'))
+      client=self.client_factory(config,key_dir=self.key_dir,cancel=self.cancel)
+      # A lost acknowledgement can outlive both the local ZIP and the process.
+      # Probe outside the lock and preserve the retry deadline for actual writes.
+      local_ok=not early_probe and archive.is_file() and hash_file(archive)==job['sha256']
+      probe=early_probe or (not local_ok and job.get('size',0)>0)
+      complete=probe and client.is_complete(job['sha256'],job.get('remote_name'),job['size'])
+      if early_probe and not complete:return False
+      early_probe=False
+      if not complete:
+        if not local_ok:
+          with self.lock:
+            job.update(state='waiting',error='',retry_at=0)
+            self.save()
+          return False
+        with self.lock:
+          if self.cancel.is_set() or not self.params.get_bool('KisaBookmarkUploadEnabled'):return False
+          job.update(state='uploading',error='')
+          self.save()
+        client.upload(archive,job['sha256'],job.get('remote_name'))
       with self.lock:
         job.update(state='done',error='',completed=self.clock())
         self.save()  # Persist completion before discarding the resume source.
         self.last_done=self.clock()
-      archive.unlink(missing_ok=True)
     except (OSError, TransferError) as error:
       with self.lock:
+        if early_probe:
+          return False
+        if not verify and job.get('size',0)>0 and not self.cancel.is_set():
+          self.verify_pending.add(identity)
         job['attempts']+=1
         job.update(state='retry',error=str(error) if isinstance(error,TransferError) else 'LOCAL_IO',
                    retry_at=self.clock()+min(300,5*2**min(job['attempts'],6)))
         self.save()
+    else:
+      # Local cleanup must never turn a durably acknowledged upload into a retry.
+      try:archive.unlink(missing_ok=True)
+      except OSError:pass
     return True
 
   def start(self):

@@ -206,20 +206,27 @@ class SftpClient:
       if len(fields)>=5 and fields[0].startswith('-') and fields[4].isdigit(): return int(fields[4])
     raise TransferError('REMOTE_NOT_FILE')
 
-  def upload(self, local, sha256, remote_name=None):
-    local=Path(local)
+  def final_path(self, sha256, remote_name=None):
     if not re.fullmatch(r'[0-9a-f]{64}',sha256):raise TransferError('INVALID_ARCHIVE_ID')
     if remote_name is None:
       remote_name='bookmark-'+sha256+'.zip'
     elif not isinstance(remote_name, str) or not re.fullmatch(
         r'\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.\d{6}(?:-\d+)?\.zip', remote_name, re.ASCII):
       raise TransferError('INVALID_ARCHIVE_NAME')
-    final=self.config['remote_dir'].rstrip('/')+'/'+remote_name
+    return self.config['remote_dir'].rstrip('/')+'/'+remote_name
+
+  def is_complete(self, sha256, remote_name, size):
+    # Only a renamed final ZIP counts. Never acknowledge an equal-size .part.
+    complete=self.stat(self.final_path(sha256,remote_name))
+    if complete is None:return False
+    if complete != size:raise TransferError('REMOTE_CONFLICT')
+    return True
+
+  def upload(self, local, sha256, remote_name=None):
+    local=Path(local)
     size=local.stat().st_size
-    complete=self.stat(final)
-    if complete is not None:
-      if complete != size: raise TransferError('REMOTE_CONFLICT')
-      return 'already_done'
+    if self.is_complete(sha256,remote_name,size):return 'already_done'
+    final=self.final_path(sha256,remote_name)
     partial=self.stat(final+'.part')
     if partial is not None and partial>size: raise TransferError('REMOTE_CONFLICT')
     # OpenSSH expects reput's destination to exist and be smaller than the source.
