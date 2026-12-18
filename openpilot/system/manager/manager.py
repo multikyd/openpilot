@@ -175,6 +175,16 @@ def manager_init() -> None:
                        dirty=build_metadata.openpilot.is_dirty,
                        device=HARDWARE.get_device_type())
 
+  # Merge before navigation reads its in-memory copy. A failed optional
+  # import must not prevent startup or leak private route data into logs.
+  try:
+    from openpilot.selfdrive.kisapilot.bump_replay_import import import_once
+    skipped = import_once(params, dongle_id, serial)
+    if skipped is not None:
+      cloudlog.event('bump_replay_imported', skipped_full=skipped)
+  except Exception as exc:
+    cloudlog.warning(f"Bump replay import deferred ({type(exc).__name__})")
+
   # kisapilot
   if os.path.isfile('/data/log/error.txt'):
     os.remove('/data/log/error.txt')

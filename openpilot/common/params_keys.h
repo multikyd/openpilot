@@ -220,6 +220,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"LeadJerkWeight", {PERSISTENT, FLOAT, "0.65"}},
     {"LeadSpeedIncreaseLimitPct", {PERSISTENT, INT, "10"}},
     {"LearnedBumpAudioEnabled", {PERSISTENT, BOOL, "1"}},
+    {"BumpReplayA4A5Applied", {PERSISTENT, BOOL}},
     {"LearnedBumpLocations", {PERSISTENT | DONT_LOG, JSON}},
     {"LearnedSignalCycles", {PERSISTENT | DONT_LOG, JSON}},
     {"LeftEdgeOffset", {PERSISTENT, FLOAT, "-0.05"}},
