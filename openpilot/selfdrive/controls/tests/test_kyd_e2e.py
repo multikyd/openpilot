@@ -57,6 +57,8 @@ class TestE2E(unittest.TestCase):
     return self.apply(self.planner, self.sm, True, False, .5, accel, 20., 0., self.sm['selfdriveState'].personality, self.policy)
 
   def test_model_launch_without_signal_obeys_upstream_and_vetoes(self):
+    self.cs.cruiseState = NS(standstill=False)
+    self.action.launchAcceleration = 0.
     self.cs.vEgo = self.cs.steeringAngleDeg = 0.
     self.cs.standstill = True
     self.cs.leftBlinker = self.cs.rightBlinker = self.cs.steeringPressed = self.cs.softHoldActive = False
@@ -300,6 +302,13 @@ class TestE2E(unittest.TestCase):
       action = scope['get_action_from_model'](data, log.ModelDataV2.Action(), .3, .3, 1., 0., .5, e2e_lateral=selected)
       self.assertAlmostEqual(action.desiredCurvature, expected)
       self.assertEqual(action.e2eLateral, selected)
+    scope.update(LONG_SMOOTH_SECONDS=.3, get_accel_from_plan=lambda *a, **kw: (.06, False, 0., .8))
+    previous = log.ModelDataV2.Action.new_message(desiredAcceleration=-.1)
+    for request, expected in ((.1, .06), (.04, .04), (-.1, 0.), (0., 0.)):
+      data['action'][0, 1] = request
+      result = scope['get_action_from_model'](data, previous, .3, .2, 0., 0., .05)
+      self.assertLess(result.desiredAcceleration, 0.)
+      self.assertAlmostEqual(result.launchAcceleration, expected)
     self.assertEqual(clip_curvature(10., .04, .04, 0., e2e=True), (.03, True))
     self.assertEqual(clip_curvature(10., .04, .04, 0.), (.04, False))
     self.assertAlmostEqual(clip_curvature(10., 0., .05, 0., e2e=True)[0], .0005)

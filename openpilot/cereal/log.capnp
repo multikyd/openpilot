@@ -1252,6 +1252,7 @@ struct ModelDataV2 {
     shouldStop @2 :Bool;
     desiredVelocity @3 :Float32;
     e2eLateral @4 :Bool; # curvature uses v1.0 timing and speed floor
+    launchAcceleration @5 :Float32; # positive agreement of action and near-term plan before smoothing
   }
 
   deprecated :group {

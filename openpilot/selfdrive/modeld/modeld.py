@@ -84,8 +84,12 @@ def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.
     plan[:, Plan.VELOCITY.start], plan[:, Plan.ACCELERATION.start], time_points,
     action_t=long_action_t, vEgoStopping=vEgoStopping,
   )
+  launch_accel = 0.
   if 'action' in model_output:
     action_head = model_output['action']
+    if (not stop_requested and v_ego < .05 and np.isfinite(target_accel) and np.isfinite(action_head[0, 1])
+        and min(target_accel, action_head[0, 1]) > 0.):
+      launch_accel = float(min(target_accel, action_head[0, 1]))
     target_accel = action_head[0, 1]
     target_curvature = action_head[0, 0] / max(2.5 if e2e_lateral else 1.0, v_ego)**2
   else:
@@ -100,6 +104,7 @@ def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.
   return log.ModelDataV2.Action(
     desiredCurvature=float(curvature),
     desiredAcceleration=float(acceleration),
+    launchAcceleration=launch_accel,
     shouldStop=bool(stop_requested),
     desiredVelocity=float(speed),
     e2eLateral=e2e_lateral,

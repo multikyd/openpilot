@@ -71,8 +71,10 @@ class SignalLaunchAssist:
     self.red_since = self.armed_at = self.move_since = self.assist_since = self.model_last = None
     self.assist_base = None
     self.move_samples = 0
+    self.positive_samples = 0
+    self.recovering = False
 
-  def model_update(self, now, model, accel, *, enabled, red_stop, green, should_stop):
+  def model_update(self, now, model, accel, *, enabled, red_stop, green, should_stop, stationary=False):
     # The policy green is inferred from the trajectory, not an independent lamp observation.
     # Require a sustained stopped prediction followed by a fresh, straight departure.
     if (not enabled or not math.isfinite(now) or not math.isfinite(accel) or
@@ -92,6 +94,7 @@ class SignalLaunchAssist:
       if now-self.red_since >= .8:
         self.armed_at = now
       self.move_since = self.assist_since = self.assist_base = None
+      self.recovering = False
       return accel
     self.red_since = None
     if self.armed_at is None or now-self.armed_at > 4.:
@@ -101,23 +104,40 @@ class SignalLaunchAssist:
     moving = (green and not should_stop and not model.action.shouldStop and x[-1] >= 35. and
               v[11] >= .15 and v[16] >= 1.5 and v[-1] >= 5. and x[16] >= 1.)
     if not moving:
-      if self.assist_since is not None or (not green and now-self.armed_at > .7):
+      if self.recovering or self.assist_since is not None or (not green and now-self.armed_at > .7):
         self.reset_model()
       self.move_since = None
       return accel
     if self.move_since is None:
       self.move_since = now
       self.move_samples = 0
+      self.positive_samples = 0
     self.move_samples += 1
+    confirmed = self.move_samples >= 5 and now-self.move_since >= .19
+    # At standstill the 300 ms filter can still contain the old hold request.
+    # Only use a sustained positive *current* action bounded by the near-term
+    # velocity plan. Do not apply the assist ramp to this early sample.
+    current = model.action.launchAcceleration if stationary else 0.
+    agreement = math.isfinite(current) and current > .01 and accel == model.action.desiredAcceleration
+    if self.recovering and (not agreement or accel <= -.05):
+      self.reset_model()
+      return accel
+    self.positive_samples = self.positive_samples+1 if agreement else 0
     if accel <= 0. or model.action.desiredAcceleration <= 0.:
       if self.assist_since is not None:
         self.reset_model()
+      elif confirmed and self.positive_samples >= 3 and -.05 < accel <= 0.:
+        candidate = min(current, accel+1.5*dt)
+        if candidate > 0.:
+          self.recovering = True
+          return candidate
       return accel
+    self.recovering = False
     if self.assist_since is None:
       self.assist_since = now
     # Five 20 Hz predictions span 200 ms. Allow for publication jitter
     # without letting a delayed message stand in for missing observations.
-    if self.move_samples < 5 or now-self.move_since < .19:
+    if not confirmed:
       return accel
     # Start at the positive request on the first eligible sample. A ramp
     # from zero would spend extra frames catching up to the existing cap.

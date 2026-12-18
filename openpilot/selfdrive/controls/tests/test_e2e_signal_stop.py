@@ -98,15 +98,34 @@ class TestSignalStop(unittest.TestCase):
 
 class TestSignalLaunch(unittest.TestCase):
   def model_tick(self, i, *, red=False, green=True, stop=False, accel=.05, enabled=True,
-                 distance=55., lateral=0., near=.4):
-    action = NS(shouldStop=red or stop, desiredAcceleration=accel)
+                 distance=55., lateral=0., near=.4, current=0., stationary=False):
+    action = NS(shouldStop=red or stop, desiredAcceleration=accel, launchAcceleration=current)
     x, v = [0.]*33, [0.]*33
     if not red:
       x[16], x[-1] = 2., distance
       v[11], v[16], v[-1] = near, 2., 9.
     model = NS(position=NS(x=x, y=[lateral]*33), velocity=NS(x=v), action=action)
     return self.helper.model_update(i*.05, model, accel, enabled=enabled, red_stop=red,
-                                    green=green and not red, should_stop=stop or red)
+                                    green=green and not red, should_stop=stop or red, stationary=stationary)
+
+  def test_filter_lag_only_with_continuous_current_agreement(self):
+    self.arm_model()
+    def frame(i, current, **kw):
+      return self.model_tick(i, accel=-.02, stationary=True, current=current, **kw)
+    for i in range(21, 27):
+      self.assertEqual(frame(i, 0.), -.02)
+    for i, current in enumerate((.1, .1, 0., .1, math.nan, .1, .1), 27):
+      self.assertEqual(frame(i, current), -.02)
+    self.assertAlmostEqual(frame(34, .04), .04)
+    self.assertAlmostEqual(frame(35, .4), .055)
+    self.assertEqual(frame(36, 0.), -.02)
+    for i in range(37, 45):
+      self.assertEqual(frame(i, .2), -.02)
+    self.arm_model()
+    for i in range(21, 36):
+      frame(i, .2)
+    self.assertEqual(frame(37, .2, stop=True), -.02)
+    self.assertEqual(frame(38, .2, green=False), -.02)
 
   def arm_model(self):
     self.helper = SignalLaunchAssist()

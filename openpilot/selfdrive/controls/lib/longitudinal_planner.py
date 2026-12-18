@@ -567,7 +567,9 @@ class LongitudinalPlanner:
         red_stop=signal_stop and cs.standstill and driving_policy.trafficState == TrafficState.red,
         green=(camera_green and driving_policy.trafficState == TrafficState.green and
                driving_policy.xState in (XState.e2eCruise, XState.lead)),
-        should_stop=should_stop)
+        should_stop=should_stop,
+        stationary=(cs.standstill and abs(cs.vEgo) < .05 and not cs.cruiseState.standstill and
+                    output_a_target > 0. and not self.auto_gap.level))
     else:
       self.signal_launch_assist.reset_model()
     if self.e2e_long_active:
