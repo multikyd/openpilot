@@ -1,3 +1,5 @@
+import ast
+from pathlib import Path
 import unittest
 from openpilot.selfdrive.kisapilot.bump_learning import BumpMemory, offset
 
@@ -36,13 +38,13 @@ class TestLocalBumpEligibility(unittest.TestCase):
     m=self.make();before=m.export();m.tick(100.,30.)
     self.assertEqual(m.export(),before)
 
-  def test_live_smooth_bump_progresses_to_40_and_keeps_learned_target(self):
+  def test_live_smooth_bump_progresses_to_45_and_keeps_learned_target(self):
     m=self.make();r=m.records[0]
     for i in range(9):
       m.finish_pass(r,1.,0,100,r['target'],False,True,200.+i*100.,front=dict(sharp=False, smooth=True))
       applied=m.tick(100.,30.,nav_distance=40.)
       self.assertEqual(applied['target'],r['target'])
-      self.assertEqual(r['target'],min(40,30+5*((i+1)//2)))
+      self.assertEqual(r['target'],min(45,30+5*((i+1)//2)))
 
   def test_manual_cap_and_rough_pass_still_reduce_target(self):
     m=self.make(cap=20);r=m.records[0];r['target']=20
@@ -63,6 +65,33 @@ class TestLocalBumpEligibility(unittest.TestCase):
 
 
 class TestBumpTargetRange(unittest.TestCase):
+  def test_bump_limit_migrates_only_once(self):
+    root = Path(__file__).resolve().parents[3]
+    path = root / 'system/manager/manager.py'
+    tree = ast.parse(path.read_text(encoding='utf8'))
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'migrate_bump_learning_limit')
+
+    class Store(dict):
+      def get_bool(self, key):
+        return self.get(key, False)
+
+      def put(self, key, value, *, block):
+        assert block
+        self[key] = value
+
+      put_bool = put
+
+    scope = dict(Params=Store)
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), 'exec'), scope)
+    key = 'BumpLearningMaxIncreaseKph'
+    for old in (None, 0, 5, 10, 15):
+      store = Store() if old is None else Store({key: old})
+      scope[fn.name](store)
+      self.assertEqual(store[key], 15)
+      store[key] = 5
+      scope[fn.name](store)
+      self.assertEqual(store[key], 5)
+
   def test_impact_brake_and_reload_floor(self):
     m = BumpMemory()
     r = m._record(37., 127., 0., True)

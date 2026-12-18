@@ -73,7 +73,7 @@ class BumpMemory:
     self.dirty = False
     self.manual_until = 0
     self.base = 30
-    self.raise_limit = 10
+    self.raise_limit = 15
     self.last_peak = self.last_pass_speed = 0.0
     self.override_events = []
 

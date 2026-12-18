@@ -101,6 +101,13 @@ class KisaAgentFlaskSetup:
       self.installer = None
 
 
+def migrate_bump_learning_limit(params: Params) -> None:
+  # Apply the new limit once, before any navigation or settings process starts.
+  if not params.get_bool("BumpLearningIncrease15Applied"):
+    params.put("BumpLearningMaxIncreaseKph", 15, block=True)
+    params.put_bool("BumpLearningIncrease15Applied", True, block=True)
+
+
 def manager_init() -> None:
   # KYD: Keep the current startup policy with boot logging disabled.
   #save_bootlog()
@@ -117,6 +124,8 @@ def manager_init() -> None:
 
   if params.get_bool("RecordFrontLock"):
     params.put_bool("RecordFront", True, block=True)
+
+  migrate_bump_learning_limit(params)
 
   # set unset params to their default value
   for k in params.all_keys():
