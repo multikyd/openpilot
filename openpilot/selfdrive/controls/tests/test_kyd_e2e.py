@@ -6,6 +6,7 @@ import unittest
 
 from openpilot.cereal import log
 from openpilot.selfdrive.controls.lib.e2e_auto_gap import E2EAutoGap
+from openpilot.selfdrive.controls.lib.e2e_signal_stop import SignalLaunchAssist
 from openpilot.selfdrive.controls.lib.stop_approach import LeadTransition
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost, valid_preview
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
@@ -25,7 +26,7 @@ class TestE2E(unittest.TestCase):
     path = Path(__file__).parents[1] / 'lib/longitudinal_planner.py'
     tree = ast.parse(path.read_text(encoding='utf8'))
     methods = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in ('_apply_e2e', '_e2e_long_ready')]
-    scope = dict(valid_preview=valid_preview, math=math, time=NS(monotonic=lambda: 10.), ModelConstants=NS(IDX_N=33),
+    scope = dict(valid_preview=valid_preview, math=math, time=NS(monotonic=lambda: 10.), ModelConstants=NS(IDX_N=33), XState=NS(e2eStopped=5),
                  ACCEL_MIN=-3.5, ACCEL_MAX=2., apply_lead_gap_cap=apply_lead_gap_cap)
     exec(compile(ast.Module(body=methods, type_ignores=[]), str(path), 'exec'), scope)
     cls.apply = staticmethod(scope['_apply_e2e'])
@@ -37,6 +38,10 @@ class TestE2E(unittest.TestCase):
     self.planner._e2e_long_ready = lambda *args: self.ready(self.planner, *args)
     self.planner.auto_gap = E2EAutoGap()
     self.planner.lead_transition = LeadTransition()
+    self.planner.signal_launch_assist = SignalLaunchAssist()
+    self.planner.mpc.mode = 'acc'
+    self.planner.fcw = self.planner.overtake_active = False
+    self.policy = NS(trafficLightDetectMode=0, xState=0)
     self.cs = NS(e2eRequested=True, e2eMode=3, latEnabled=True, canValid=True, vEgo=20., standstill=False,
                  gasPressed=False, brakePressed=False, steerFaultTemporary=False, steerFaultPermanent=False)
     self.action = NS(desiredAcceleration=-1., desiredCurvature=.001, shouldStop=False)
@@ -44,11 +49,11 @@ class TestE2E(unittest.TestCase):
                        vehicleParameters=NS(roll=0.), selfdriveState=NS(personality=log.LongitudinalPersonality.standard),
                        modelV2=NS(action=self.action, velocity=NS(x=[20.]*33), orientationRate=NS(z=[0.]*33),
                                   position=NS(t=list(ModelConstants.T_IDXS), x=[21.*t for t in ModelConstants.T_IDXS])),
-                       radarState=NS())
+                       radarState=NS(), controlsState=NS(forceDecel=False), kisaNavigation=NS(signalDisplay=NS()))
     self.sm.logMonoTime = dict.fromkeys(self.sm, 10_000_000_000)
 
   def tick(self, accel=.2):
-    return self.apply(self.planner, self.sm, True, False, .5, accel, 20., 0., self.sm['selfdriveState'].personality)
+    return self.apply(self.planner, self.sm, True, False, .5, accel, 20., 0., self.sm['selfdriveState'].personality, self.policy)
 
   def test_confirmed_radar_stop_and_restart_respect_existing_caps(self):
     self.cs.vEgo = 2.5
@@ -67,7 +72,7 @@ class TestE2E(unittest.TestCase):
       for k in self.sm:
         self.sm.logMonoTime[k] = self.sm.logMonoTime['radarState']
       return self.apply(self.planner, self.sm, True, False, .2, accel, 1., 0.,
-                        self.sm['selfdriveState'].personality, allow_transition=allow)[0]
+                        self.sm['selfdriveState'].personality, self.policy, allow_transition=allow)[0]
 
     clock = self.apply.__globals__['time']
     self.addCleanup(setattr, clock, 'monotonic', clock.monotonic)
@@ -188,11 +193,11 @@ class TestE2E(unittest.TestCase):
     self.sm['selfdriveState'].personality = log.LongitudinalPersonality.moreRelaxed
     self.action.desiredAcceleration = 1.
     for _ in range(220):
-      result = self.apply(self.planner, self.sm, True, False, .5, 2., 20., 0., log.LongitudinalPersonality.standard)
+      result = self.apply(self.planner, self.sm, True, False, .5, 2., 20., 0., log.LongitudinalPersonality.standard, self.policy)
     self.assertAlmostEqual(result[0], 1.25, places=4)
     self.planner.auto_gap.level = 2
     self.action.desiredAcceleration = -.05
-    result = self.apply(self.planner, self.sm, True, False, .5, 2., 20., 0., log.LongitudinalPersonality.standard)
+    result = self.apply(self.planner, self.sm, True, False, .5, 2., 20., 0., log.LongitudinalPersonality.standard, self.policy)
     self.assertAlmostEqual(result[0], -.05)
     plan = log.LongitudinalPlan.new_message(e2eLongActive=True, e2eAutoGap=2)
     with log.LongitudinalPlan.from_bytes(plan.to_bytes()) as decoded:

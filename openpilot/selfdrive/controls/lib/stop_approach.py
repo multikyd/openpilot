@@ -131,6 +131,7 @@ class LeadTransition:
     self.distance = self.relative = self.still = self.opening = self.settled = 0.
     self.stopped_gap = None
     self.rollout_origin = None
+    self.slow_approach = self.approach_trim = 0.
     self.launch_request = None
     self.trim = 0.
 
@@ -140,7 +141,7 @@ class LeadTransition:
         not all(math.isfinite(x) for x in (speed, candidate, stamp, now, gap, lead.dRel, lead.vRel,
                                            lead.vLead, lead.modelProb, lead.dPath, lead.aLeadK)) or
         not 0. <= now-stamp <= .2 or not -.05 <= speed <= 4. or not 1.8 <= gap <= 2.5 or
-        not 1. <= lead.dRel <= 12. or lead.modelProb < .95 or abs(lead.dPath) > .7 or
+        not 1. <= lead.dRel <= 12. or lead.modelProb < .95 or abs(lead.dPath) > (1. if approach and speed > .3 else .7) or
         abs(lead.vLead-speed-lead.vRel) > .5 or
         (other.present and not StopApproach.same_lead(lead, other) and
          (not math.isfinite(other.dRel) or other.dRel < lead.dRel+5.))):
@@ -155,6 +156,12 @@ class LeadTransition:
     self.track, self.stamp = lead.radarTrackId, stamp
     self.distance, self.relative = lead.dRel, lead.vRel
     stationary = abs(lead.vLead) < .25 and abs(lead.aLeadK) < .5
+    # A queue may still be rolling when the model begins braking for a stop.
+    slow = (approach and gap == 2.5 and not standstill and not stopping and .3 < speed <= 3. and
+            -.1 <= lead.vLead <= 1.2 and lead.aLeadK > -.8 and lead.vRel < -.15)
+    self.slow_approach = self.slow_approach+dt if slow else 0.
+    if not slow or not -1.5 < candidate < -.08:
+      self.approach_trim = 0.
     self.settled = self.settled+dt if stationary else 0.
     self.still = self.still+dt if stationary and standstill and speed < .1 else 0.
     if self.still >= .5:
@@ -200,6 +207,19 @@ class LeadTransition:
       if self.trim > 0.:
         self.launch_request = candidate+self.trim
       return candidate+self.trim
+
+    if self.slow_approach >= .3 and -1.5 < candidate < -.08 and 3. < lead.dRel <= 10.:
+      # Blend toward the closing speed while the lead rolls. Retain enough room
+      # to stop behind a stationary obstacle at moderate braking.
+      closing = max(speed, -lead.vRel)
+      room = lead.dRel - gap - .25*closing
+      if room <= 0. or closing**2 > 2.*.9*room:
+        self.approach_trim = 0.
+        return candidate
+      effective = max(-lead.vRel, speed - .5*max(0., lead.vLead))
+      required = effective**2 / (2.*room)
+      self.approach_trim = min(.4, self.approach_trim+.6*dt, max(0., -candidate-max(.08, required)))
+      return candidate+self.approach_trim
 
     if (approach and not standstill and self.settled >= .3 and .3 < speed <= 3. and
         -2. < candidate < -.35 and lead.vRel < -.15 and lead.dRel <= 10.):

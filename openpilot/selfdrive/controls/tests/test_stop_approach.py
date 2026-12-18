@@ -15,6 +15,27 @@ def lead(**kw):
 
 
 class TestStopApproach(unittest.TestCase):
+  def test_rolling_queue_eases_only_excess_model_braking_before_stop(self):
+    helper = m.LeadTransition()
+    car = lead(dRel=8., vLead=.8, vRel=-.8, aLeadK=-.2, dPath=-.75)
+    radar = NS(leadOne=car, leadTwo=car)
+    def tick(frame, stopping=False):
+      car.dRel -= .04
+      return helper.update(radar, 1.6, -.6, frame*.05, frame*.05, enabled=True,
+                           stopping=stopping, standstill=False, approach=True, gap=2.5)
+    for frame in range(6):
+      self.assertEqual(tick(frame), -.6)
+    for frame in range(6, 20):
+      result = tick(frame)
+      self.assertLessEqual(result, -.08)
+    self.assertGreater(result, -.6)
+    self.assertEqual(tick(20, stopping=True), -.6)
+    car.radarTrackId += 1
+    self.assertEqual(tick(21), -.6)
+    car.dRel = 4.
+    for frame in range(22, 32):
+      self.assertEqual(tick(frame), -.6)
+
   def setUp(self):
     self.h=m.StopApproach();self.t=0.;self.distance=20.
   def tick(self,count=1,**kw):

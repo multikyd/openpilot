@@ -477,7 +477,9 @@ class LongitudinalPlanner:
                         driving_policy.myDrivingMode.value == 3 and driving_policy.xState == XState.lead and
                         driving_policy.signal_follow.strength <= 0. and driving_policy.desireState <= .1 and
                         not (cs.leftBlinker or cs.rightBlinker or cs.steeringPressed or cs.softHoldActive) and
-                        abs(cs.steeringAngleDeg) < 20. and nav.desiredSource != 'bump'))
+                        (abs(cs.steeringAngleDeg) < 20. or
+                         (self.normal_stop_gap.armed and cs.vEgo > .3 and abs(cs.steeringAngleDeg) <= 25.)) and
+                        nav.desiredSource != 'bump'))
 
   def _e2e_long_ready(self, sm, fresh, reset_state, now):
     cs, cc, action = sm['carState'], sm['carControl'], sm['modelV2'].action
