@@ -58,13 +58,63 @@ def signal_stop_cushion(command, previous, speed, room, dt):
 
 
 class SignalLaunchAssist:
-  """Release a weak E2E acceleration cap after a nearby straight signal is confirmed green."""
+  """Ease a weak positive E2E cap after a live green or sustained model departure."""
 
   def __init__(self):
     self.reset()
 
   def reset(self):
     self.stopped_at = self.distance = self.green_since = self.last = None
+    self.reset_model()
+
+  def reset_model(self):
+    self.red_since = self.armed_at = self.move_since = self.assist_since = self.model_last = None
+
+  def model_update(self, now, model, accel, *, enabled, red_stop, green, should_stop):
+    # The policy green is inferred from the trajectory, not an independent lamp observation.
+    # Require a sustained stopped prediction followed by a fresh, straight departure.
+    if (not enabled or not math.isfinite(now) or not math.isfinite(accel) or
+        (self.model_last is not None and not 0. < now-self.model_last <= .12)):
+      self.reset_model()
+      return accel
+    self.model_last = now
+    x, y, v = model.position.x, model.position.y, model.velocity.x
+    if len(y) != 33 or not all(abs(y[i]) < 1. for i in range(21)):
+      self.reset_model()
+      return accel
+    if red_stop and model.action.shouldStop and 0. <= x[-1] < 5. and v[-1] < 1.:
+      if self.red_since is None:
+        self.armed_at = None
+        self.red_since = now
+      if now-self.red_since >= .8:
+        self.armed_at = now
+      self.move_since = self.assist_since = None
+      return accel
+    self.red_since = None
+    if self.armed_at is None or now-self.armed_at > 4.:
+      self.reset_model()
+      return accel
+    # On the 33-point model grid, indices 11 and 16 are ~1.18 and 2.5 seconds.
+    moving = (green and not should_stop and not model.action.shouldStop and x[-1] >= 35. and
+              v[11] >= .15 and v[16] >= 1.5 and v[-1] >= 5. and x[16] >= 1.)
+    if not moving:
+      if self.assist_since is not None or (not green and now-self.armed_at > .7):
+        self.reset_model()
+      self.move_since = None
+      return accel
+    if self.move_since is None:
+      self.move_since = now
+    if accel <= 0. or model.action.desiredAcceleration <= 0.:
+      if self.assist_since is not None:
+        self.reset_model()
+      return accel
+    if self.assist_since is None:
+      self.assist_since = now
+    # Count positive action samples during path confirmation too.
+    if now-self.move_since < .2:
+      return accel
+    elapsed = now-max(self.assist_since, self.move_since+.15)
+    return max(accel, min(.45, elapsed*1.5))
 
   def update(self, now, light, speed, accel, *, enabled, signal_stop, should_stop):
     if (not enabled or not all(map(math.isfinite, (now, speed, accel))) or not -.05 <= speed < .45 or

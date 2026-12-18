@@ -534,19 +534,34 @@ class LongitudinalPlanner:
     radar = sm['radarState']
     nav = sm['kisaNavigation']
     model_stamp = sm.logMonoTime['modelV2'] * 1e-9
+    light = nav.signalDisplay
+    signal_stop = driving_policy.xState == XState.e2eStopped
+    should_stop = self.output_should_stop or action.shouldStop
+    launch_ok = (self.e2e_long_active and self.mpc.mode == 'acc' and not self.fcw and not self.overtake_active and
+                 not sm['controlsState'].forceDecel and driving_policy.trafficLightDetectMode == 2 and
+                 not driving_policy.soft_hold_active and not driving_policy.navigation_hold_stop and
+                 driving_policy.user_stop_distance < 0. and
+                 not (cs.leftBlinker or cs.rightBlinker or cs.steeringPressed or cs.softHoldActive) and
+                 not (nav.xTurnInfo in (1, 2, 7) and 0 <= nav.xDistToTurn <= 35) and
+                 abs(cs.steeringAngleDeg) <= 10. and sm.all_checks(['kisaNavigation']) and
+                 abs(model_stamp-sm.logMonoTime['kisaNavigation']*1e-9) <= .3 and
+                 all(not lead.present or lead.dRel >= 15. for lead in (radar.leadOne, radar.leadTwo)))
     model_accel = self.signal_launch_assist.update(
-      model_stamp, nav.signalDisplay, cs.vEgo, model_accel,
-      enabled=(self.e2e_long_active and self.mpc.mode == 'acc' and not self.fcw and not self.overtake_active and
-               not sm['controlsState'].forceDecel and
-               driving_policy.trafficLightDetectMode == 2 and not driving_policy.soft_hold_active and
-               not driving_policy.navigation_hold_stop and driving_policy.user_stop_distance < 0. and
-               not (cs.leftBlinker or cs.rightBlinker or cs.steeringPressed or cs.softHoldActive) and
-               not (nav.xTurnInfo in (1, 2, 7) and 0 <= nav.xDistToTurn <= 35) and
-               abs(cs.steeringAngleDeg) <= 10. and sm.all_checks(['kisaNavigation']) and
-               abs(model_stamp-sm.logMonoTime['kisaNavigation']*1e-9) <= .3 and
-               all(not lead.present or lead.dRel >= 15. for lead in (radar.leadOne, radar.leadTwo))),
-      signal_stop=driving_policy.xState == XState.e2eStopped,
-      should_stop=self.output_should_stop or action.shouldStop)
+      model_stamp, light, cs.vEgo, model_accel, enabled=launch_ok, signal_stop=signal_stop, should_stop=should_stop)
+    if launch_ok and preview_ready and offset == 0. and light.source in ('', 'MODEL', 'LEARN'):
+      obs = sm['leadBrakeObservation'] if sm.valid.get('leadBrakeObservation', False) else None
+      clear = (light.straightState == 0 and light.movement in ('', 'straight', 'observed') and
+               driving_policy.desireState <= .1 and -.05 <= cs.vEgo < .45 and
+               not (obs is not None and obs.braking and 0. <= now-obs.frameMonoTime*1e-9 <= .25) and
+               all(not lead.present or (lead.dRel >= 20. and lead.vRel >= -.1) for lead in (radar.leadOne, radar.leadTwo)))
+      model_accel = self.signal_launch_assist.model_update(
+        model_stamp, sm['modelV2'], model_accel, enabled=clear,
+        red_stop=signal_stop and cs.standstill and driving_policy.trafficState == TrafficState.red,
+        green=(driving_policy.trafficState == TrafficState.green and
+               driving_policy.xState in (XState.e2eCruise, XState.lead)),
+        should_stop=should_stop)
+    else:
+      self.signal_launch_assist.reset_model()
     if self.e2e_long_active:
       model_cap = max(ACCEL_MIN, min(ACCEL_MAX, model_accel))
       output_a_target, output_v_target_now, output_j_target = apply_lead_gap_cap(

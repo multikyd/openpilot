@@ -26,7 +26,8 @@ class TestE2E(unittest.TestCase):
     path = Path(__file__).parents[1] / 'lib/longitudinal_planner.py'
     tree = ast.parse(path.read_text(encoding='utf8'))
     methods = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in ('_apply_e2e', '_e2e_long_ready')]
-    scope = dict(valid_preview=valid_preview, math=math, time=NS(monotonic=lambda: 10.), ModelConstants=NS(IDX_N=33), XState=NS(e2eStopped=5),
+    scope = dict(valid_preview=valid_preview, math=math, time=NS(monotonic=lambda: 10.), ModelConstants=NS(IDX_N=33),
+                 XState=NS(e2eStopped=5, e2eCruise=2, lead=0), TrafficState=NS(red=1, green=2),
                  ACCEL_MIN=-3.5, ACCEL_MAX=2., apply_lead_gap_cap=apply_lead_gap_cap)
     exec(compile(ast.Module(body=methods, type_ignores=[]), str(path), 'exec'), scope)
     cls.apply = staticmethod(scope['_apply_e2e'])
@@ -54,6 +55,49 @@ class TestE2E(unittest.TestCase):
 
   def tick(self, accel=.2):
     return self.apply(self.planner, self.sm, True, False, .5, accel, 20., 0., self.sm['selfdriveState'].personality, self.policy)
+
+  def test_model_launch_without_signal_obeys_upstream_and_vetoes(self):
+    self.cs.vEgo = self.cs.steeringAngleDeg = 0.
+    self.cs.standstill = True
+    self.cs.leftBlinker = self.cs.rightBlinker = self.cs.steeringPressed = self.cs.softHoldActive = False
+    self.policy = NS(trafficLightDetectMode=2, soft_hold_active=False, navigation_hold_stop=False,
+                     user_stop_distance=-1., desireState=0.)
+    self.sm.valid = {}
+    self.sm['radarState'] = NS(leadOne=NS(present=False, dRel=5., vRel=0.), leadTwo=NS(present=False))
+    light = NS(source='', movement='', straightState=0)
+    self.sm['kisaNavigation'] = NS(signalDisplay=light, xTurnInfo=-1, xDistToTurn=-1.)
+    model = self.sm['modelV2']
+    model.position.y = [0.]*33
+    clock = self.apply.__globals__['time']
+    self.addCleanup(setattr, clock, 'monotonic', clock.monotonic)
+    clock.monotonic = lambda: self.sm.logMonoTime['modelV2']*1e-9
+
+    def frame(red, cap=.8):
+      self.policy.xState, self.policy.trafficState = (5, 1) if red else (2, 2)
+      self.planner.output_should_stop = self.action.shouldStop = red
+      self.action.desiredAcceleration = -.05 if red else .04
+      model.position.x = [0.]*33 if red else [.5*t*t for t in ModelConstants.T_IDXS]
+      model.velocity.x = [0.]*33 if red else list(ModelConstants.T_IDXS)
+      for key in self.sm:
+        self.sm.logMonoTime[key] += 50_000_000
+      return self.tick(cap)[0]
+
+    for obj, key, blocked in ((self.sm['radarState'].leadOne, 'present', True), (light, 'straightState', 1),
+                              (self.cs, 'leftBlinker', True), (self.planner, 'fcw', True),
+                              (self.sm['controlsState'], 'forceDecel', True), (self.policy, 'navigation_hold_stop', True)):
+      with self.subTest(key=key):
+        for _ in range(21):
+          frame(True)
+        for _ in range(14):
+          result = frame(False)
+        self.assertAlmostEqual(result, .45)
+        self.assertAlmostEqual(frame(False, .12), .12)
+        self.assertAlmostEqual(frame(False, -.3), -.3)
+        previous = getattr(obj, key)
+        setattr(obj, key, blocked)
+        self.assertEqual(frame(False), .04)
+        setattr(obj, key, previous)
+        self.assertEqual(frame(False), .04)
 
   def test_confirmed_radar_stop_and_restart_respect_existing_caps(self):
     self.cs.vEgo = 2.5

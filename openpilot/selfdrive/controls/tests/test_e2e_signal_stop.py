@@ -97,6 +97,57 @@ class TestSignalStop(unittest.TestCase):
 
 
 class TestSignalLaunch(unittest.TestCase):
+  def model_tick(self, i, *, red=False, green=True, stop=False, accel=.05, enabled=True,
+                 distance=55., lateral=0., near=.4):
+    action = NS(shouldStop=red or stop, desiredAcceleration=accel)
+    x, v = [0.]*33, [0.]*33
+    if not red:
+      x[16], x[-1] = 2., distance
+      v[11], v[16], v[-1] = near, 2., 9.
+    model = NS(position=NS(x=x, y=[lateral]*33), velocity=NS(x=v), action=action)
+    return self.helper.model_update(i*.05, model, accel, enabled=enabled, red_stop=red,
+                                    green=green and not red, should_stop=stop or red)
+
+  def arm_model(self):
+    self.helper = SignalLaunchAssist()
+    for i in range(21):
+      self.assertEqual(self.model_tick(i, red=True, accel=-.08), -.08)
+
+  def test_model_release_requires_stopped_history_and_positive_action(self):
+    self.helper = SignalLaunchAssist()
+    for i in range(30):
+      self.assertEqual(self.model_tick(i), .05)
+    self.arm_model()
+    for i in range(21, 27):
+      self.assertEqual(self.model_tick(i, green=False, stop=True), .05)
+    for i in range(27, 43):
+      self.assertEqual(self.model_tick(i, accel=-.02), -.02)
+    self.assertEqual(self.model_tick(43), .05)
+    for i in range(44, 51):
+      self.assertAlmostEqual(self.model_tick(i), min(.45, .075*(i-43)))
+
+  def test_model_abort_does_not_relaunch(self):
+    for veto in (dict(green=False), dict(stop=True), dict(enabled=False), dict(distance=12.),
+                 dict(lateral=1.2), dict(near=0.), dict(near=math.nan), dict(accel=-.05)):
+      with self.subTest(veto=veto):
+        self.arm_model()
+        for i in range(21, 34):
+          result = self.model_tick(i)
+        self.assertAlmostEqual(result, .45)
+        self.assertEqual(self.model_tick(34, **veto), veto.get('accel', .05))
+        for i in range(35, 50):
+          self.assertEqual(self.model_tick(i), .05)
+
+  def test_model_stale_duplicate_and_expired(self):
+    for frame in (20, 25):
+      self.arm_model()
+      for i in range(frame, frame+15):
+        self.assertEqual(self.model_tick(i), .05)
+    self.arm_model()
+    for i in range(21, 102):
+      self.model_tick(i)
+    self.assertEqual(self.model_tick(102), .05)
+
   def test_only_matching_live_green_eases_the_model_cap(self):
     for source, movement, distance, state, stopped, model_stops, enabled in (
       ('TMAP', 'straight', 22., 2, True, False, True),
