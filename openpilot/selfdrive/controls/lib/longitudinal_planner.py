@@ -300,19 +300,35 @@ class LongitudinalPlanner:
                      turn_progress_deg=float(np.degrees(self.turn_exit_recovery.progress.heading)))
       self._turn_exit_active = recovery_active
     launch_base_accel = recovery_accel
+    # Track a stopped lead before the driver signals. Navigation never releases a stop.
+    nav_age = now-sm.logMonoTime['kisaNavigation']*1e-9
+    left_turn = (turn_nav.xTurnInfo == 1 and 0 < turn_nav.xDistToTurn <= 60 and
+                 turn_nav.naviConnected and not turn_nav.naviHighway and turn_nav.desiredSource == 'atc' and
+                 sm.all_checks(['kisaNavigation']) and 0. <= nav_age <= .5 and
+                 turn_nav.signalDisplay.source == 'TMAP' and turn_nav.signalDisplay.movement == 'left' and
+                 turn_nav.signalDisplay.leftState == 2 and turn_nav.signalDisplay.leftRemain > 3. and
+                 not cs.rightBlinker and not cs.e2eRequested)
+    # Keep tracking through brief steering corrections, but pause extra acceleration.
+    left_follow = (left_turn and nav_age <= .3 and cs.leftBlinker and not cs.standstill and not self.fcw and
+                   abs(cs.steeringAngleDeg) < 25. and
+                   not driving_policy.navigation_hold_stop and not sm['modelV2'].action.shouldStop and
+                   sm['modelV2'].action.desiredAcceleration > 0. and 0. < v_ego < 6.)
     recovery_accel = self.launch_follow.update(
       now=now, stamp=sm.logMonoTime['radarState']*1e-9,
       enabled=(self.CP.openpilotLongitudinalControl and self.mpc.mode == 'acc' and
                sm['selfdriveState'].enabled and not force_slow_decel and
                driving_policy.myDrivingMode.value in (3, 4) and driving_policy.desireState <= .1 and
-               not (cs.gasPressed or cs.brakePressed or cs.steeringPressed or cs.leftBlinker or cs.rightBlinker) and
-               abs(cs.steeringAngleDeg) < 25. and abs(curvature_future)*v_ego*v_ego < 1. and
+               not (cs.gasPressed or cs.brakePressed or cs.steeringPressed or cs.rightBlinker) and
+               (not cs.leftBlinker or left_turn) and
+               abs(cs.steeringAngleDeg) < (30. if left_turn else 25.) and abs(curvature_future)*v_ego*v_ego < 1. and
                preview_valid and fresh and sm.all_checks(
                  ['carState','radarState','modelV2','controlsState','selfdriveState'])),
-      can_accelerate=(not reset_state and not self.output_should_stop and
+      can_accelerate=(not reset_state and not self.output_should_stop and (not left_turn or left_follow) and
                       driving_policy.xState not in [XState.e2eStop, XState.e2eStopped, XState.e2ePrepare] and
                       driving_policy.signal_follow.strength <= 0.),
-      speed=v_ego, target_speed=v_cruise, normal_max=recovery_accel,
+      # The filtered speed can oscillate a few micrometres/s below zero at standstill.
+      speed=0. if left_turn and cs.standstill and abs(v_ego) < .05 else v_ego,
+      left_turn=left_turn, target_speed=v_cruise, normal_max=recovery_accel,
       lead=sm['radarState'].leadOne, other=sm['radarState'].leadTwo, follow=self.mpc.t_follow)
     launch_active = self.launch_follow.extra > 0.
     if launch_active != self._launch_follow_active:

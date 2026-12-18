@@ -13,15 +13,22 @@ class LaunchFollow:
     self.started = None
     self.extra = 0.
     self.opening = False
+    self.left_turn = False
 
   def update(self, *, now, stamp, enabled, can_accelerate, speed, target_speed, normal_max,
-             lead, other, follow):
+             lead, other, follow, left_turn=False):
+    # Do not carry a close-stop history or acceleration allowance into a different maneuver.
+    if self.left_turn != left_turn:
+      self.reset()
+      self.left_turn = left_turn
+    # A short gap is observation-only. The opening check below still requires >4 m.
+    min_tracking_distance = 1.5 if left_turn else 1.8
     values = (now, stamp, speed, target_speed, normal_max, follow,
               lead.dRel, lead.vRel, lead.vLead, lead.aLeadK, lead.modelProb, lead.dPath)
     if (not enabled or not all(math.isfinite(v) for v in values) or
         not 0. <= now-stamp <= .2 or not 0. <= speed <= 50./3.6 or normal_max <= 0. or
         not .3 <= follow <= 2.5 or not lead.present or not lead.radar or lead.radarTrackId < 0 or
-        lead.modelProb < .95 or abs(lead.dPath) > .7 or not 1.8 <= lead.dRel < 80. or
+        lead.modelProb < .95 or abs(lead.dPath) > .7 or not min_tracking_distance <= lead.dRel < 80. or
         abs(lead.vLead-speed-lead.vRel) > 1.5 or lead.aLeadK < -.5):
       self.reset()
       return normal_max
@@ -65,7 +72,9 @@ class LaunchFollow:
     self.opening = (self.armed and self.started is not None and can_accelerate and
                     target_speed > speed+.5 and lead.vRel > .35 and
                     lead.dRel > max(4., 2.5+follow*speed))
-    if not can_accelerate:
+    if left_turn:
+      self.opening = self.opening and lead.aLeadK >= 0. and lead.vRel > .55
+    if not can_accelerate or (left_turn and not self.opening):
       self.extra = 0.
     elif self.opening:
       self.extra = min(.35, max(0., 1.8-normal_max), self.extra+.2*dt)

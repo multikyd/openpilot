@@ -251,6 +251,68 @@ class TestPlannerRecoveryIntegration(unittest.TestCase):
     step(55)
     self.assertEqual(self.env['accel_limits_turns'][1],1.)
 
+  def test_left_launch_tracks_close_stop_but_never_releases_it(self):
+    path = Path(__file__).parents[1]/'lib/launch_follow.py'
+    spec = importlib.util.spec_from_file_location('left_launch', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    self.planner.launch_follow = module.LaunchFollow()
+    self.planner.turn_exit_recovery.update.return_value = 1.5
+    self.planner.turn_exit_recovery.strength = 0.
+    self.planner.fcw = self.driving_policy.navigation_hold_stop = False
+    self.env['limit_accel_in_turns'] = lambda speed, curve, limits, lat: limits
+    self.sm['modelV2'].action = NS(shouldStop=False, desiredAcceleration=.8)
+    cs = self.sm['carState']
+    cs.steeringPressed = cs.e2eRequested = False
+    cs.standstill = True
+    nav = self.sm['kisaNavigation']
+    nav.naviConnected, nav.xTurnInfo, nav.xDistToTurn, nav.desiredSource = True, 1, 54, 'atc'
+    nav.signalDisplay = NS(source='TMAP', movement='left', leftState=2, leftRemain=30.)
+    front = self.sm['radarState'].leadOne = lead(present=True, radar=True, radarTrackId=38, modelProb=.99,
+                                               dPath=0., dRel=1.65, vRel=0., vLead=0., aLeadK=0.)
+    self.env['v_ego'] = -1e-8
+    def step(age=0.):
+      stamp = self.sm.logMonoTime['modelV2'] + 50_000_000
+      self.sm.logMonoTime = dict.fromkeys(self.sm.logMonoTime, stamp)
+      self.sm.logMonoTime['kisaNavigation'] -= int(age*1e9)
+      front.dRel += .05*front.vRel
+      exec(self.block, self.env)
+      return self.env['accel_limits_turns'][1]
+
+    self.planner.output_should_stop = True
+    for _ in range(16):
+      self.assertEqual(step(), 1.5)
+    self.assertTrue(self.planner.launch_follow.armed)
+    self.assertEqual(step(.44), 1.5)
+    front.vLead = front.vRel = 2.
+    for _ in range(15):
+      self.assertEqual(step(), 1.5)
+    cs.leftBlinker = True
+    self.planner.output_should_stop = False
+    for _ in range(10):
+      self.assertEqual(step(), 1.5)
+    cs.standstill = False
+    self.env['v_ego'] = .8
+    front.vLead = 2.8
+    self.assertGreater(step(), 1.5)
+    cs.steeringAngleDeg = -25.6
+    self.assertEqual(step(), 1.5)
+    cs.steeringAngleDeg = -10.
+    self.assertGreater(step(), 1.5)
+    for obj, key, value in ((self.planner, 'fcw', True), (self.planner, 'output_should_stop', True),
+                            (self.driving_policy, 'navigation_hold_stop', True),
+                            (self.sm['modelV2'].action, 'shouldStop', True), (front, 'aLeadK', -.1)):
+      previous = getattr(obj, key)
+      setattr(obj, key, value)
+      self.assertEqual(step(), 1.5)
+      setattr(obj, key, previous)
+      self.assertGreater(step(), 1.5)
+    self.assertEqual(step(.4), 1.5)
+    self.assertGreater(step(), 1.5)
+    nav.signalDisplay.leftState = 1
+    self.assertEqual(step(), 1.5)
+    self.assertFalse(self.planner.launch_follow.armed)
+
   def test_mpc_comfort_change_is_disabled_when_a_safety_cap_binds(self):
     import ast
     import numpy as np

@@ -41,6 +41,17 @@ class TestLaunchFollow(unittest.TestCase):
     self.assertGreater(self.depart(),.8)
     self.assertLessEqual(self.depart(),1.15)
 
+  def test_close_tracking_is_scoped_to_turn_and_rejects_cut_in(self):
+    self.lead.dRel = 1.65
+    self.tick(15)
+    self.assertFalse(self.h.armed)
+    self.tick(15, left_turn=True)
+    self.assertTrue(self.h.armed)
+    self.assertEqual(self.depart(22), .8)
+    self.assertGreater(self.depart(10), .8)
+    self.assertEqual(self.tick(other=lead(radarTrackId=11, dRel=4.)), .8)
+    self.assertFalse(self.h.armed)
+
   def test_rise_is_smooth_and_never_exceeds_normal_plus_point35(self):
     self.arm();self.lead.vLead=self.lead.vRel=2.
     previous=.8
