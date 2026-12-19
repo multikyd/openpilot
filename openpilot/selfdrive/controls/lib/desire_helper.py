@@ -4,6 +4,7 @@ from openpilot.common.realtime import DT_MDL
 import numpy as np
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.common.params import Params
+from openpilot.selfdrive.controls.lib.overtake_traffic import _left_conflict
 from collections import deque
 
 LaneChangeState = log.LaneChangeState
@@ -168,8 +169,21 @@ class DesireHelper:
     self.lane_change_crossed = False
     self.maneuver_end_reason = ""
 
+    self.overtake_advised = False
+    self.overtake_test_enabled = False
+    self.overtake_sim_lead = -1
+    self.overtake_sim_frames = 0
+
+    self.overtake_auto_enabled = False
+    self.overtake_ready = False
+    self.overtake_request = False
+    self.overtake_engaged = False
+    self.overtake_done = False
+    self.overtake_request_frames = 0
 
   def _update_params_periodic(self):
+    if self.frame % 10 == 1:
+      self.overtake_auto_enabled = self.params.get_bool("OvertakeObservationTest")
     if self.frame % 100 == 0:
       self.laneChangeNeedTorque = self.params.get("LaneChangeRequiresTorque")
       self.laneChangeBsd = self.params.get("LaneChangeBlindspotPolicy")
@@ -422,6 +436,92 @@ class DesireHelper:
       self.turn_direction = self.lane_change_direction = direction
     return True
 
+  def _observe_overtake(self, cs, radar, lateral_active, busy):
+    """Left-only diagnostic. Never feed the result into the maneuver state machine."""
+    self.overtake_ready = False
+    self.desireLog = self.desireLog.partition(" | SIM-L:")[0]
+    if not (self.overtake_test_enabled or self.overtake_auto_enabled) or not self.overtake_advised:
+      self.overtake_sim_frames = 0
+      self.overtake_sim_lead = -1
+      return
+
+    lead = radar.leadOne
+    if self.overtake_sim_lead != lead.radarTrackId:
+      self.overtake_sim_frames = 0
+      self.overtake_sim_lead = lead.radarTrackId
+
+    if busy or self.lane_change_state != LaneChangeState.off or self.turn_direction != TurnDirection.none:
+      reason = "existing_request"
+    elif not lateral_active or not cs.canValid or self.desire_disable_count > 0:
+      reason = "inactive"
+    elif str(cs.gearShifter) != "drive" or cs.doorOpen or cs.seatbeltUnlatched:
+      reason = "vehicle_guard"
+    elif not cs.blinkerStalkSupported or not cs.blinkerStalkValid or cs.leftBlinker or cs.rightBlinker:
+      reason = "indicator_busy_or_unknown"
+    elif not (lead.present and lead.radar and lead.radarTrackId >= 0 and lead.modelProb >= .9 and 15 <= lead.dRel <= 100):
+      reason = "lead_unreliable"
+    elif not 70 / 3.6 <= cs.vEgo <= 130 / 3.6:
+      reason = "speed"
+    elif cs.steeringPressed or cs.gasPressed or cs.brakePressed or cs.leftBlinkerStalk or cs.rightBlinkerStalk:
+      reason = "driver_override"
+    elif cs.leftLaneLine // 10 == 2:
+      reason = "yellow_boundary"
+    elif cs.leftLaneLine != 10 or not self.available_left_lane:
+      reason = "left_lane_unavailable"
+    elif cs.leftBlindspot or self.blindspot_detected_counter > 0:
+      reason = "blindspot"
+    elif not cs.oemLaneChangeStateValid or not cs.leftOemLaneChangeReady:
+      reason = "oem_not_ready"
+    else:
+      reason = _left_conflict((*radar.frontRadarLeadsLeft, *radar.leadsLeft), cs.vEgo)
+      # Missing rear tracks cannot establish clearance. Reject the ambiguous 25 m plateau too.
+      if not reason and not any(v.present and v.radar and v.radarTrackId >= 0 and -100 <= v.dRel < -25
+                                and 1.8 <= abs(v.dPath) <= 5. for v in radar.leadsLeft):
+        reason = "rear_unverified"
+      if not reason and not self.overtake_auto_enabled and (self.laneChangeNeedTorque > 0 or self.next_lane_change):
+        reason = "torque_required"
+
+    if reason:
+      self.overtake_sim_frames = 0
+      state = "blocked:" + reason
+    else:
+      # Require at least one second of continuous simulated clearance.
+      state = "would_start"
+      self.overtake_sim_frames += 1
+    self.desireLog += " | SIM-L:" + state
+    self.overtake_ready = self.overtake_auto_enabled and state == "would_start"
+
+  def _update_overtake_request(self, driver_blinker_state):
+    if not self.overtake_advised:
+      self.overtake_done = False  # 조언이 꺼져야 다음 요청 허용
+
+    if (not self.overtake_auto_enabled or not self.overtake_advised or self.overtake_done
+        or driver_blinker_state != BLINKER_NONE):
+      if self.overtake_request and self.overtake_engaged:
+        self.overtake_done = True
+      self.overtake_request = self.overtake_engaged = False
+      self.overtake_request_frames = 0
+      return
+
+    if not self.overtake_request:
+      if self.overtake_ready:
+        self.overtake_request = True
+        self.overtake_request_frames = 0
+      return
+
+    self.overtake_request_frames += 1
+    state = self.lane_change_state
+    if state != LaneChangeState.off:
+      self.overtake_engaged = True
+    elif self.overtake_engaged:  # 완료/취소로 off 복귀
+      self.overtake_request = self.overtake_engaged = False
+      self.overtake_done = True
+      return
+    if (state in (LaneChangeState.off, LaneChangeState.preLaneChange)
+        and self.overtake_request_frames > int(5. / DT_MDL)):  # 5초 내 시작 못 하면 포기
+      self.overtake_request = self.overtake_engaged = False
+      self.overtake_done = True
+
   def _advance_lane_change(self, carstate, navigation, blinker, model_probability, eligible,
                            lane_visible, gap_available, edge_transition, yellow_boundary,
                            driver_requested, automatic_request, ignore_bsd, block_bsd):
@@ -477,7 +577,9 @@ class DesireHelper:
         self.lane_change_direction = LaneChangeDirection.none
         self._end_maneuver(navigation, completed=True)
 
-  def update(self, carstate, modeldata, lateral_active, lane_change_prob, kisaNavigation, radarState):
+  def update(self, carstate, modeldata, lateral_active, lane_change_prob, kisaNavigation, radarState, *, pass_advised: bool = False):
+    # Advisory only. Lane change requests still come from the driver or ATC.
+    self.overtake_advised = bool(pass_advised)
     self.frame += 1
     self._update_params_periodic()
     self._make_model_turn_speed(modeldata)
@@ -515,6 +617,9 @@ class DesireHelper:
 
     atc_blinker_state, atc_desire_enabled = self._update_atc_blinker(kisaNavigation, v_ego, driver_blinker_state)
 
+    overtake_enabled = (self.overtake_request and driver_blinker_state == BLINKER_NONE
+                        and atc_blinker_state == BLINKER_NONE)
+
     active_change = self.lane_change_state in (LaneChangeState.laneChangeStarting,
                                                LaneChangeState.laneChangeMerging,
                                                LaneChangeState.laneChangeFinishing)
@@ -524,11 +629,17 @@ class DesireHelper:
         self.driver_request_consumed = True
         self.blocked_atc_request = (kisaNavigation.atcType, kisaNavigation.commandIndex)
     if self.driver_request_consumed and not active_change:
+      overtake_enabled = False
       driver_desire_enabled = False
       atc_desire_enabled = False
 
-    desire_enabled = driver_desire_enabled or atc_desire_enabled
-    blinker_state = driver_blinker_state if driver_desire_enabled else atc_blinker_state
+    desire_enabled = driver_desire_enabled or atc_desire_enabled or overtake_enabled
+    if driver_desire_enabled:
+      blinker_state = driver_blinker_state
+    elif overtake_enabled:
+      blinker_state = BLINKER_LEFT
+    else:
+      blinker_state = atc_blinker_state
 
     lane_line_info = carstate.leftLaneLine if blinker_state == BLINKER_LEFT else carstate.rightLaneLine
 
@@ -595,7 +706,7 @@ class DesireHelper:
       self._advance_lane_change(carstate, kisaNavigation, blinker_state, lane_change_prob,
                                 desire_enabled and not below_lane_change_speed, lane_available,
                                 lane_change_available, lane_line_info_edge_detect, left_yellow_boundary,
-                                driver_desire_enabled, auto_lane_change_trigger, ignore_bsd, block_lanechange_bsd)
+                                driver_desire_enabled, auto_lane_change_trigger or overtake_enabled, ignore_bsd, block_lanechange_bsd)
 
     if (self.lane_change_state == LaneChangeState.laneChangeStarting and
         previous_lane_change_state == LaneChangeState.preLaneChange):
@@ -648,3 +759,6 @@ class DesireHelper:
         self.keep_pulse_timer = 0.0
       elif self.desire in (log.Desire.keepLeft, log.Desire.keepRight):
         self.desire = log.Desire.none
+
+    self._observe_overtake(carstate, radarState, lateral_active, desire_enabled or driver_blinker_state != BLINKER_NONE)
+    self._update_overtake_request(driver_blinker_state)

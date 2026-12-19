@@ -73,9 +73,24 @@ class _VehicleClock:
       return None
 
 
+class Spas2ObserverParser(CANParser):
+  """Observe ECAN SPAS2 without including its counter or availability in vehicle validity."""
+  def __init__(self, dbc_name, messages, bus):
+    super().__init__(dbc_name, messages, bus)
+    self._spas2 = CANParser(dbc_name, [("SPAS2", math.nan)], bus)
+    self.stock_spas2_rx_nanos = 0
+
+  def update(self, strings, sendcan=False):
+    updated = super().update(strings, sendcan)
+    if not sendcan and self._spas2.update(strings):
+      self.stock_spas2_rx_nanos = self._spas2.ts_nanos["SPAS2"]["COUNTER"]
+    return updated
+
+
 class CarState(CarStateBase):
   def __init__(self, CP):
     super().__init__(CP)
+    self.stock_spas2_rx_nanos = 0
     self.softHoldActive = 0
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
 
@@ -211,7 +226,7 @@ class CarState(CarStateBase):
     cp = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
     cp_alt = can_parsers[Bus.alt] if Bus.alt in can_parsers else None
-    # Preserve only the OEM SPAS mode observation; never replay SPAS1.
+    self.stock_spas2_rx_nanos = getattr(cp, "stock_spas2_rx_nanos", 0)
     if any(int(c.safetyParam) & HyundaiSafetyFlags.STATIONARY_BLINKER_TEST for c in self.CP.safetyConfigs):
       self.stock_spas_mode = cp.vl["SPAS1"]["NEW_SIGNAL_2"]
       self.stock_spas_time = cp.ts_nanos["SPAS1"]["NEW_SIGNAL_2"] / 1e9
@@ -486,6 +501,8 @@ class CarState(CarStateBase):
     blinkers_info = cp.vl["BLINKERS"]  
     left_blinker_lamp = blinkers_info["LEFT_LAMP"] or blinkers_info["LEFT_LAMP_ALT"]
     right_blinker_lamp = blinkers_info["RIGHT_LAMP"] or blinkers_info["RIGHT_LAMP_ALT"]
+    # Keep raw lamp edges separate from the held UI indication.
+    self.left_lamp_raw = bool(left_blinker_lamp)
     ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_lamp(50, left_blinker_lamp, right_blinker_lamp)
 
     if self.CP.enableBsm:
@@ -726,8 +743,11 @@ class CarState(CarStateBase):
     if not (CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS):
       # KYD: cruise-button history uses this explicitly registered 50 Hz signal.
       msgs.append(("CRUISE_BUTTONS", 50))
+    observe_spas2 = (CP.carFingerprint == CAR.HYUNDAI_IONIQ_5_PE and
+                     any(int(c.safetyParam) & HyundaiSafetyFlags.STATIONARY_BLINKER_TEST for c in CP.safetyConfigs))
+    pt_parser = Spas2ObserverParser if observe_spas2 else CANParser
     return {
-      Bus.pt: CANParser(dbc_name, msgs, can_bus.ECAN),
+      Bus.pt: pt_parser(dbc_name, msgs, can_bus.ECAN),
       Bus.cam: CANParser(dbc_name, [], can_bus.CAM),
       Bus.alt: CANParser(dbc_name, [], can_bus.ACAN),
     }

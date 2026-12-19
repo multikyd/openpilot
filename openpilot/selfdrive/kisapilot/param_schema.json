@@ -1566,14 +1566,27 @@
   {
     "group": "Curv/Safety/Nav",
     "title": {
+      "ko": "좌측 추월 모의 시험",
+      "en": "Left Overtake Simulation"
+    },
+    "param": "OvertakeObservationTest",
+    "value_type": "BOOL",
+    "description": {
+      "ko": "기본 꺼짐. 추월 권고 시 좌측 차선변경 대기, 차단 사유, 시작 조건 충족 여부를 modelV2.meta.desireLog에 기록합니다. 조향, 가속, 깜빡이 요청을 생성하지 않습니다. 별도의 깜빡이 시험 설정은 독립적으로 작동합니다.",
+      "en": "Off by default. Logs left lane change readiness and blockers in modelV2.meta.desireLog. Generates no steering, acceleration or lamp requests. The separate signal test is independent."
+    }
+  },
+  {
+    "group": "Curv/Safety/Nav",
+    "title": {
       "ko": "추월 후보 깜빡이 시험",
       "en": "Overtake Candidate Signal Test"
     },
     "param": "OvertakeBlinkerSignalTest",
     "value_type": "BOOL",
     "description": {
-      "ko": "현재 KYD의 추월 후보 점등 시험입니다. 후보 조건을 확인하면 왼쪽 깜빡이를 최대 3초 켜며 자동 조향·추월 가속은 하지 않습니다. 실제 점등 확인 뒤 BLINKER TEST와 음성을 안내합니다. TBT·이동 중 시험 설정 및 최초 재시작이 필요하며, 이 스위치는 약 0.5초마다 확인합니다. 운전자 개입 시 중단하고 같은 앞차에는 반복하지 않습니다.",
-      "en": "Current KYD overtake-candidate indicator test. Requests the left indicator for up to three seconds, without automatic steering or overtaking acceleration. Confirmed illumination triggers BLINKER TEST and audio. Requires TBT/moving-test switches and initial restart; this switch is checked about every 0.5 seconds. Driver intervention cancels it, with no repeat for the same lead."
+      "ko": "현재 KYD의 추월 후보 점등 시험입니다. 후보 조건을 확인하면 왼쪽 깜빡이를 최대 10회(최대10초) 켜며 자동 조향·추월 가속은 하지 않습니다. 실제 점등 확인 뒤 BLINKER TEST와 음성을 안내합니다. TBT·이동 중 시험 설정 및 최초 재시작이 필요하며, 이 스위치는 약 0.5초마다 확인합니다. 운전자 개입 시 중단하고 같은 앞차에는 반복하지 않습니다.",
+      "en": "Current KYD overtake-candidate indicator test. Requests the left indicator for up to ten flashes(max 10 seconds), without automatic steering or overtaking acceleration. Confirmed illumination triggers BLINKER TEST and audio. Requires TBT/moving-test switches and initial restart; this switch is checked about every 0.5 seconds. Driver intervention cancels it, with no repeat for the same lead."
     }
   },
   {

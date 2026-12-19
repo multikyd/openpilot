@@ -29,7 +29,7 @@ class TestOvertakeSignalTest(unittest.TestCase):
     self.assertFalse(self.update(100.))
     value = read_json(self.test.request)
     self.assertEqual(value['action'], 'left')
-    self.assertEqual(value['deadline'], 103.)
+    self.assertEqual(value['deadline'], 110.)
     self.assertAlmostEqual(value['expires'], 100.3)
     self.assertFalse(self.update(100.1))
 
@@ -47,10 +47,10 @@ class TestOvertakeSignalTest(unittest.TestCase):
 
   def test_timeout_no_automatic_repeat_for_same_lead(self):
     self.update(100.)
-    for i in range(1, 32): self.update(100.+i*.1)
+    for i in range(1, 101): self.update(100.+i*.1)
     self.assertIsNone(self.test.identity)
     self.assertEqual(read_json(self.test.request)['action'], 'off')
-    for i in range(1, 700): self.update(103.1+i*.1)
+    for i in range(1, 700): self.update(110.+i*.1)
     self.assertIsNone(self.test.identity)
 
   def test_driver_guard_and_toggle_off_cancel_request(self):
@@ -89,6 +89,24 @@ class TestOvertakeSignalTest(unittest.TestCase):
     self.assertEqual(sender.update(100.02, cs, cc, True), 3)
     self.assertEqual(sender.update(100.4, cs, cc, True), 0)
     self.assertEqual(sender.reason, 'expired')
+
+  def test_ten_completed_raw_flashes_stop_even_with_held_indicator(self):
+    sender = BlinkerTestSender(self.test.request, self.test.status, self.test.cancel, allow_moving=True)
+    cs = NS(canValid=True, gearShifter='drive', standstill=False, doorOpen=False, blinkerStalkSupported=True,
+            blinkerStalkValid=True, leftBlinkerStalk=False, rightBlinkerStalk=False, leftBlinker=False, rightBlinker=False)
+    for tick in range(401):
+      now = 100. + tick * .02
+      lamp = tick % 40 >= 20
+      cs.leftBlinker = tick >= 20
+      self.update(now, lamps_off=not cs.leftBlinker)
+      command = sender.update(now, cs, NS(), True, overtake_lamp=lamp)
+      self.assertEqual(command, 0 if tick in (0, 400) else 3)
+    self.assertEqual(sender.flashes, 10)
+    self.assertEqual(sender.reason, 'flashes_complete')
+    self.assertEqual(sender.update(108.02, cs, NS(), True, overtake_lamp=False), 0)
+    self.update(108.05)
+    self.assertEqual(self.test.reason, 'completed')
+    self.assertEqual(read_json(self.test.request)['action'], 'off')
 
   def test_synthetic_lamp_does_not_become_driver_lane_change_request(self):
     path = Path(__file__).parents[1]/'lib/desire_helper.py'

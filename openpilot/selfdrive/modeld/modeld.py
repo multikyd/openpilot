@@ -582,7 +582,14 @@ def main(demo=False):
       r_lane_change_prob = desire_state[log.Desire.laneChangeRight]
       lane_change_prob = l_lane_change_prob + r_lane_change_prob
       # KYD: Use navigation and radar context and publish the resulting maneuver and lane geometry metadata.
-      DH.update(sm['carState'], modelv2_send.modelV2, sm['carControl'].latActive, lane_change_prob, sm['kisaNavigation'], sm['radarState'])
+      plan = sm['longitudinalPlan']
+      now_ns = time.monotonic_ns()
+      advice_inputs = ('longitudinalPlan', 'carState', 'carControl', 'radarState')
+      pass_advised = (plan.overtakeAdvised and sm['carControl'].longActive and sm.all_checks(advice_inputs) and
+                      all(0 <= now_ns - sm.logMonoTime[k] < 150_000_000 for k in advice_inputs) and
+                      0 <= now_ns - plan.modelMonoTime < 150_000_000)
+      DH.update(sm['carState'], modelv2_send.modelV2, sm['carControl'].latActive, lane_change_prob,
+                sm['kisaNavigation'], sm['radarState'], pass_advised=pass_advised)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       modelv2_send.modelV2.meta.laneChangeCrossed = DH.lane_change_crossed

@@ -12,7 +12,6 @@
 #include "openpilot/cereal/gen/cpp/car.capnp.h"
 #include "openpilot/cereal/gen/cpp/log.capnp.h"
 #include "panda/board/health.h"
-#include "panda/board/kyd_spas_timing.h"
 #include "panda/board/can.h"
 #include "selfdrive/pandad/panda_comms.h"
 
@@ -67,7 +66,6 @@ public:
   uint16_t get_fan_speed();
   void set_ir_pwr(uint16_t ir_pwr);
   std::optional<health_t> get_state();
-  std::optional<KydTimingPacket> get_spas_timing();
   std::optional<can_health_t> get_can_state(uint16_t can_number);
   void set_loopback(bool loopback);
   std::optional<std::vector<uint8_t>> get_firmware_version();

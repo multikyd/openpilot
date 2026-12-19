@@ -599,20 +599,6 @@ struct PandaState @0xa7649e2575e4591e {
 
   nmiReset @40 :Bool;
   hardfaultReset @41 :Bool;
-  spasTiming @42 :SpasTiming;
-
-  struct SpasTiming {
-    supported @0 :Bool;
-    active @1 :Bool;
-    valid @2 :Bool;
-    stockRx @3 :UInt32;
-    matched @4 :UInt32;
-    replaced @5 :UInt32;
-    expired @6 :UInt32;
-    cancelled @7 :UInt32;
-    lastWaitUs @8 :UInt32;
-    waiting @9 :Bool;
-  }
 
   enum FaultStatus {
     none @0;

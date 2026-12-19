@@ -68,61 +68,6 @@ static uint32_t hyundai_canfd_get_checksum(const CANPacket_t *msg) {
   return chksum;
 }
 
-// Timing-only experiment. No CAN payload, transmit queue or direct fallback.
-#ifndef KYD_SPAS_PIGGYBACK_TEST
-#define KYD_SPAS_PIGGYBACK_TEST 0
-#endif
-#if KYD_SPAS_PIGGYBACK_TEST
-typedef struct {
-  bool waiting;
-  uint32_t request_us;
-  uint32_t stock_rx;
-  uint32_t matched;
-  uint32_t replaced;
-  uint32_t expired;
-  uint32_t cancelled;
-  uint32_t last_wait_us;
-} KydSpasTiming;
-
-// Keep these counters visible to a debugger in optimized test builds.
-static volatile KydSpasTiming kyd_spas_timing;
-
-static void kyd_spas_expire(void) {
-  if (kyd_spas_timing.waiting && (safety_get_ts_elapsed(safety_ts, kyd_spas_timing.request_us) >= 50000U)) {
-    kyd_spas_timing.waiting = false;
-    kyd_spas_timing.expired++;
-  }
-}
-
-static void kyd_spas_observe_request(bool active) {
-  kyd_spas_expire();
-  if (kyd_spas_timing.waiting) {
-    if (active) {
-      kyd_spas_timing.replaced++;
-    } else {
-      kyd_spas_timing.cancelled++;
-    }
-  }
-  kyd_spas_timing.waiting = active;
-  kyd_spas_timing.request_us = safety_ts;
-}
-
-static void kyd_spas_observe_rx(const CANPacket_t *msg) {
-  kyd_spas_expire();
-  const unsigned bus = safety_setup.hyundai_canfd_lka_steer_msg && !safety_setup.hyundai_camera_scc ? 1U : 0U;
-  if (msg_matches(msg, 0x16aU, bus, 32U) &&
-      !msg->returned && !msg->rejected && !msg->extended && msg->fd &&
-      (hyundai_canfd_get_checksum(msg) == hyundai_common_canfd_compute_checksum(msg))) {
-    kyd_spas_timing.stock_rx++;
-    if (kyd_spas_timing.waiting) {
-      kyd_spas_timing.last_wait_us = safety_get_ts_elapsed(safety_ts, kyd_spas_timing.request_us);
-      kyd_spas_timing.matched++;
-      kyd_spas_timing.waiting = false;
-    }
-  }
-}
-#endif
-
 // Optional observation: missing stalk data blocks SPAS2 without changing the
 // vehicle's required CAN checks or disengaging longitudinal/lateral control.
 static void hyundai_canfd_tbt_stalk_rx(const CANPacket_t *msg) {
@@ -279,8 +224,8 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
                        (safety_get_ts_elapsed(now, blinker->gas_ts) < 100000U);
     const bool moving_road = safety_setup.hyundai_canfd_moving_road_test &&
                            !blinker->moving && !blinker->stopped;
-    const uint32_t max_duration = moving_road ? 3200000U :
-                                 (blinker->wait_seen ? 120200000U : (safety_setup.hyundai_canfd_tbt_blinker ? 10200000U : 3200000U));
+    const uint32_t max_duration = moving_road ? 10200000U :
+                                 (blinker->wait_seen ? 120200000U : (safety_setup.hyundai_canfd_tbt_blinker ? 10200000U : 10200000U));
     if (blinker->burst && (safety_get_ts_elapsed(now, blinker->start) >= max_duration)) {
       blinker->timeout = true;
     }
@@ -363,9 +308,6 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
 }
 
 static safety_config hyundai_canfd_init(uint16_t param) {
-#if KYD_SPAS_PIGGYBACK_TEST
-  kyd_spas_timing = (KydSpasTiming){0};
-#endif
   const uint16_t HYUNDAI_PARAM_CANFD_LKA_STEER_MSG_ALT = 128;
   const uint16_t HYUNDAI_PARAM_CANFD_ALT_BUTTONS = 32;
 

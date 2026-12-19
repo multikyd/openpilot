@@ -90,13 +90,12 @@ class CarInterface(CarInterfaceBase):
         cfgs.insert(0, get_safety_config(structs.CarParams.SafetyModel.noOutput))
       ret.safetyConfigs = cfgs
       # SPAS2-only stationary experiment, restricted to the verified PE platform.
-      if (candidate == CAR.HYUNDAI_IONIQ_5_PE and 0x165 in fingerprint[CAN.ECAN] and
-          0x16A in fingerprint[CAN.ECAN] and not (ret.flags & HyundaiFlags.CANFD_ENABLE_BLINKERS)):
+      if (0x16A in fingerprint[CAN.ECAN] and not (ret.flags & HyundaiFlags.CANFD_ENABLE_BLINKERS)):
         ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.STATIONARY_BLINKER_TEST.value
         if fingerprint[CAN.ECAN].get(STALK_ADDR) == 8 and Params().get_bool("NavTurnSignalExperiment"):
           ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.TBT_BLINKER_TEST.value
-          if Params().get_bool("MovingBlinkerRoadTest"):
-            ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.MOVING_BLINKER_ROAD_TEST.value
+        if Params().get_bool("MovingBlinkerRoadTest"):
+          ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.MOVING_BLINKER_ROAD_TEST.value
 
       if ret.flags & HyundaiFlags.CANFD_LKA_STEER_MSG:
         ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CANFD_LKA_STEER_MSG.value

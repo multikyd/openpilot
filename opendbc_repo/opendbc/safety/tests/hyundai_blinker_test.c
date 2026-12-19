@@ -10,7 +10,6 @@ static CANPacket_t pkt(unsigned addr, unsigned bus, unsigned dlc) {
 static void crc(CANPacket_t *p) {
   unsigned c = hyundai_common_canfd_compute_checksum(p); p->data[0] = c & 255U; p->data[1] = c >> 8U;
 }
-#if !KYD_SPAS_PIGGYBACK_TEST
 static void stalk_crc(CANPacket_t *p) {
   uint8_t value = 0U;
   for (int i = 1; i < 8; i++) {
@@ -21,7 +20,6 @@ static void stalk_crc(CANPacket_t *p) {
   }
   p->data[0] = value ^ 0x65U;
 }
-#endif
 static CANPacket_t command(unsigned bus, unsigned value) {
   CANPacket_t p = pkt(0x16a, bus, 13); p.data[16] = value << 5U; crc(&p); return p;
 }
@@ -37,61 +35,6 @@ static void feed(unsigned bus, unsigned speed, bool brake, bool gas, unsigned mo
   CANPacket_t accel = pkt(0x35, bus, 13); accel.data[5] = gas ? 5U : 0U; crc(&accel); safety_rx_hook(&accel);
   CANPacket_t spas = pkt(0x165, bus, 12); spas.data[11] = mode << 2U; crc(&spas); safety_rx_hook(&spas);
 }
-#if KYD_SPAS_PIGGYBACK_TEST
-int main(void) {
-  for (unsigned bus = 0U; bus < 2U; bus++) {
-    reset(1024U | (bus == 1U ? 16U : 0U));
-    feed(bus, 0U, true, false, 3U);
-    CANPacket_t lamp = command(bus, 3U);
-    CANPacket_t release = command(bus, 0U);
-    CANPacket_t stock = command(bus, 0U);
-    CHECK(!safety_tx_hook(&lamp));
-    CHECK(kyd_spas_timing.waiting && kyd_spas_timing.replaced == 0U);
-    set_timer(1020000U);
-    CHECK(!safety_tx_hook(&lamp));
-    CHECK(kyd_spas_timing.replaced == 1U);
-    CANPacket_t wrong = command(bus ^ 1U, 0U);
-    safety_rx_hook(&wrong);
-    wrong = stock; wrong.returned = 1U; safety_rx_hook(&wrong);
-    wrong = stock; wrong.rejected = 1U; safety_rx_hook(&wrong);
-    wrong = stock; wrong.data[1] ^= 1U; safety_rx_hook(&wrong);
-    wrong = stock; wrong.data_len_code = 12U; safety_rx_hook(&wrong);
-    CHECK(kyd_spas_timing.matched == 0U);
-    set_timer(1021500U);
-    safety_rx_hook(&stock);
-    safety_rx_hook(&stock);
-    CHECK(kyd_spas_timing.matched == 1U && kyd_spas_timing.last_wait_us == 1500U);
-    set_timer(1040000U);
-    CHECK(!safety_tx_hook(&lamp));
-    CHECK(!safety_tx_hook(&release));
-    safety_rx_hook(&stock);
-    CHECK(kyd_spas_timing.cancelled == 1U && kyd_spas_timing.matched == 1U);
-    set_timer(1060000U);
-    CHECK(!safety_tx_hook(&lamp));
-    set_timer(1110000U);
-    safety_rx_hook(&stock);
-    CHECK(kyd_spas_timing.expired == 1U && kyd_spas_timing.matched == 1U);
-    CHECK(!safety_tx_hook(&lamp)); // stale sensors
-    CHECK(!kyd_spas_timing.waiting);
-    // Isolate timer wrap from the previous burst's duration cutoff.
-    reset(1024U | (bus == 1U ? 16U : 0U));
-    set_timer(0xfffffff0U);
-    feed(bus, 0U, true, false, 3U);
-    CHECK(!safety_tx_hook(&lamp));
-    CHECK(kyd_spas_timing.waiting);
-    set_timer(0x100U);
-    safety_rx_hook(&stock);
-    CHECK(kyd_spas_timing.last_wait_us == 272U);
-    CHECK(!safety_redundancy_fault);
-    reset(0U);
-    CHECK(!kyd_spas_timing.waiting && kyd_spas_timing.matched == 0U);
-    CHECK(!safety_tx_hook(&lamp));
-    CHECK(!kyd_spas_timing.waiting);
-  }
-  printf("PASS %u timing checks, host SPAS2 blocked\n", tests);
-  return 0;
-}
-#else
 int main(void) {
   const unsigned variants[] = {0U, 8U, 16U, 24U, 16U|128U, 24U|128U, 4U, 4U|8U, 4U|16U, 4U|24U};
   for (unsigned v=0; v<sizeof(variants)/sizeof(variants[0]); v++) {
@@ -233,4 +176,3 @@ int main(void) {
   CHECK(!safety_redundancy_fault);
   printf("PASS %u native safety checks\n",tests); return 0;
 }
-#endif

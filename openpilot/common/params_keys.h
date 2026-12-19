@@ -252,6 +252,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"NavTurnMapDisplay", {PERSISTENT, INT, "0"}},
     {"NavTurnSignalExperiment", {PERSISTENT, BOOL, "0"}},
     {"NavTurnSpeedFactor", {PERSISTENT, FLOAT, "1.0"}},
+    {"OvertakeObservationTest", {PERSISTENT, BOOL, "0"}},
     {"OvertakeBlinkerSignalTest", {PERSISTENT, BOOL, "0"}},
     {"PutPrebuiltOn", {PERSISTENT, BOOL, "0"}},
     {"RadarCutInLateralFactor", {PERSISTENT, FLOAT, "2.0"}},

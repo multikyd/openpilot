@@ -1,4 +1,4 @@
-"""Opt-in, single 3-second left lamp test. Never outputs steering or speed."""
+"""Opt-in, single left lamp test capped at ten flashes or ten seconds. Never outputs steering or speed."""
 import math
 from uuid import uuid4
 
@@ -46,7 +46,7 @@ class OvertakeSignalTest:
       if (status.get('id') == self.identity and type(stamp) in (int, float) and
           0. <= now-stamp <= .25):
         if status.get('reason') != 'ok':
-          self.stop(now, 'sender_guard')
+          self.stop(now, 'completed' if status.get('reason') == 'flashes_complete' else 'sender_guard')
           return False
         if status.get('lamp_confirmed') and not self.announced:
           self.announced, announce = True, True

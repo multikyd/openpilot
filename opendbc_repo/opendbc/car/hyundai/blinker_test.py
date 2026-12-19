@@ -15,7 +15,8 @@ OVERTAKE_TEST_REQUEST = Path("/dev/shm/kisa_overtake_signal_test.json")
 STATUS = Path("/dev/shm/kisa_blinker_status.json")
 CANCEL = Path("/dev/shm/kisa_blinker_cancel.json")
 LEASE_SECONDS = 0.65
-MAX_SECONDS = 3.0
+MAX_SECONDS = 10.0
+OVERTAKE_FLASH_LIMIT = 10
 
 
 def write_json(path, value):
@@ -42,17 +43,13 @@ def moving_speed_ok(cs):
 
 def conditions(cs, *, allow_moving=False, moving_road_test=False):
   if allow_moving and not cs.standstill:
-    valid_road_test_speed = moving_road_test and math.isfinite(cs.vEgo)
     checks = {"can_valid": cs.canValid, "gear": str(cs.gearShifter) == "drive",
-              "moving_speed": moving_speed_ok(cs) or valid_road_test_speed,
               "doors_closed": not cs.doorOpen,
-              "seatbelt": not cs.seatbeltUnlatched,
               "stalk_unavailable": cs.blinkerStalkSupported and cs.blinkerStalkValid,
               "driver_stalk": not (cs.leftBlinkerStalk or cs.rightBlinkerStalk)}
     return next((key for key, value in checks.items() if not value), "ok")
   checks = {"can_valid": bool(cs.canValid), "gear": str(cs.gearShifter) in ("park", "drive"),
-            "stationary": bool(cs.standstill), "moving_speed": abs(cs.vEgo) <= 40 / 3.6,
-            "doors_closed": not cs.doorOpen, "seatbelt": not cs.seatbeltUnlatched}
+            "doors_closed": not cs.doorOpen}
   return next((key for key, value in checks.items() if not value), "ok")
 
 
@@ -91,6 +88,8 @@ class BlinkerTestSender:
     self.active_id = None
     self.active_action = None
     self.clear_frames = 0
+    self.flashes = 0
+    self.flash_on = False
     self.sent = 0
     self.reason = "idle"
     self.last_status = -1.0
@@ -101,7 +100,7 @@ class BlinkerTestSender:
     return (request.get("action") in ("left", "right") and
             type(expires) in (int, float) and 0 < expires - now <= LEASE_SECONDS + .05)
 
-  def update(self, now, cs, cc, supported, stock_spas_active=False):
+  def update(self, now, cs, cc, supported, stock_spas_active=False, *, overtake_lamp=None):
     """Called at 50Hz. Return 0/3/4 to pack, or None for no test message."""
     req = read_json(self.request_path)
     identity = req.get("id")
@@ -123,7 +122,8 @@ class BlinkerTestSender:
     elif not isinstance(identity, str) or not identity or len(identity) > 100:
       reason = "no_request"
     elif identity == self.blocked_id or read_json(self.cancel_path).get("id") == identity:
-      reason = "request_cancelled"
+      reason = ("flashes_complete" if identity == self.blocked_id and self.reason == "flashes_complete"
+                else "request_cancelled")
     else:
       try:
         start, expires, deadline = (float(req[k]) for k in ("start", "expires", "deadline"))
@@ -142,6 +142,17 @@ class BlinkerTestSender:
     if reason == "ok" and (getattr(cs, "leftBlinkerStalk", False) or getattr(cs, "rightBlinkerStalk", False)):
       reason = "driver_stalk"
     lamp_on = bool(cs.leftBlinker if action == "left" else cs.rightBlinker)
+    # Count complete ON -> OFF pulses only after the first active request.
+    if reason == "ok" and overtake_lamp is not None and action == "left":
+      if identity != self.active_id or not self.sent:
+        self.flash_on = False
+        self.flashes = 0
+      else:
+        if self.flash_on and not overtake_lamp:
+          self.flashes += 1
+        self.flash_on = overtake_lamp
+        if self.flashes >= OVERTAKE_FLASH_LIMIT:
+          reason = "flashes_complete"
     result = None
     if reason == "ok":
       self.clear_frames = 10

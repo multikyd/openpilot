@@ -73,13 +73,6 @@ void Panda::set_ir_pwr(uint16_t ir_pwr) {
   handle->control_write(0xb0, ir_pwr, 0);
 }
 
-std::optional<KydTimingPacket> Panda::get_spas_timing() {
-  KydTimingPacket packet{};
-  const int n = handle->control_read(KYD_TIMING_READ, 0, 0, reinterpret_cast<unsigned char *>(&packet), sizeof(packet), 100);
-  if (n != static_cast<int>(sizeof(packet)) || packet.version != KYD_TIMING_VERSION) return std::nullopt;
-  return packet;
-}
-
 std::optional<health_t> Panda::get_state() {
   health_t health {0};
   int err = handle->control_read(0xd2, 0, 0, (unsigned char*)&health, sizeof(health));

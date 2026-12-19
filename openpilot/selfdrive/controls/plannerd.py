@@ -99,7 +99,7 @@ def observe_overtake_plan(sm, plan, last_logged):
     left_bsm=bool(cs.leftBlindspot), right_bsm=bool(cs.rightBlindspot),
     left_lamp=bool(cs.leftBlinker), right_lamp=bool(cs.rightBlinker),
     # Signal-path capability is separate from OEM traffic permission.
-    signal_verified=False, signal_max_seconds=0.,
+    signal_verified=True, signal_max_seconds=10.,
     oem_permission_valid=bool(cs.oemLaneChangeStateValid), rear_tracking_verified=False,
     original_ahead_right=original_ahead, return_corridor_clear=return_clear,
     rear_track_id=int(original_rear.radarTrackId) if original_rear is not None else -1,

@@ -863,6 +863,24 @@ _vehicle_test_session = None
 _vehicle_test_cooldown = 0.0
 
 
+def _panda_test_counters(pandas, fresh):
+    if not fresh or not len(pandas):
+        return {"panda_tx_blocked": None, "panda_can": []}
+
+    fields = ("busOffCnt", "transmitErrorCnt", "receiveErrorCnt", "totalErrorCnt", "totalTxLostCnt")
+    buses = []
+    for index, panda in enumerate(pandas):
+        for bus in range(3):
+            name = f"canState{bus}"
+            # Older messages can omit a nested struct. Cap'n Proto would read it as all zeroes.
+            if hasattr(panda, "_has") and not panda._has(name):
+                continue
+            state = getattr(panda, name, None)
+            if state is not None:
+                buses.append({"panda": index, "bus": bus, **{key: getattr(state, key, None) for key in fields}})
+    return {"panda_tx_blocked": sum(int(p.safetyTxBlocked) for p in pandas), "panda_can": buses}
+
+
 def vehicle_test_preflight():
     global _vehicle_test_sm
     from opendbc.car.hyundai.blinker_test import conditions, read_json, STATUS, SAFETY_FLAG, TBT_SAFETY_FLAG, MOVING_ROAD_SAFETY_FLAG
@@ -880,22 +898,6 @@ def vehicle_test_preflight():
             result["fresh"] = all(sm.valid[name] and 0 <= now - sm.recv_time[name] < 0.5
                                   for name in ("carState", "carControl", "selfdriveState"))
             panda_fresh = sm.valid["pandaStates"] and 0 <= now - sm.recv_time["pandaStates"] < 1.5
-            timing = {"state": "unavailable"}
-            if panda_fresh and len(sm["pandaStates"]):
-                try:
-                    snapshot = sm["pandaStates"][0].spasTiming
-                    if not snapshot.supported:
-                        timing = {"state": "unsupported"}
-                    elif not snapshot.active:
-                        timing = {"state": "inactive"}
-                    elif snapshot.valid:
-                        timing = {"state": "active", "stock_rx": int(snapshot.stockRx),
-                                  "matched": int(snapshot.matched), "replaced": int(snapshot.replaced),
-                                  "expired": int(snapshot.expired), "cancelled": int(snapshot.cancelled),
-                                  "last_wait_us": int(snapshot.lastWaitUs), "waiting": bool(snapshot.waiting)}
-                except AttributeError:  # Old cereal schema during a staged update.
-                    timing = {"state": "unsupported"}
-            result["spas_timing"] = timing
             moving_flags = SAFETY_FLAG | TBT_SAFETY_FLAG
             moving_configured = moving_road_configured = False
             raw = params.get("CarParams") if params is not None else None
@@ -936,7 +938,7 @@ def vehicle_test_preflight():
             if result["sender"].get("reason") in ("unsupported_car_or_bus", "stock_spas_active_or_unknown"):
                 result["conditions_met"] = False
                 result["reason"] = result["sender"]["reason"]
-            result["panda_tx_blocked"] = sum(int(p.safetyTxBlocked) for p in sm["pandaStates"])
+            result.update(_panda_test_counters(sm["pandaStates"], panda_fresh))
             result["panda_test_flag"] = bool(panda_fresh and
                 any(int(p.safetyParam) & SAFETY_FLAG for p in sm["pandaStates"]))
     except Exception:
@@ -977,7 +979,7 @@ def vehicle_test_capabilities():
     preflight.get("sender", {}).pop("voice_id", None)
     cooldown = max(0.0, _vehicle_test_cooldown - time.monotonic())
     return jsonify({"protocol": 2, "preflight": preflight, "cooldown_seconds": cooldown, "tests": [{
-        "id": "blinkers", "supported": preflight["supported"], "max_seconds": 3,
+        "id": "blinkers", "supported": preflight["supported"], "max_seconds": 10,
         "transmission_enabled": preflight["conditions_met"] and preflight.get("panda_test_flag", False) and
                                 bool(preflight.get("sender")) and cooldown <= 0
     }]})
@@ -1056,9 +1058,6 @@ def vehicle_test_blinkers():
             session = {"id": secrets.token_urlsafe(24), "owner": owner, "start": now,
                        "expires": now + LEASE_SECONDS, "deadline": now + MAX_SECONDS,
                        "action": action}
-            timing = preflight.get("spas_timing", {})
-            if timing.get("state") == "active":
-                session["timing_baseline"] = timing["matched"]
             _vehicle_test_session = session
             print(f"BLINKER_TEST start direction={action} max_seconds={MAX_SECONDS}", flush=True)
         try:
@@ -1068,7 +1067,6 @@ def vehicle_test_blinkers():
             return jsonify({"status": "request_write_failed"}), 503
         return jsonify({"status": "requested", "token": session["id"],
                         "seconds_left": max(0, session["deadline"] - now),
-                        "timing_baseline": session.get("timing_baseline"),
                         "note": "CAN request is not proof of lamp activation."})
 
 

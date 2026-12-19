@@ -29,12 +29,6 @@ static int get_health_pkt(void *dat) {
   health->flags_pkt |= bootkick_reset_triggered ? HEALTH_FLAG_SOM_RESET_TRIGGERED : 0U;
   health->flags_pkt |= heartbeat_disabled ? HEALTH_FLAG_HEARTBEAT_DISABLED : 0U;
   health->flags_pkt |= reset_flags;
-  health->flags_pkt |= HEALTH_FLAG_KYD_TIMING_SUPPORTED;
-#if KYD_SPAS_PIGGYBACK_TEST
-  if (safety_setup.current_safety_mode == SAFETY_HYUNDAI_CANFD) {
-    health->flags_pkt |= HEALTH_FLAG_KYD_TIMING_ACTIVE;
-  }
-#endif
 
   health->safety_tx_blocked_pkt = safety_tx_blocked;
   health->safety_rx_invalid_pkt = safety_rx_invalid;
@@ -170,23 +164,6 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
       resp[0] = current_board->read_som_gpio();
       resp_len = 1;
       break;
-#if KYD_SPAS_PIGGYBACK_TEST
-    case KYD_TIMING_READ:
-      COMPILE_TIME_ASSERT(sizeof(KydTimingPacket) <= USBPACKET_MAX_SIZE);
-      if ((req->length == sizeof(KydTimingPacket)) && (safety_setup.current_safety_mode == SAFETY_HYUNDAI_CANFD)) {
-        ENTER_CRITICAL();
-        const KydSpasTiming t = kyd_spas_timing;
-        EXIT_CRITICAL();
-        const KydTimingPacket report = {
-          .version = KYD_TIMING_VERSION, .stock_rx = t.stock_rx, .matched = t.matched,
-          .replaced = t.replaced, .expired = t.expired, .cancelled = t.cancelled,
-          .last_wait_us = t.last_wait_us, .waiting = t.waiting ? 1U : 0U,
-        };
-        resp_len = sizeof(report);
-        (void)memcpy(resp, &report, resp_len);
-      }
-      break;
-#endif
     // **** 0xd0: fetch serial (aka the provisioned dongle ID)
     case 0xd0:
       // addresses are OTP

@@ -13,6 +13,9 @@ from opendbc.car.hyundai.blinker_test import BlinkerTestSender, MOVING_ROAD_SAFE
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 
+SPAS_PERIOD_NS = 20_000_000
+SPAS_JITTER_NS = 2_000_000
+
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 
@@ -98,7 +101,9 @@ class CarController(CarControllerBase):
                                  if moving_road_test and tbt_blinker and stationary_blinker else None)
     self.spas_sender = self.blinker_test
 
-    self.last_spas_poll_nanos = -20_000_000
+    self.stock_spas2_rx_nanos = 0
+    self.last_spas_poll_nanos = -SPAS_PERIOD_NS
+    self.next_spas_poll_nanos = 0
     self.accel_last = 0
     self.apply_torque_last = 0
     self.car_fingerprint = CP.carFingerprint
@@ -178,6 +183,8 @@ class CarController(CarControllerBase):
     self._lane_change_torque_fall = lane_fall if lane_fall > 0 else self._torque_fall
 
   def update(self, CC, CS, now_nanos):
+    # Last accepted ECAN receive timestamp for diagnostics, zero until first reception.
+    self.stock_spas2_rx_nanos = getattr(CS, "stock_spas2_rx_nanos", 0)
 
     if self.frame % 300 == 0:
       self._reload_vehicle_tuning()
@@ -442,10 +449,19 @@ class CarController(CarControllerBase):
     return can_sends
 
   def _create_kyd_blinker_messages(self, CC, CS, lka_steering, camera_scc, now_nanos):
-    # KYD: keep a single SPAS2 sender and pace it by elapsed time.
-    if self.blinker_test is None or now_nanos - self.last_spas_poll_nanos < 20_000_000:
+    if self.blinker_test is None:
       return []
 
+    # A slightly early control tick should not cost another full loop interval.
+    elapsed = now_nanos - self.last_spas_poll_nanos
+    offset = now_nanos - self.next_spas_poll_nanos
+    if 0 <= elapsed and (elapsed < SPAS_PERIOD_NS - SPAS_JITTER_NS or offset < -SPAS_JITTER_NS):
+      return []
+
+    # Keep the 50 Hz phase across small jitter. Drop missed slots after a stall.
+    if elapsed < 0 or offset > SPAS_JITTER_NS:
+      self.next_spas_poll_nanos = now_nanos
+    self.next_spas_poll_nanos += SPAS_PERIOD_NS
     self.last_spas_poll_nanos = now_nanos
     now = now_nanos / 1e9
     test_supported = (self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_5_PE and
@@ -466,7 +482,8 @@ class CarController(CarControllerBase):
       if sender is not self.spas_sender:
         sender.last_status = -1.0
         self.spas_sender = sender
-    test_command = self.spas_sender.update(now, CS.out, CC, test_supported, stock_active)
+    raw_left = getattr(CS, "left_lamp_raw", None) if self.spas_sender is self.overtake_signal_test else None
+    test_command = self.spas_sender.update(now, CS.out, CC, test_supported, stock_active, overtake_lamp=raw_left)
     if test_command is None or not test_supported:
       return []
     return [self.packer.make_can_msg("SPAS2", self.CAN.ECAN, {"BLINKER_CONTROL": test_command})]

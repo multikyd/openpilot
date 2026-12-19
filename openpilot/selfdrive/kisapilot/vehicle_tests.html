@@ -11,22 +11,34 @@ small,dt,p{color:#bed0df;font-size:14px}dd{margin:0;text-align:right}dl{padding:
 button{border:0;border-radius:12px;font:inherit;font-weight:650;color:white;background:#354861;min-height:48px;padding:8px 14px;flex:1}
 button:disabled{opacity:.48}.hold{touch-action:none;user-select:none;-webkit-user-select:none;background:#1069b6;font-size:21px;min-height:78px}
 .hold[aria-pressed=true]{background:#007660;box-shadow:inset 0 0 0 3px #78f4ce}
-.row{margin-top:14px}#link,#timing{color:#7de3cf}#link{font-size:14px}#operation{margin:10px 0;color:#ffdc89;min-height:24px}
-#timing{margin-top:12px;border-left:3px solid;padding-left:10px;white-space:pre-line}
+.row{margin-top:14px}#link{color:#7de3cf}#link{font-size:14px}#operation{margin:10px 0;color:#ffdc89;min-height:24px}
 input{width:100%;height:40px;accent-color:#65cafb}output{font-size:22px;font-weight:650}#preview{margin-top:12px;overflow-wrap:anywhere}
 #copy{width:100%}textarea{width:100%;height:140px}
+#canStatus{font-size:13px;color:#bed0df}
+#canTables{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}
+th,td{padding:7px 4px;text-align:right;white-space:nowrap;border-bottom:1px solid #304056}
+th{font-weight:500;color:#bed0df}th:first-child{text-align:left;padding-left:0}
+caption{text-align:left;color:#7de3cf;padding-top:10px}
+.rising{color:#ffcd71;font-weight:700}
+#canTables + small{display:block;margin-top:10px;font-size:13px}
 </style>
 <header><h1>기능 시험</h1><span id="link">C4 연결 중</span></header>
 <section>
 <h2>깜빡이</h2>
-<p>왼쪽 또는 오른쪽을 누르는 동안 최대 3초간 요청합니다. 손을 떼면 종료됩니다.</p>
+<p>실제 방향지시등 점등 시험입니다. 버튼을 누르는 동안 최대 10초간 요청합니다. 손을 떼면 종료됩니다.</p>
 <dl><dt>기어 · 시험 조건</dt><dd id="condition">—</dd></dl>
 <dl><dt>차량 점등 관측</dt><dd id="lamps">—</dd></dl>
 <dl><dt>송신 요청 · Panda 전체 차단</dt><dd id="frames">—</dd></dl>
-<div id="timing"></div>
 <div class="row"><button class="hold" id="left" disabled>← 왼쪽</button><button class="hold" id="right" disabled>오른쪽 →</button></div>
 <div id="operation" role="status">상태 확인 중</div>
 <small>문을 닫고 안전벨트를 착용하세요. 순정 주차 기능을 종료하고 방향지시등 레버를 중립에 두세요.</small>
+</section>
+<section>
+<header><h2>Panda · CAN 상태</h2><span id="canStatus">수신 대기</span></header>
+<dl><dt>전체 송신 차단 누계</dt><dd id="blocked">—</dd></dl>
+<div id="canTables"></div>
+<small>송수신 오류는 현재 카운터입니다. 노란색은 최근 2초 안에 증가한 값입니다.</small>
 </section>
 <section>
 <h2>SPAS 조향 미리보기</h2>
@@ -44,7 +56,7 @@ const el = id => document.getElementById(id);
 const write = (id, value) => { el(id).textContent = value; };
 const buttons = [el('left'), el('right')];
 let pollTimer, statusData, lastUpdate = 0, trial = null, polling = false, ready = false;
-let baseline = null, lastMatch = '—', stoppedAt = 0;
+let stoppedAt = 0;
 async function api(path, body, timeout = 1000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
@@ -81,7 +93,6 @@ async function request(current) {
     if (trial !== current) { stopRequest(data.token); return; }
     if (data.status !== 'requested' || !data.token) return end('요청 중단');
     current.token = data.token;
-    baseline = data.timing_baseline ?? null;
     write('operation', current.button.textContent + ' · 남은 시간 ' + data.seconds_left.toFixed(1) + '초');
     current.renew = setTimeout(() => request(current), 180);
   } catch (error) {
@@ -95,9 +106,7 @@ for (const button of buttons) {
     event.preventDefault();
     button.setPointerCapture(event.pointerId);
     button.setAttribute('aria-pressed','true');
-    baseline = null;
-    lastMatch = '—';
-    trial = {button, mode:statusData.preflight.spas_timing?.state, pointer:event.pointerId, limit:setTimeout(() => end('3초 종료'), 3000)};
+    trial = {button, pointer:event.pointerId, limit:setTimeout(() => end('10초 종료'), 10000)};
     request(trial);
   };
   button.onpointermove = event => {
@@ -112,16 +121,68 @@ for (const button of buttons) {
 document.addEventListener('pointerdown', event => { if (trial && trial.pointer !== event.pointerId) end(); }, true);
 for (const type of ['blur','pagehide']) window.addEventListener(type, () => end());
 document.addEventListener('visibilitychange', () => { if (document.hidden) end(); else poll(); });
-function showTiming(timing) {
-  if (timing?.state === 'active') {
-    if (baseline !== null && timing.matched >= baseline && (trial || performance.now()-stoppedAt < 500)) {
-      const count = timing.matched - baseline;
-      const delay = count ? (timing.last_wait_us / 1000).toFixed(2) + ' ms' : '—';
-      lastMatch = '매칭 ' + count + '건 · 마지막 대기 ' + delay;
+const metrics = [
+  ['busOffCnt', 'Bus-off 누계'],
+  ['transmitErrorCnt', '송신 오류'],
+  ['receiveErrorCnt', '수신 오류'],
+  ['totalErrorCnt', '전체 오류 누계'],
+  ['totalTxLostCnt', '송신 손실 누계']
+];
+let tableCount = 0;
+function buildCanTables(count) {
+  const container = el('canTables');
+  container.textContent = '';
+  tableCount = count;
+  for (let index = 0; index < count; index++) {
+    const table = document.createElement('table');
+    if (count > 1) table.createCaption().textContent = 'Panda ' + index;
+    const head = table.createTHead().insertRow();
+    for (const name of ['항목', 'CAN 0', 'CAN 1', 'CAN 2']) {
+      const th = document.createElement('th');
+      th.scope = 'col';
+      th.textContent = name;
+      head.appendChild(th);
     }
-    write('timing', 'Piggyback 비송신 시험 · SPAS2 송신 차단\n' + lastMatch);
-  } else {
-    write('timing', timing?.state === 'inactive' ? '일반 시험 · 실제 점등 요청' : '비송신 상태 미확인 · 실제 점등 가능');
+    const body = table.createTBody();
+    for (const [key, label] of metrics) {
+      const row = body.insertRow();
+      const th = document.createElement('th');
+      th.scope = 'row';
+      th.textContent = label;
+      row.appendChild(th);
+      for (let bus = 0; bus < 3; bus++) row.insertCell().id = [index,bus,key].join('-');
+    }
+    container.appendChild(table);
+  }
+}
+function showCounter(id, value) {
+  const cell = el(id);
+  const previous = cell.dataset.value;
+  if (!Number.isInteger(value) || value < 0) {
+    delete cell.dataset.value;
+    delete cell.dataset.until;
+    cell.classList.remove('rising');
+    cell.textContent = '—';
+    return;
+  }
+  const now = performance.now();
+  if (previous !== undefined && value > Number(previous)) cell.dataset.until = now + 2000;
+  if (value < Number(previous)) delete cell.dataset.until;
+  cell.classList.toggle('rising', now < Number(cell.dataset.until));
+  cell.dataset.value = value;
+  cell.textContent = value;
+}
+function showCan(p) {
+  const buses = p?.panda_can ?? [];
+  const count = buses.length ? 1 + Math.max(...buses.map(b => b.panda)) : 0;
+  if (tableCount !== Math.max(1,count)) buildCanTables(Math.max(1,count));
+  showCounter('blocked',p?.panda_tx_blocked);
+  write('canStatus', count ? '수신 중' : '수신 대기');
+  for (let i = 0; i < tableCount; i++) {
+    for (let bus = 0; bus < 3; bus++) {
+      const data = buses.find(b => b.panda === i && b.bus === bus);
+      for (const [key] of metrics) showCounter([i,bus,key].join('-'), data?.[key]);
+    }
   }
 }
 async function poll() {
@@ -134,6 +195,7 @@ async function poll() {
     const test = data.tests.find(t => t.id === 'blinkers');
     if (!p || !test) throw Error();
     statusData = data;
+    showCan(p);
     lastUpdate = performance.now();
     ready = !!test.transmission_enabled && p.fresh && (!stoppedAt || lastUpdate-stoppedAt >= 1100);
     write('link','C4 연결됨');
@@ -141,15 +203,16 @@ async function poll() {
     write('lamps', !p.fresh ? '—' : '왼쪽 ' + (p.left_observed?'켜짐':'꺼짐') + ' · 오른쪽 ' + (p.right_observed?'켜짐':'꺼짐'));
     write('frames', (p.sender?.requested_frames ?? '—') + ' / ' + (p.panda_tx_blocked ?? '—'));
     write('wheel', p.fresh && Number.isFinite(p.steering_angle_deg) ? p.steering_angle_deg.toFixed(1)+'°' : '—');
-    showTiming(p.spas_timing);
-    if (trial && (!ready || trial.mode !== p.spas_timing?.state)) end('시험 조건 변경');
+    if (trial && !ready) end('시험 조건 변경');
 
     if (!trial) write('operation', ready ? '시험 가능' : data.cooldown_seconds > 0 ? '재시험 대기' : '차량 조건 및 Panda 설정 확인');
   } catch {
     ready = false;
     end();
+    statusData = null;
+    showCan(null);
     write('link','C4 응답 대기');
-    for (const id of ['condition','lamps','frames','timing','wheel']) write(id,'—');
+    for (const id of ['condition','lamps','frames','wheel']) write(id,'—');
     write('operation','연결 확인 중');
   } finally {
     if (!trial) buttons.forEach(b => b.disabled = !ready);
@@ -177,7 +240,7 @@ el('check').onclick = async () => {
 };
 el('copy').onclick = () => {
   const area = el('details');
-  area.value = JSON.stringify({status:statusData, timing:el('timing').textContent},null,2);
+  area.value = JSON.stringify({status:statusData},null,2);
   area.hidden = false;
   area.select();
   if (document.execCommand('copy')) { area.hidden = true; write('copy','진단 복사 완료'); }
