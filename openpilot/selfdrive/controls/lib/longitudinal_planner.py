@@ -686,7 +686,7 @@ class LongitudinalPlanner:
       self.output_should_stop and feedback.room_since is not None and stamp - feedback.room_since >= .5) else 0.
     longitudinalPlan.events = events
 
-  def publish(self, sm, pm, driving_policy):
+  def publish(self, sm, pm, driving_policy, *, overtake_lamp_lead=-1, countdown=0, lamp_confirmed=False):
     plan_send = messaging.new_message('longitudinalPlan')
 
     plan_send.valid = sm.all_checks(service_list=['carState', 'controlsState', 'selfdriveState'])
@@ -703,6 +703,8 @@ class LongitudinalPlanner:
     longitudinalPlan.e2eLongActive = self.e2e_long_active
     longitudinalPlan.e2eAutoGap = self.auto_gap.level if self.e2e_long_active else 0
     longitudinalPlan.overtakeAdvised = self.pass_advised
+    longitudinalPlan.overtakeLampLead = overtake_lamp_lead
+    longitudinalPlan.overtakeCountdown = countdown
     longitudinalPlan.hasLead = sm['radarState'].leadOne.present
     longitudinalPlan.longitudinalPlanSource = self.mpc.source
     longitudinalPlan.fcw = self.fcw
@@ -725,10 +727,11 @@ class LongitudinalPlanner:
     longitudinalPlan.tFollow = float(self.mpc.t_follow)
     longitudinalPlan.desiredDistance = float(self.mpc.desired_distance)
     self._publish_signal_stop(sm, driving_policy, longitudinalPlan)
-    if self.overtake_announce or self.overtake_return_announce:
+    if self.overtake_announce or self.overtake_return_announce or lamp_confirmed:
       # A single event on entry, using the ordinary text and sound pipeline.
       event = log.OnroadEvent.new_message()
-      event.name = EventName.overtakeStart if self.overtake_announce else EventName.overtakeReturn
+      event.name = (EventName.overtakeStart if self.overtake_announce else
+                    EventName.overtakeReturn if self.overtake_return_announce else EventName.overtakeLampConfirmed)
       event.permanent = True
       longitudinalPlan.events = [*longitudinalPlan.events, event]
     longitudinalPlan.myDrivingMode = driving_policy.myDrivingMode.value

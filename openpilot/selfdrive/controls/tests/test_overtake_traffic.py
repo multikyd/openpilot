@@ -92,6 +92,17 @@ class TestTrafficAssessment(unittest.TestCase):
 
 
 class TestAdviceConfirmation(unittest.TestCase):
+  def test_display_counts_existing_confirmation_without_extra_delay(self):
+    h = m.OvertakeAdviceConfirmation()
+    self.assertEqual(h.countdown, 0)
+    for tick in range(61):
+      self.assertEqual(h.update(10. + tick / 20., True, 40), tick == 60)
+      self.assertEqual(h.countdown, 3 - tick // 20)
+    h.update(13.05, True, 41)
+    self.assertEqual(h.countdown, 3)
+    h.update(13.10, False, 41)
+    self.assertEqual(h.countdown, 0)
+
   def test_same_lead_requires_three_seconds(self):
     h = m.OvertakeAdviceConfirmation()
     self.assertFalse(h.update(10., True, 40))

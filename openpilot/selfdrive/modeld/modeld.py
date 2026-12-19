@@ -589,10 +589,12 @@ def main(demo=False):
                       all(0 <= now_ns - sm.logMonoTime[k] < 150_000_000 for k in advice_inputs) and
                       0 <= now_ns - plan.modelMonoTime < 150_000_000)
       DH.update(sm['carState'], modelv2_send.modelV2, sm['carControl'].latActive, lane_change_prob,
-                sm['kisaNavigation'], sm['radarState'], pass_advised=pass_advised)
+                sm['kisaNavigation'], sm['radarState'], pass_advised=pass_advised,
+                overtake_lamp_lead=plan.overtakeLampLead if pass_advised else -1)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       modelv2_send.modelV2.meta.laneChangeCrossed = DH.lane_change_crossed
+      modelv2_send.modelV2.meta.overtakeSignalOwner = DH.overtake_signal_owner
       modelv2_send.modelV2.meta.desireLog = DH.desireLog
       drivingdata_send.drivingModelData.meta.laneChangeState = DH.lane_change_state
       drivingdata_send.drivingModelData.meta.laneChangeDirection = DH.lane_change_direction

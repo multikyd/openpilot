@@ -163,6 +163,7 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     overtakeStart @124;
     overtakeReturn @125;
     e2eSignalStop @126;
+    overtakeLampConfirmed @127;
   }
 }
 
@@ -1212,6 +1213,7 @@ struct ModelDataV2 {
     desireLog @16 : Text;
     modelTurnSpeed @17 :Float32;
     laneChangeCrossed @18 :Bool;
+    overtakeSignalOwner @19 :Int64 = -1; # original lead of the confirmed left indicator session
 
 
     deprecated :group {
@@ -1362,6 +1364,8 @@ struct LongitudinalPlan @0xe00b5b3eba12876c {
   e2eStopRoom @58 :Float32; # estimated metres, zero disables final taper
   e2eAutoGap @59 :UInt8; # 0 inactive, 1..3 effective profile with GAP 4 selected
   compensateLaunchDelay @60 :Bool; # request action timing compensation, never a throttle command
+  overtakeLampLead @61 :Int64 = -1; # fresh left lamp feedback, never a maneuver request
+  overtakeCountdown @62 :UInt8; # seconds left to confirm advice, zero hides the timer
   overtakeAdvised @56 :Bool; # traffic recommendation only, not actuation permission
   signalCoastActive @55: Bool; # validated TMAP assistance is reducing the acceleration target
 

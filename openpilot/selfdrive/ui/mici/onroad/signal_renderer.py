@@ -73,17 +73,28 @@ def draw_signal_panel(rect, font, display, stopped=False):
   text(detail,x+10,y+height+4,width-20,20,amber if source=='EST' else rl.WHITE)
 
 
-def draw_overtake_advice(rect, font):
+def draw_overtake_advice(rect, font, countdown=0):
   """Render one recommendation in the existing signal header viewport."""
   box = signal_box(rect.x, rect.y, rect.width)
   if box is None:
     return
   x, y, width, height = box
-  background = rl.Color(25, 48, 42, 245)
-  ink = rl.Color(120, 235, 175, 255)
+  background = rl.Color(23, 30, 43, 245) if countdown else rl.Color(25, 48, 42, 245)
+  ink = rl.Color(255, 208, 95, 255) if countdown else rl.Color(120, 235, 175, 255)
   viewport = rl.Rectangle(x, y, width, height)
   rl.draw_rectangle_rounded(viewport, .23, 10, background)
   rl.draw_rectangle_rounded_lines_ex(viewport, .23, 10, 1, ink)
+  if countdown:
+    # Keep the road center free. The number counts evidence time, not a steering command.
+    for text, center, area, size in (('추월 판단', .34, .58, min(19., height*.43)),
+                                    (str(countdown), .81, .29, height*.91)):
+      measured = measure_text_cached(font, text, size)
+      if measured.x > area*width:
+        size *= area*width / measured.x
+        measured = measure_text_cached(font, text, size)
+      pos = rl.Vector2(x+width*center-measured.x/2, y+(height-size)/2)
+      rl.draw_text_ex(font, text, pos, size, 0, ink)
+    return
   label = 'PASS ADVISED'
   size = min(19., height*.48)
   measured = measure_text_cached(font, label, size)

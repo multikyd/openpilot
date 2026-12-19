@@ -1068,8 +1068,12 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
     ET.PERMANENT: Alert("RETURNING", "", AlertStatus.normal, AlertSize.small,
                         Priority.LOW, VisualAlert.none, AudibleAlert.overtakeReturn, 2.5),
   },
-  EventName.overtakeStart: {
+  EventName.overtakeLampConfirmed: {
     ET.PERMANENT: Alert("BLINKER TEST", "", AlertStatus.normal, AlertSize.small,
+                        Priority.LOWEST, VisualAlert.none, AudibleAlert.none, 1.),
+  },
+  EventName.overtakeStart: {
+    ET.PERMANENT: Alert("자동 추월을 시작합니다", "", AlertStatus.normal, AlertSize.small,
                         Priority.LOW, VisualAlert.none, AudibleAlert.overtakeStart, 2.5),
   },
   EventName.tbtBlinkerLeft: {

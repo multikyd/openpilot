@@ -229,8 +229,13 @@ class HudRenderer(Widget):
         now = time.monotonic()
         fresh_plan = (ui_state.sm.valid['longitudinalPlan'] and ui_state.sm.alive['longitudinalPlan'] and
                       0 <= now-ui_state.sm.recv_time['longitudinalPlan'] < .3)
-        if fresh_plan and getattr(ui_state.sm['longitudinalPlan'], 'overtakeAdvised', False):
-          draw_overtake_advice(rect, self._font_bold)
+        if fresh_plan:
+          plan = ui_state.sm['longitudinalPlan']
+          remaining = getattr(plan, 'overtakeCountdown', 0)
+          if getattr(plan, 'overtakeAdvised', False):
+            draw_overtake_advice(rect, self._font_bold)
+          elif remaining in (1, 2, 3):
+            draw_overtake_advice(rect, self._font_bold, remaining)
       else:
         draw_signal_panel(rect, self._font_bold, nav.signalDisplay,
                           stopped=ui_state.sm['carState'].standstill)

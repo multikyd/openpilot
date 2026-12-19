@@ -142,22 +142,29 @@ def update_overtake_signal_test(sm, test, enabled, supported, candidate):
   services = ('carState', 'carControl', 'kisaNavigation', 'radarState', 'modelV2')
   fresh = sm.all_checks(services) and all(0. <= now-sm.logMonoTime[k]*1e-9 <= .3 for k in services)
   near_route = nav.xTurnInfo >= 0 and 0. <= nav.xDistToTurn <= max(500., 20.*cs.vEgo)
-  # KYD: renew the optional test only while the advice is still valid.
-  eligible = (candidate and fresh and nav.naviHighway and not near_route and cs.canValid and
+  meta = sm['modelV2'].meta
+  phase = str(meta.laneChangeState)
+  direction = str(getattr(meta, 'laneChangeDirection', 'none'))
+  owner = getattr(meta, 'overtakeSignalOwner', -1)
+  # The first preLaneChange frame can still have direction "none".
+  holding = (test.identity is not None and test.announced and owner >= 0 and owner == test.lead_id and
+             ((phase == 'preLaneChange' and direction in ('none', 'left')) or
+              (phase in ('laneChangeStarting', 'laneChangeMerging', 'laneChangeFinishing') and direction == 'left')))
+  eligible = ((holding or (candidate and phase == 'off')) and fresh and nav.naviHighway and not near_route and cs.canValid and
               cc.latActive and cc.longActive and 70./3.6 <= cs.vEgo <= 130./3.6 and
               str(cs.gearShifter) == 'drive' and not cs.doorOpen and not cs.seatbeltUnlatched and
               cs.blinkerStalkSupported and cs.blinkerStalkValid and
               not (cs.leftBlinkerStalk or cs.rightBlinkerStalk or cs.steeringPressed or cs.gasPressed or cs.brakePressed) and
-              cs.leftLaneLine == 10 and not cs.leftBlindspot and not cs.rightBlinker and
-              sm['modelV2'].meta.laneChangeState == 'off')
+              cs.leftLaneLine == 10 and not cs.leftBlindspot and not cs.rightBlinker)
   before = (test.reason, test.identity)
   try:
     announce = test.update(now, enabled=enabled, supported=supported, eligible=eligible,
-                           candidate=candidate, lead_id=int(sm['radarState'].leadOne.radarTrackId),
+                           candidate=candidate, lead_id=int(sm['radarState'].leadOne.radarTrackId), holding=holding,
                            lamps_off=not (cs.leftBlinker or cs.rightBlinker))
   except OSError:
     # A failed heartbeat expires at card; do not let test I/O stop planning.
     test.identity = None
+    test.holding = False
     test.cooldown = now+60.
     test.reason = 'io_error'
     announce = False
@@ -192,6 +199,7 @@ def main():
   overtake_plan = OvertakePlan()
   last_overtake_plan_log = -1.
   signal_test = OvertakeSignalTest()
+  announced_owner = -1
   signal_test_supported = observe_overtake and any(int(c.safetyParam) & 7168 == 7168 for c in CP.safetyConfigs)
   signal_test_enabled = False
   signal_test_param_time = -math.inf
@@ -209,12 +217,24 @@ def main():
       if signal_now-signal_test_param_time >= .5:
         signal_test_enabled = params.get_bool('OvertakeBlinkerSignalTest')
         signal_test_param_time = signal_now
-      # Lamp feedback may announce a signal-only test. It never connects the
-      # offline plan's steering/speed outputs or changes the cruise target.
-      signal_announce = update_overtake_signal_test(
+      lamp_confirmed = update_overtake_signal_test(
         sm, signal_test, signal_test_enabled, signal_test_supported, overtake_plan.pass_advised)
-      longitudinal_planner.overtake_announce |= signal_announce
-      longitudinal_planner.publish(sm, pm, driving_policy)
+      meta = sm['modelV2'].meta
+      countdown = 0
+      if meta.laneChangeState == 'off':
+        announced_owner = -1
+        if observe_overtake:
+          countdown = overtake_plan.advice_confirmation.countdown
+      # Announce only an observed automatic left start, never a candidate or lamp check.
+      owner = meta.overtakeSignalOwner
+      longitudinal_planner.overtake_announce = bool(
+        sm.valid['modelV2'] and owner >= 0 and owner != announced_owner and
+        meta.laneChangeState == 'laneChangeStarting' and meta.laneChangeDirection == 'left')
+      if longitudinal_planner.overtake_announce:
+        announced_owner = owner
+      lamp_lead = signal_test.confirmed_lead if signal_test.identity is not None else -1
+      longitudinal_planner.publish(sm, pm, driving_policy, overtake_lamp_lead=lamp_lead,
+                                   countdown=countdown, lamp_confirmed=lamp_confirmed)
 
       ldw.update(sm.frame, sm['modelV2'], sm['carState'], sm['carControl'])
       msg = messaging.new_message('driverAssistance')

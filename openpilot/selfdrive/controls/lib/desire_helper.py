@@ -170,6 +170,7 @@ class DesireHelper:
     self.maneuver_end_reason = ""
 
     self.overtake_advised = False
+    self.overtake_signal_owner = -1
     self.overtake_test_enabled = False
     self.overtake_sim_lead = -1
     self.overtake_sim_frames = 0
@@ -577,7 +578,8 @@ class DesireHelper:
         self.lane_change_direction = LaneChangeDirection.none
         self._end_maneuver(navigation, completed=True)
 
-  def update(self, carstate, modeldata, lateral_active, lane_change_prob, kisaNavigation, radarState, *, pass_advised: bool = False):
+  def update(self, carstate, modeldata, lateral_active, lane_change_prob, kisaNavigation, radarState, *,
+             pass_advised: bool = False, overtake_lamp_lead: int = -1):
     # Advisory only. Lane change requests still come from the driver or ATC.
     self.overtake_advised = bool(pass_advised)
     self.frame += 1
@@ -619,6 +621,15 @@ class DesireHelper:
 
     overtake_enabled = (self.overtake_request and driver_blinker_state == BLINKER_NONE
                         and atc_blinker_state == BLINKER_NONE)
+
+    # Only veto an existing automatic request. Never initiate a maneuver from lamp feedback.
+    if overtake_enabled and self.lane_change_state in (LaneChangeState.off, LaneChangeState.preLaneChange):
+      lead = radarState.leadOne
+      if not (self.overtake_auto_enabled and self.overtake_advised and lead.present and lead.radar
+              and 0 <= overtake_lamp_lead == lead.radarTrackId == self.overtake_sim_lead
+              and carstate.canValid and carstate.leftBlinker and not carstate.rightBlinker
+              and carstate.blinkerStalkValid and not (carstate.leftBlinkerStalk or carstate.rightBlinkerStalk)):
+        overtake_enabled = False
 
     active_change = self.lane_change_state in (LaneChangeState.laneChangeStarting,
                                                LaneChangeState.laneChangeMerging,
@@ -759,6 +770,14 @@ class DesireHelper:
         self.keep_pulse_timer = 0.0
       elif self.desire in (log.Desire.keepLeft, log.Desire.keepRight):
         self.desire = log.Desire.none
+
+    # Report the original confirmed lead for the lamp only. Never use this to authorize steering.
+    if (self.lane_change_state == LaneChangeState.off or self.turn_direction != TurnDirection.none
+        or self.lane_change_direction == LaneChangeDirection.right or driver_desire_enabled or atc_desire_enabled):
+      self.overtake_signal_owner = -1
+    elif previous_lane_change_state == LaneChangeState.off:
+      self.overtake_signal_owner = (overtake_lamp_lead if overtake_enabled and
+                                    self.lane_change_state == LaneChangeState.preLaneChange else -1)
 
     self._observe_overtake(carstate, radarState, lateral_active, desire_enabled or driver_blinker_state != BLINKER_NONE)
     self._update_overtake_request(driver_blinker_state)

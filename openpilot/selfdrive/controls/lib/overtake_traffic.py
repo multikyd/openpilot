@@ -81,6 +81,14 @@ def assess_traffic(*, ego_speed, fresh, limit_valid, road_limit, set_speed, lead
 
 class OvertakeAdviceConfirmation:
   """Confirm sustained evidence for the same lead; invalidate immediately on loss."""
+  CONFIRM_SECONDS = 3.
+
+  @property
+  def countdown(self):
+    if self.lead_id < 0 or self.duration >= self.CONFIRM_SECONDS:
+      return 0
+    return math.ceil(self.CONFIRM_SECONDS - self.duration)
+
   def __init__(self):
     self.previous = None
     self.lead_id = -1
@@ -99,4 +107,4 @@ class OvertakeAdviceConfirmation:
       self.lead_id, self.duration = lead_id, 0.
     else:
       self.duration += dt
-    return self.duration >= 3.
+    return self.duration >= self.CONFIRM_SECONDS

@@ -1585,8 +1585,8 @@
     "param": "OvertakeBlinkerSignalTest",
     "value_type": "BOOL",
     "description": {
-      "ko": "현재 KYD의 추월 후보 점등 시험입니다. 후보 조건을 확인하면 왼쪽 깜빡이를 최대 10회(최대10초) 켜며 자동 조향·추월 가속은 하지 않습니다. 실제 점등 확인 뒤 BLINKER TEST와 음성을 안내합니다. TBT·이동 중 시험 설정 및 최초 재시작이 필요하며, 이 스위치는 약 0.5초마다 확인합니다. 운전자 개입 시 중단하고 같은 앞차에는 반복하지 않습니다.",
-      "en": "Current KYD overtake-candidate indicator test. Requests the left indicator for up to ten flashes(max 10 seconds), without automatic steering or overtaking acceleration. Confirmed illumination triggers BLINKER TEST and audio. Requires TBT/moving-test switches and initial restart; this switch is checked about every 0.5 seconds. Driver intervention cancels it, with no repeat for the same lead."
+      "ko": "현재 KYD의 추월 후보 점등 시험입니다. 후보 조건을 확인하면 왼쪽 깜빡이를 최대 10회(최대10초) 켜며 자동 조향·추월 가속은 하지 않습니다. 점등 확인 시 BLINKER TEST를 표시합니다. 자동 추월 차선변경이 시작될 때만 음성으로 안내합니다. TBT·이동 중 시험 설정 및 최초 재시작이 필요하며, 이 스위치는 약 0.5초마다 확인합니다. 운전자 개입 시 중단하고 같은 앞차에는 반복하지 않습니다.",
+      "en": "Current KYD overtake-candidate indicator test. Requests the left indicator for up to ten flashes(max 10 seconds), without automatic steering or overtaking acceleration. Lamp feedback shows BLINKER TEST. The voice cue plays only when an automatic passing lane change starts. Requires TBT/moving-test switches and initial restart; this switch is checked about every 0.5 seconds. Driver intervention cancels it, with no repeat for the same lead."
     }
   },
   {

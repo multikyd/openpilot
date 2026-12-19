@@ -15,13 +15,13 @@ spec.loader.exec_module(layout)
 
 
 class TestAdviceHUD(unittest.TestCase):
-  def select(self, highway=True, recommended=True, plan_age=.05, nav_age=.05, plan_valid=True, old_schema=False):
+  def select(self, highway=True, recommended=True, plan_age=.05, nav_age=.05, plan_valid=True, old_schema=False, countdown=0):
     class SM(dict):
       valid = {'kisaNavigation': True, 'longitudinalPlan': plan_valid}
       alive = {'kisaNavigation': True, 'longitudinalPlan': True}
       recv_time = {'kisaNavigation': 10.-nav_age, 'longitudinalPlan': 10.-plan_age}
     sm = SM(carState=NS(standstill=False), kisaNavigation=NS(naviHighway=highway, signalDisplay='signal'),
-            longitudinalPlan=NS() if old_schema else NS(overtakeAdvised=recommended))
+            longitudinalPlan=NS() if old_schema else NS(overtakeAdvised=recommended, overtakeCountdown=countdown))
     tree = ast.parse((ROOT/'hud_renderer.py').read_text(encoding='utf8'))
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'HudRenderer')
     method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == '_render')
@@ -39,6 +39,13 @@ class TestAdviceHUD(unittest.TestCase):
     self.assertEqual(self.select(), (1, 0))
     self.assertEqual(self.select(recommended=False), (0, 0))
 
+  def test_countdown_only_on_fresh_highway_data(self):
+    for seconds in (1, 2, 3):
+      self.assertEqual(self.select(recommended=False, countdown=seconds), (1, 0))
+    self.assertEqual(self.select(recommended=False, countdown=4), (0, 0))
+    self.assertEqual(self.select(recommended=False, countdown=3, plan_age=.5), (0, 0))
+    self.assertEqual(self.select(highway=False, recommended=False, countdown=2), (0, 1))
+
   def test_regular_road_keeps_signal(self):
     self.assertEqual(self.select(highway=False), (0, 1))
 
@@ -46,6 +53,27 @@ class TestAdviceHUD(unittest.TestCase):
     for kwargs in (dict(plan_age=1.), dict(nav_age=2.), dict(plan_valid=False),
                    dict(plan_age=-1.), dict(old_schema=True)):
       self.assertEqual(self.select(**kwargs), (0, 0))
+
+  def test_voice_only_once_for_owned_left_start(self):
+    path = ROOT.parents[2]/'controls/plannerd.py'
+    source = path.read_text(encoding='utf8')
+    start = source.index("      meta = sm['modelV2'].meta", source.index("def main():"))
+    end = source.index('      lamp_lead =', start)
+    from textwrap import dedent
+    code = compile(dedent(source[start:end]), str(path), 'exec')
+    class SM(dict):
+      valid = {'modelV2': True}
+    meta = NS()
+    planner = NS()
+    env = dict(sm=SM(modelV2=NS(meta=meta)), announced_owner=-1, observe_overtake=False, longitudinal_planner=planner)
+    for phase, owner, side, expected in [('off', -1, 'none', False), ('preLaneChange', 12, 'left', False),
+                                          ('laneChangeStarting', -1, 'left', False), ('laneChangeStarting', 12, 'right', False),
+                                          ('laneChangeStarting', 12, 'left', True), ('laneChangeStarting', 12, 'left', False),
+                                          ('laneChangeMerging', 12, 'left', False), ('off', -1, 'none', False),
+                                          ('laneChangeStarting', 12, 'left', True)]:
+      meta.laneChangeState, meta.overtakeSignalOwner, meta.laneChangeDirection = phase, owner, side
+      exec(code, env)
+      self.assertEqual(planner.overtake_announce, expected)
 
   def test_actual_drawing_fits_existing_header_in_all_supported_widths(self):
     tree = ast.parse((ROOT/'signal_renderer.py').read_text(encoding='utf8'))
@@ -66,6 +94,13 @@ class TestAdviceHUD(unittest.TestCase):
       self.assertLessEqual(position.x+measure(font,label,size).x,x+w)
       self.assertGreaterEqual(position.y,y)
       self.assertLessEqual(position.y+size,y+h)
+      ray.reset_mock()
+      env['draw_overtake_advice'](NS(x=0,y=0,width=width,height=240),'font',3)
+      title, digit = ray.draw_text_ex.call_args_list
+      self.assertEqual(digit.args[1], '3')
+      self.assertGreater(digit.args[3], size)
+      self.assertLessEqual(title.args[2].x + measure(font, title.args[1], title.args[3]).x, digit.args[2].x)
+      self.assertLessEqual(digit.args[2].x + measure(font, '3', digit.args[3]).x, x+w)
     ray.reset_mock()
     env['draw_overtake_advice'](NS(x=0,y=0,width=215,height=240),'font')
     ray.draw_text_ex.assert_not_called()
