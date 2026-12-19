@@ -42,6 +42,12 @@ class OvertakeInput:
   original_ahead_right: bool = False
   change_finishing: int = 0
 
+  @property
+  def slow_lead(self):
+    return (self.traffic_eligible and self.lead_reliable and self.lead_id >= 0 and
+            0. <= self.lead_speed <= self.set_speed-3./3.6 and
+            max(15., self.speed) <= self.lead_distance <= 100.)
+
 
 @dataclass(frozen=True)
 class OvertakeDecision:
@@ -134,7 +140,7 @@ class OvertakePlan:
     self.slow = self.left_green = self.rear_clear = 0.
     return self.decision()
 
-  def update(self, x):
+  def update(self, x, *, confirmed_seconds=None):
     self.announce_start = False
     self.announce_return = False
     finite = all(math.isfinite(v) for v in
@@ -182,13 +188,11 @@ class OvertakePlan:
     self.rear_clear = self.rear_clear+dt if passed and right_ok else 0.
 
     if self.phase == "idle":
-      slow = (x.traffic_eligible and x.lead_reliable and x.lead_id >= 0 and
-              0. <= x.lead_speed <= x.set_speed-3./3.6 and
-              max(15.,x.speed) <= x.lead_distance <= 100.)
-      if x.lead_id != self.target_id:
-        self.slow = 0.
-        self.target_id = x.lead_id
-      self.slow = self.slow+dt if slow else 0.
+      # The live planner shares the countdown clock. Standalone replays supply only observations.
+      if confirmed_seconds is None:
+        confirmed_seconds = self.slow + dt if x.lead_id == self.target_id else 0.
+      self.target_id = x.lead_id
+      self.slow = confirmed_seconds if x.slow_lead else 0.
       if self.slow >= 3. and self.left_green >= 1.:
         self.original_speed = x.set_speed
         self.transition("signal_left",x.now,"left_permitted")

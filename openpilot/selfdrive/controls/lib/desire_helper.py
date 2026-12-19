@@ -184,7 +184,7 @@ class DesireHelper:
 
   def _update_params_periodic(self):
     if self.frame % 10 == 1:
-      self.overtake_auto_enabled = self.params.get_bool("OvertakeObservationTest")
+      self.overtake_auto_enabled = self.params.get_bool("AutomaticOvertakeEnabled")
     if self.frame % 100 == 0:
       self.laneChangeNeedTorque = self.params.get("LaneChangeRequiresTorque")
       self.laneChangeBsd = self.params.get("LaneChangeBlindspotPolicy")

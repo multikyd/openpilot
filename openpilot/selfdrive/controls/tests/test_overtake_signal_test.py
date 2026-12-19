@@ -270,6 +270,101 @@ class TestOvertakeSignalTest(unittest.TestCase):
     self.assertEqual(env['_update_driver_blinker'](helper, cs), (0, False, False))
 
 
+class TestOvertakeCountdown(unittest.TestCase):
+  def setUp(self):
+    from openpilot.selfdrive.controls.lib.overtake_plan import OvertakeInput, OvertakePlan, observe_original_vehicle
+    from openpilot.selfdrive.controls.lib.overtake_traffic import assess_traffic, OvertakeAdviceConfirmation
+
+    path = Path(__file__).parents[1]/'plannerd.py'
+    methods = [n for n in ast.parse(path.read_text(encoding='utf8')).body
+               if isinstance(n, ast.FunctionDef) and n.name in ('observe_overtake_plan', 'update_overtake_signal_test')]
+    env = dict(OvertakeInput=OvertakeInput, observe_original_vehicle=observe_original_vehicle,
+               assess_traffic=assess_traffic, OvertakeAdviceConfirmation=OvertakeAdviceConfirmation,
+               math=math, cloudlog=NS(event=lambda *a, **kw: None))
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(path), 'exec'), env)
+    self.observe, self.signal = env['observe_overtake_plan'], env['update_overtake_signal_test']
+    self.plan = OvertakePlan()
+    tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(tmp.cleanup)
+    self.test = OvertakeSignalTest(*(Path(tmp.name)/name for name in ('request', 'status', 'cancel')))
+
+    class SM(dict):
+      def all_checks(self, services): return True
+
+    class Off(str):
+      raw = 0
+
+    self.cs = NS(vEgo=27., vCruise=108., canValid=True, gearShifter='drive', doorOpen=False, seatbeltUnlatched=False,
+                 blinkerStalkSupported=True, blinkerStalkValid=True, leftBlinkerStalk=False, rightBlinkerStalk=False,
+                 steeringPressed=False, gasPressed=False, brakePressed=False, leftLaneLine=10, rightLaneLine=10,
+                 leftBlindspot=False, rightBlindspot=False, leftBlinker=False, rightBlinker=False,
+                 oemLaneChangeStateValid=True, leftOemLaneChangeReady=True, rightOemLaneChangeReady=True)
+    self.lead = NS(radarTrackId=40, vLead=24., dRel=55., present=True, radar=True, modelProb=.99)
+    self.sm = SM(carState=self.cs, carControl=NS(latActive=True, longActive=True),
+                 kisaNavigation=NS(naviHighway=True, xTurnInfo=-1, xDistToTurn=-1, roadLimitSpeedRaw=110, roadLimitSpeedValid=True),
+                 modelV2=NS(meta=NS(laneWidthLeft=3.5, laneWidthRight=3.5, laneChangeCrossed=False,
+                                    laneChangeState=Off('off'), laneChangeDirection=NS(raw=0)), laneLineProbs=[.95]*4),
+                 radarState=NS(leadOne=self.lead, leadsRight=[], frontRadarLeadsLeft=[], frontRadarLeadsRight=[],
+                               leadsCenter=[NS(present=True, radar=True, radarTrackId=50, dRel=165., vLead=30., dPath=0.)],
+                               leadsLeft=[NS(present=True, radar=True, radarTrackId=60, dRel=-65., vLead=27., dPath=3.5)]))
+
+  def tick(self, frame, enabled=True):
+    self.sm.logMonoTime = {key: 10_000_000_000 + frame*50_000_000 for key in self.sm}
+    self.observe(self.sm, self.plan, 0.)
+    self.signal(self.sm, self.test, enabled, True, self.plan.pass_advised)
+    return self.plan.advice_confirmation.countdown
+
+  def test_countdown_and_request_share_boundary(self):
+    for i in range(60):
+      self.assertEqual(self.tick(i), 3 - i//20)
+      self.assertEqual(self.plan.phase, 'idle')
+      self.assertFalse(self.plan.pass_advised)
+      self.assertFalse(self.test.request.exists())
+    self.assertEqual(self.tick(60), 0)
+    self.assertEqual(self.plan.phase, 'signal_left')
+    request = read_json(self.test.request)
+    self.assertEqual(request['action'], 'left')
+    self.assertEqual(request['deadline'], 23.)
+    self.cs.leftBlinker = True
+    for i in range(61, 96):
+      self.assertTrue(self.plan.decision().pass_advised)
+      self.assertEqual(self.tick(i), 0)
+      current = read_json(self.test.request)
+      self.assertEqual((current['id'], current['deadline']), (request['id'], request['deadline']))
+    self.assertEqual(self.plan.phase, 'enter_left')
+
+  def test_late_permission_and_new_lead_restart_confirmation(self):
+    for i in range(90):
+      self.cs.leftOemLaneChangeReady = i >= 5
+      if i == 30:
+        self.lead.radarTrackId += 1
+      self.tick(i)
+      self.assertFalse(self.plan.pass_advised)
+      self.assertFalse(self.test.request.exists())
+    self.tick(90)
+    self.assertTrue(self.plan.pass_advised)
+    self.assertEqual(self.test.lead_id, 41)
+    self.lead.radarTrackId += 1
+    self.tick(91)
+    self.assertFalse(self.plan.pass_advised)
+    self.assertIsNone(self.test.identity)
+
+  def test_blindspot_at_deadline(self):
+    for i in range(61):
+      self.cs.leftBlindspot = i == 60
+      self.tick(i)
+    self.assertFalse(self.plan.pass_advised)
+    self.assertFalse(self.test.request.exists())
+    self.cs.leftBlindspot = False
+    self.assertEqual(self.tick(61), 3)
+
+  def test_disabled_signal_stays_off_after_confirmation(self):
+    for i in range(65):
+      self.tick(i, enabled=False)
+    self.assertTrue(self.plan.pass_advised)
+    self.assertFalse(self.test.request.exists())
+
+
 class TestProductionSignalGuard(unittest.TestCase):
   def test_driver_and_stale_guards_and_io_failure(self):
     path = Path(__file__).parents[1]/'plannerd.py'

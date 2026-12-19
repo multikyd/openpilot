@@ -709,7 +709,7 @@ NORMAL 모드에서 상황에 따른 SAFE 성향 자동 조절을 허용합니�
 
 사용처: [interface.py](../../../opendbc_repo/opendbc/car/hyundai/interface.py), [kisa_agent.py](../../../openpilot/selfdrive/kisapilot/kisa_agent.py)
 
-### 추월 후보 깜빡이 시험 · `OvertakeBlinkerSignalTest`
+### 추월 후보 깜빡이 시험 · `AutomaticOvertakeEnabled`
 
 범위: 켜기/끄기 / 코드 기본값: `0`
 

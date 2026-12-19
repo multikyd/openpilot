@@ -108,12 +108,18 @@ def observe_overtake_plan(sm, plan, last_logged):
     change_completed=change_completed)
   if not hasattr(plan, 'advice_confirmation'):
     plan.advice_confirmation = OvertakeAdviceConfirmation()
+  # Continue a confirmed request for its original lead only, until the lane change starts.
+  continuing = (plan.pass_advised and plan.phase in ('signal_left', 'enter_left') and
+                not plan.running_seen and x.lead_id == plan.target_id and not x.change_running)
   plan.pass_advised = plan.advice_confirmation.update(
     now, x.enabled and x.highway and x.fresh and not x.driver_override and x.route_clear and
-    x.lead_reliable and x.traffic_eligible and x.oem_permission_valid and
+    x.slow_lead and x.oem_permission_valid and
     x.left_ready and x.left_lane_valid and not x.left_bsm and
-    70./3.6 <= x.speed <= 130./3.6 and plan.phase in ('idle', 'blocked'), x.lead_id)
-  result = plan.update(x)
+    70./3.6 <= x.speed <= 130./3.6 and (plan.phase in ('idle', 'blocked') or continuing), x.lead_id)
+  result = plan.update(x, confirmed_seconds=plan.advice_confirmation.duration if plan.pass_advised else 0.)
+  if result.phase == 'cooldown':
+    plan.pass_advised = False
+    plan.advice_confirmation.update(now, False, x.lead_id)
   candidate = (x.highway and x.speed >= 70./3.6 and x.lead_reliable and
                x.lead_speed <= x.set_speed-3./3.6)
   if candidate and now-last_logged >= 5.:
@@ -215,7 +221,7 @@ def main():
       longitudinal_planner.update(sm, driving_policy, overtake_plan.decision() if observe_overtake else None)
       signal_now = sm.logMonoTime['modelV2']*1e-9
       if signal_now-signal_test_param_time >= .5:
-        signal_test_enabled = params.get_bool('OvertakeBlinkerSignalTest')
+        signal_test_enabled = params.get_bool('AutomaticOvertakeEnabled')
         signal_test_param_time = signal_now
       lamp_confirmed = update_overtake_signal_test(
         sm, signal_test, signal_test_enabled, signal_test_supported, overtake_plan.pass_advised)
