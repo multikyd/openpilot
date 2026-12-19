@@ -880,6 +880,22 @@ def vehicle_test_preflight():
             result["fresh"] = all(sm.valid[name] and 0 <= now - sm.recv_time[name] < 0.5
                                   for name in ("carState", "carControl", "selfdriveState"))
             panda_fresh = sm.valid["pandaStates"] and 0 <= now - sm.recv_time["pandaStates"] < 1.5
+            timing = {"state": "unavailable"}
+            if panda_fresh and len(sm["pandaStates"]):
+                try:
+                    snapshot = sm["pandaStates"][0].spasTiming
+                    if not snapshot.supported:
+                        timing = {"state": "unsupported"}
+                    elif not snapshot.active:
+                        timing = {"state": "inactive"}
+                    elif snapshot.valid:
+                        timing = {"state": "active", "stock_rx": int(snapshot.stockRx),
+                                  "matched": int(snapshot.matched), "replaced": int(snapshot.replaced),
+                                  "expired": int(snapshot.expired), "cancelled": int(snapshot.cancelled),
+                                  "last_wait_us": int(snapshot.lastWaitUs), "waiting": bool(snapshot.waiting)}
+                except AttributeError:  # Old cereal schema during a staged update.
+                    timing = {"state": "unsupported"}
+            result["spas_timing"] = timing
             moving_flags = SAFETY_FLAG | TBT_SAFETY_FLAG
             moving_configured = moving_road_configured = False
             raw = params.get("CarParams") if params is not None else None
@@ -941,6 +957,17 @@ def _end_blinker_test(now):
         print("BLINKER_TEST end", flush=True)
     _vehicle_test_session = None
     _vehicle_test_cooldown = now + 1.1
+
+
+@app.route("/tests/ui", methods=["GET"])
+def vehicle_test_ui():
+    response = send_file("vehicle_tests.html", conditional=False)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+        "base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+    )
+    return response
 
 
 @app.route("/tests/capabilities", methods=["GET"])
@@ -1029,6 +1056,9 @@ def vehicle_test_blinkers():
             session = {"id": secrets.token_urlsafe(24), "owner": owner, "start": now,
                        "expires": now + LEASE_SECONDS, "deadline": now + MAX_SECONDS,
                        "action": action}
+            timing = preflight.get("spas_timing", {})
+            if timing.get("state") == "active":
+                session["timing_baseline"] = timing["matched"]
             _vehicle_test_session = session
             print(f"BLINKER_TEST start direction={action} max_seconds={MAX_SECONDS}", flush=True)
         try:
@@ -1038,6 +1068,7 @@ def vehicle_test_blinkers():
             return jsonify({"status": "request_write_failed"}), 503
         return jsonify({"status": "requested", "token": session["id"],
                         "seconds_left": max(0, session["deadline"] - now),
+                        "timing_baseline": session.get("timing_baseline"),
                         "note": "CAN request is not proof of lamp activation."})
 
 

@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>C4 기능 시험</title>
+<style>
+*{box-sizing:border-box}body{background:#101721;color:#f3f7fb;font:16px/1.5 system-ui,sans-serif;margin:auto;padding:20px 16px 40px;max-width:660px;word-break:keep-all}
+header,.row,dl{display:flex;align-items:center;gap:10px;justify-content:space-between}h1,h2,p,dl{margin:0}h1{font-size:25px}h2{font-size:21px;margin-bottom:8px}
+section{margin:16px 0;background:#1b2635;border:1px solid #314056;padding:16px;border-radius:18px}
+small,dt,p{color:#bed0df;font-size:14px}dd{margin:0;text-align:right}dl{padding:7px 0;border-bottom:1px solid #304056;font-variant-numeric:tabular-nums}
+button{border:0;border-radius:12px;font:inherit;font-weight:650;color:white;background:#354861;min-height:48px;padding:8px 14px;flex:1}
+button:disabled{opacity:.48}.hold{touch-action:none;user-select:none;-webkit-user-select:none;background:#1069b6;font-size:21px;min-height:78px}
+.hold[aria-pressed=true]{background:#007660;box-shadow:inset 0 0 0 3px #78f4ce}
+.row{margin-top:14px}#link,#timing{color:#7de3cf}#link{font-size:14px}#operation{margin:10px 0;color:#ffdc89;min-height:24px}
+#timing{margin-top:12px;border-left:3px solid;padding-left:10px;white-space:pre-line}
+input{width:100%;height:40px;accent-color:#65cafb}output{font-size:22px;font-weight:650}#preview{margin-top:12px;overflow-wrap:anywhere}
+#copy{width:100%}textarea{width:100%;height:140px}
+</style>
+<header><h1>기능 시험</h1><span id="link">C4 연결 중</span></header>
+<section>
+<h2>깜빡이</h2>
+<p>왼쪽 또는 오른쪽을 누르는 동안 최대 3초간 요청합니다. 손을 떼면 종료됩니다.</p>
+<dl><dt>기어 · 시험 조건</dt><dd id="condition">—</dd></dl>
+<dl><dt>차량 점등 관측</dt><dd id="lamps">—</dd></dl>
+<dl><dt>송신 요청 · Panda 전체 차단</dt><dd id="frames">—</dd></dl>
+<div id="timing"></div>
+<div class="row"><button class="hold" id="left" disabled>← 왼쪽</button><button class="hold" id="right" disabled>오른쪽 →</button></div>
+<div id="operation" role="status">상태 확인 중</div>
+<small>문을 닫고 안전벨트를 착용하세요. 순정 주차 기능을 종료하고 방향지시등 레버를 중립에 두세요.</small>
+</section>
+<section>
+<h2>SPAS 조향 미리보기</h2>
+<p>조향 명령을 전송하지 않고 목표각과 CAN 데이터를 확인합니다.</p>
+<dl><dt>실제 핸들 각도</dt><dd id="wheel">—</dd></dl>
+<div class="row"><button id="minus" aria-label="1도 감소">−</button><output id="angle">0°</output><button id="plus" aria-label="1도 증가">+</button></div>
+<input aria-label="목표 각도" id="target" type="range" min="-30" max="30" value="0">
+<div class="row"><button id="zero">0° 복귀</button><button id="check">미리보기</button></div>
+<p id="preview"></p>
+</section>
+<button id="copy">시험 진단 복사</button><textarea id="details" hidden readonly aria-label="시험 진단 내용"></textarea>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const write = (id, value) => { el(id).textContent = value; };
+const buttons = [el('left'), el('right')];
+let pollTimer, statusData, lastUpdate = 0, trial = null, polling = false, ready = false;
+let baseline = null, lastMatch = '—', stoppedAt = 0;
+async function api(path, body, timeout = 1000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  try {
+    const options = {cache:'no-store', signal:controller.signal};
+    if (body) Object.assign(options, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    const response = await fetch('/tests/' + path, options);
+    const data = await response.json();
+    if (!response.ok) throw Error(data.status || 'C4 응답 오류');
+    return data;
+  } finally { clearTimeout(timer); }
+}
+function stopRequest(token) {
+  if (token) fetch('/tests/blinkers', {method:'POST', keepalive:true, headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({action:'stop', token})}).catch(() => {});
+}
+function end(message = '시험 종료') {
+  const current = trial;
+  if (!current) return;
+  trial = null;
+  stoppedAt = performance.now();
+  clearTimeout(current.limit);
+  clearTimeout(current.renew);
+  stopRequest(current.token);
+  current.button.setAttribute('aria-pressed','false');
+  ready = false;
+  buttons.forEach(b => b.disabled = true);
+  write('operation', message);
+}
+async function request(current) {
+  try {
+    const action = current.token ? 'renew' : current.button.id;
+    const data = await api('blinkers', {action, token:current.token}, 550);
+    if (trial !== current) { stopRequest(data.token); return; }
+    if (data.status !== 'requested' || !data.token) return end('요청 중단');
+    current.token = data.token;
+    baseline = data.timing_baseline ?? null;
+    write('operation', current.button.textContent + ' · 남은 시간 ' + data.seconds_left.toFixed(1) + '초');
+    current.renew = setTimeout(() => request(current), 180);
+  } catch (error) {
+    if (trial === current) end('시험 중단 · ' + error.message);
+  }
+}
+for (const button of buttons) {
+  button.oncontextmenu = event => event.preventDefault();
+  button.onpointerdown = event => {
+    if (!event.isPrimary || event.button !== 0 || !ready || trial || document.hidden || performance.now()-lastUpdate > 900) return;
+    event.preventDefault();
+    button.setPointerCapture(event.pointerId);
+    button.setAttribute('aria-pressed','true');
+    baseline = null;
+    lastMatch = '—';
+    trial = {button, mode:statusData.preflight.spas_timing?.state, pointer:event.pointerId, limit:setTimeout(() => end('3초 종료'), 3000)};
+    request(trial);
+  };
+  button.onpointermove = event => {
+    if (trial?.pointer !== event.pointerId) return;
+    const r = button.getBoundingClientRect();
+    if (event.clientX < r.left || event.clientX >= r.right || event.clientY < r.top || event.clientY >= r.bottom) end();
+  };
+  for (const type of ['pointerup','pointercancel','lostpointercapture']) {
+    button.addEventListener(type, event => { if (trial?.pointer === event.pointerId) end(); });
+  }
+}
+document.addEventListener('pointerdown', event => { if (trial && trial.pointer !== event.pointerId) end(); }, true);
+for (const type of ['blur','pagehide']) window.addEventListener(type, () => end());
+document.addEventListener('visibilitychange', () => { if (document.hidden) end(); else poll(); });
+function showTiming(timing) {
+  if (timing?.state === 'active') {
+    if (baseline !== null && timing.matched >= baseline && (trial || performance.now()-stoppedAt < 500)) {
+      const count = timing.matched - baseline;
+      const delay = count ? (timing.last_wait_us / 1000).toFixed(2) + ' ms' : '—';
+      lastMatch = '매칭 ' + count + '건 · 마지막 대기 ' + delay;
+    }
+    write('timing', 'Piggyback 비송신 시험 · SPAS2 송신 차단\n' + lastMatch);
+  } else {
+    write('timing', timing?.state === 'inactive' ? '일반 시험 · 실제 점등 요청' : '비송신 상태 미확인 · 실제 점등 가능');
+  }
+}
+async function poll() {
+  if (polling || document.hidden) return;
+  clearTimeout(pollTimer);
+  polling = true;
+  try {
+    const data = await api('capabilities');
+    const p = data.preflight;
+    const test = data.tests.find(t => t.id === 'blinkers');
+    if (!p || !test) throw Error();
+    statusData = data;
+    lastUpdate = performance.now();
+    ready = !!test.transmission_enabled && p.fresh && (!stoppedAt || lastUpdate-stoppedAt >= 1100);
+    write('link','C4 연결됨');
+    write('condition', (p.gear || '—') + ' · ' + (p.reason === 'ok' ? '조건 충족' : p.reason));
+    write('lamps', !p.fresh ? '—' : '왼쪽 ' + (p.left_observed?'켜짐':'꺼짐') + ' · 오른쪽 ' + (p.right_observed?'켜짐':'꺼짐'));
+    write('frames', (p.sender?.requested_frames ?? '—') + ' / ' + (p.panda_tx_blocked ?? '—'));
+    write('wheel', p.fresh && Number.isFinite(p.steering_angle_deg) ? p.steering_angle_deg.toFixed(1)+'°' : '—');
+    showTiming(p.spas_timing);
+    if (trial && (!ready || trial.mode !== p.spas_timing?.state)) end('시험 조건 변경');
+
+    if (!trial) write('operation', ready ? '시험 가능' : data.cooldown_seconds > 0 ? '재시험 대기' : '차량 조건 및 Panda 설정 확인');
+  } catch {
+    ready = false;
+    end();
+    write('link','C4 응답 대기');
+    for (const id of ['condition','lamps','frames','timing','wheel']) write(id,'—');
+    write('operation','연결 확인 중');
+  } finally {
+    if (!trial) buttons.forEach(b => b.disabled = !ready);
+    polling = false;
+    pollTimer = setTimeout(poll, trial ? 200 : 500);
+  }
+}
+const target = el('target');
+function setAngle(value) {
+  target.value = value;
+  write('angle',target.value+'°');
+  write('preview','');
+}
+target.oninput = () => setAngle(target.value);
+el('minus').onclick = () => setAngle(+target.value-1);
+el('plus').onclick = () => setAngle(+target.value+1);
+el('zero').onclick = () => setAngle(0);
+el('check').onclick = async () => {
+  const value = +target.value;
+  try {
+    const result = await api('steering/preview',{target_angle_deg:value});
+    if (result.transmitted !== false || result.target_angle_deg !== value) throw Error();
+    if (+target.value === value) write('preview', value+'° · '+result.can_preview.data_hex);
+  } catch { write('preview','미리보기 응답을 확인하세요.'); }
+};
+el('copy').onclick = () => {
+  const area = el('details');
+  area.value = JSON.stringify({status:statusData, timing:el('timing').textContent},null,2);
+  area.hidden = false;
+  area.select();
+  if (document.execCommand('copy')) { area.hidden = true; write('copy','진단 복사 완료'); }
+};
+poll();
+</script>
+</html>

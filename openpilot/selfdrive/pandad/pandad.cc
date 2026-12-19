@@ -197,6 +197,23 @@ std::optional<bool> send_panda_states(PubMaster *pm, Panda *panda, bool is_onroa
 
   auto ps = pss[0];
   fill_panda_state(ps, panda->hw_type, health);
+  if (health.flags_pkt & HEALTH_FLAG_KYD_TIMING_SUPPORTED) {
+    auto timing = ps.initSpasTiming();
+    timing.setSupported(true);
+    if (health.flags_pkt & HEALTH_FLAG_KYD_TIMING_ACTIVE) {
+      timing.setActive(true);
+      if (auto snapshot = panda->get_spas_timing()) {
+        timing.setStockRx(snapshot->stock_rx);
+        timing.setMatched(snapshot->matched);
+        timing.setReplaced(snapshot->replaced);
+        timing.setExpired(snapshot->expired);
+        timing.setCancelled(snapshot->cancelled);
+        timing.setLastWaitUs(snapshot->last_wait_us);
+        timing.setWaiting(snapshot->waiting != 0);
+        timing.setValid(true);
+      }
+    }
+  }
 
   auto cs = std::array{ps.initCanState0(), ps.initCanState1(), ps.initCanState2()};
   for (uint32_t j = 0; j < PANDA_CAN_CNT; j++) {

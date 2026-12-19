@@ -410,6 +410,12 @@ bool safety_rx_hook(const CANPacket_t *msg) {
   current_copy = &safety_a;
   bool valid = rx_hook_copy(msg);
   (void)safety_redundancy_check(valid == valid_b);
+#if KYD_SPAS_PIGGYBACK_TEST
+  // Optional RX outside required checks, once per physical frame.
+  if (valid && valid_b && (safety_setup.current_safety_mode == SAFETY_HYUNDAI_CANFD)) {
+    kyd_spas_observe_rx(msg);
+  }
+#endif
   return valid;
 }
 
@@ -420,6 +426,13 @@ bool safety_tx_hook(CANPacket_t *msg) {
   current_copy = &safety_a;
   bool allowed = tx_hook_copy(msg);
   (void)safety_redundancy_check(allowed == allowed_b);
+#if KYD_SPAS_PIGGYBACK_TEST
+  // Evaluate both normal safety copies first. Deny even neutral/release frames.
+  if ((safety_setup.current_safety_mode == SAFETY_HYUNDAI_CANFD) && (msg->addr == 0x16aU)) {
+    kyd_spas_observe_request(allowed && allowed_b && ((msg->data[16] >> 5U) != 0U));
+    return false;
+  }
+#endif
   return allowed;
 }
 

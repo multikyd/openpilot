@@ -13,6 +13,7 @@
 #include "opendbc/safety/safety.h"
 
 #include "board/health.h"
+#include "board/kyd_spas_timing.h"
 
 #include "board/drivers/can_common.h"
 
