@@ -54,7 +54,7 @@ def log_highway_overtake_candidate(sm, last_logged):
   return stamp
 
 
-def observe_overtake_plan(sm, plan, last_logged):
+def observe_overtake_plan(sm, plan, last_logged, *, automatic_enabled=False):
   """Evaluate prerequisites only; this function cannot request any actuation."""
   now = sm.logMonoTime['modelV2']*1e-9
   cs, cc, nav = sm['carState'], sm['carControl'], sm['kisaNavigation']
@@ -105,17 +105,21 @@ def observe_overtake_plan(sm, plan, last_logged):
     rear_track_id=int(original_rear.radarTrackId) if original_rear is not None else -1,
     rear_gap=-float(original_rear.dRel) if original_rear is not None else 0.,
     change_running=change_running, change_finishing=change_finishing,
-    change_completed=change_completed)
+    change_completed=change_completed, automatic_enabled=automatic_enabled,
+    owner=int(getattr(md.meta, 'overtakeSignalOwner', -1)),
+    lane_state=int(md.meta.laneChangeState.raw), crossed=bool(md.meta.laneChangeCrossed))
   if not hasattr(plan, 'advice_confirmation'):
     plan.advice_confirmation = OvertakeAdviceConfirmation()
   # Continue a confirmed request for its original lead only, until the lane change starts.
   continuing = (plan.pass_advised and plan.phase in ('signal_left', 'enter_left') and
                 not plan.running_seen and x.lead_id == plan.target_id and not x.change_running)
-  plan.pass_advised = plan.advice_confirmation.update(
+  horizon = OvertakeAdviceConfirmation.CONFIRM_SECONDS if automatic_enabled and not continuing else 0.
+  confirmed = plan.advice_confirmation.update(
     now, x.enabled and x.highway and x.fresh and not x.driver_override and x.route_clear and
-    x.slow_lead and x.oem_permission_valid and
+    x.slow_lead_within(horizon) and x.oem_permission_valid and
     x.left_ready and x.left_lane_valid and not x.left_bsm and
     70./3.6 <= x.speed <= 130./3.6 and (plan.phase in ('idle', 'blocked') or continuing), x.lead_id)
+  plan.pass_advised = confirmed and x.slow_lead_within()
   result = plan.update(x, confirmed_seconds=plan.advice_confirmation.duration if plan.pass_advised else 0.)
   if result.phase == 'cooldown':
     plan.pass_advised = False
@@ -215,14 +219,15 @@ def main():
     if sm.updated['modelV2']:
       lateral_planner.update(sm, driving_policy)
       lateral_planner.publish(sm, pm)
-      if observe_overtake:
-        last_overtake_log = log_highway_overtake_candidate(sm, last_overtake_log)
-        last_overtake_plan_log = observe_overtake_plan(sm, overtake_plan, last_overtake_plan_log)
-      longitudinal_planner.update(sm, driving_policy, overtake_plan.decision() if observe_overtake else None)
       signal_now = sm.logMonoTime['modelV2']*1e-9
       if signal_now-signal_test_param_time >= .5:
         signal_test_enabled = params.get_bool('AutomaticOvertakeEnabled')
         signal_test_param_time = signal_now
+      if observe_overtake:
+        last_overtake_log = log_highway_overtake_candidate(sm, last_overtake_log)
+        last_overtake_plan_log = observe_overtake_plan(
+          sm, overtake_plan, last_overtake_plan_log, automatic_enabled=signal_test_enabled and signal_test_supported)
+      longitudinal_planner.update(sm, driving_policy, overtake_plan.decision() if observe_overtake else None)
       lamp_confirmed = update_overtake_signal_test(
         sm, signal_test, signal_test_enabled, signal_test_supported, overtake_plan.pass_advised)
       meta = sm['modelV2'].meta

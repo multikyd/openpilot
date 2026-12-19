@@ -41,12 +41,17 @@ class OvertakeInput:
   return_corridor_clear: bool = False
   original_ahead_right: bool = False
   change_finishing: int = 0
+  automatic_enabled: bool = False
+  owner: int = -1
+  lane_state: int = 0
+  crossed: bool = False
 
-  @property
-  def slow_lead(self):
+  def slow_lead_within(self, horizon=0.):
+    # Only evidence collection may look ahead. Requests still require the current 100 m gate.
+    closing = max(0., self.speed - self.lead_speed)
     return (self.traffic_eligible and self.lead_reliable and self.lead_id >= 0 and
             0. <= self.lead_speed <= self.set_speed-3./3.6 and
-            max(15., self.speed) <= self.lead_distance <= 100.)
+            max(15., self.speed) <= self.lead_distance <= 100. + min(30., closing * horizon))
 
 
 @dataclass(frozen=True)
@@ -64,6 +69,7 @@ class OvertakeDecision:
   announce_start: bool = False
   announce_return: bool = False
   pass_advised: bool = False
+  recovery_allowed: bool = False
 
 
 class OvertakePlan:
@@ -85,6 +91,7 @@ class OvertakePlan:
     self.lane_change_observation = LaneChangeObservation()
     self.restricted_until = -math.inf
     self.pass_advised = False
+    self.recovery = PassRecovery()
     self.announce_start = False
     self.announce_return = False
 
@@ -125,10 +132,13 @@ class OvertakePlan:
                             self.phase in ("enter_left","return_right") and not self.running_seen,
                             self.original_speed, tuple(blocked),
                             signal_direction=0 if self.finishing_seen else direction,
+                            recovery_allowed=self.recovery.active and self.phase in ("enter_left", "passing"),
                             target_speed=min(self.original_speed + 10./3.6, 130./3.6) if self.phase == "passing" else self.original_speed,
                             announce_start=self.announce_start, announce_return=self.announce_return, pass_advised=self.pass_advised)
 
   def transition(self, phase, now, reason):
+    if phase not in ("enter_left", "passing"):
+      self.recovery.reset()
     self.phase, self.since, self.reason = phase, now, reason
     self.lamp = 0.
     self.running_seen = False
@@ -179,6 +189,7 @@ class OvertakePlan:
     elif self.phase == "blocked":
       self.transition("idle",x.now,"prerequisites_available")
 
+    self.recovery.update(x, self.phase, self.target_id, self.pass_advised)
     left_ok = x.left_ready and x.left_lane_valid and not x.left_bsm
     right_ok = x.right_ready and x.right_lane_valid and not x.right_bsm
     self.left_green = self.left_green+dt if left_ok else 0.
@@ -192,7 +203,7 @@ class OvertakePlan:
       if confirmed_seconds is None:
         confirmed_seconds = self.slow + dt if x.lead_id == self.target_id else 0.
       self.target_id = x.lead_id
-      self.slow = confirmed_seconds if x.slow_lead else 0.
+      self.slow = confirmed_seconds if x.slow_lead_within() else 0.
       if self.slow >= 3. and self.left_green >= 1.:
         self.original_speed = x.set_speed
         self.transition("signal_left",x.now,"left_permitted")
@@ -279,6 +290,49 @@ def observe_original_vehicle(target_id, vehicles):
       if vehicle.dRel < 0. and (rear is None or vehicle.dRel > rear.dRel):
         rear = vehicle
   return ahead, rear
+
+
+class PassRecovery:
+  """Track a single automated left maneuver without changing the cruise target."""
+  WINDOW = 4.
+
+  def __init__(self):
+    self.reset()
+
+  def reset(self):
+    self.armed = self.started = self.active = False
+    self.deadline = None
+
+  def update(self, x, phase, target, advised):
+    if (not x.automatic_enabled or phase not in ("signal_left", "enter_left", "passing") or
+        x.right_lamp or x.left_bsm or target < 0):
+      self.reset()
+      return
+    if x.lane_state == 0:
+      # The model clears the signal owner on the first lane-keeping frame.
+      if not self.active or (phase != "passing" and x.change_completed != -1):
+        self.reset()
+        return
+    elif x.owner != target or phase == "passing":
+      self.reset()
+      return
+    elif x.lane_state == 1:  # preLaneChange
+      self.reset()
+      self.armed = advised and x.lead_id == target
+      return
+    elif not self.armed or x.change_running != -1:
+      self.reset()
+      return
+    elif x.lane_state == 2:  # Starting
+      self.started = True
+      self.active = False
+      return
+    elif not self.started or x.lane_state not in (4, 3) or not x.crossed or phase != "enter_left":
+      self.active = False
+      return
+    if self.deadline is None:
+      self.deadline = x.now + self.WINDOW
+    self.active = x.now < self.deadline
 
 
 class OvertakeAcceleration:

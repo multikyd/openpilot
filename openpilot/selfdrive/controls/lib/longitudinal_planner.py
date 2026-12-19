@@ -232,6 +232,22 @@ class LongitudinalPlanner:
       v_cruise_kph = max(v_cruise_kph, min(130., overtake.target_speed * CV.MS_TO_KPH))
     return v_cruise_kph
 
+  def _pass_recovery_allowed(self, sm, overtake, driving_policy, target, now):
+    if not (overtake and overtake.recovery_allowed and self.CP.openpilotLongitudinalControl):
+      return False
+    cs, cc, nav = sm['carState'], sm['carControl'], sm['kisaNavigation']
+    services = ('carState', 'carControl', 'controlsState', 'selfdriveState', 'radarState', 'modelV2', 'kisaNavigation')
+    return (sm.all_checks(services) and all(0. <= now-sm.logMonoTime[k]*1e-9 <= .2 for k in services) and
+            sm['selfdriveState'].enabled and cc.latActive and cc.longActive and cs.canValid and
+            not (cs.steeringPressed or cs.brakePressed or cs.gasPressed or cs.leftBlindspot or cs.rightBlinker) and
+            not (self.fcw or self.output_should_stop or sm['controlsState'].forceDecel or sm['modelV2'].action.shouldStop) and
+            not driving_policy.navigation_hold_stop and driving_policy.signal_follow.strength <= 0. and
+            driving_policy.xState not in (XState.e2eStop, XState.e2eStopped, XState.e2ePrepare) and
+            not (sm['radarState'].leadOne.present or sm['radarState'].leadTwo.present) and
+            self.cutin_anticipation.limit is None and nav.naviHighway and nav.roadLimitSpeedValid and
+            math.isfinite(target) and 70. <= nav.roadLimitSpeedRaw <= 140. and
+            cs.vEgo + 1. < min(target, cs.vCruise/3.6, nav.roadLimitSpeedRaw/3.6))
+
   def update(self, sm, driving_policy, overtake=None):
     self.mpc.mode = 'acc'
 
@@ -336,8 +352,9 @@ class LongitudinalPlanner:
                      lead_track=int(sm['radarState'].leadOne.radarTrackId),
                      normal_max=float(launch_base_accel), launch_max=float(recovery_accel))
       self._launch_follow_active = launch_active
-    recovery_accel = self.overtake_acceleration.update(
-      recovery_accel, self.dt, self.overtake_active and fresh and not reset_state and self.mpc.mode == 'acc')
+    pass_recovery = (overtake is not None and fresh and preview_valid and not reset_state and self.mpc.mode == 'acc' and
+                     0. < recovery_accel < 1. and self._pass_recovery_allowed(sm, overtake, driving_policy, v_cruise, now))
+    recovery_accel = self.overtake_acceleration.update(recovery_accel, self.dt, pass_recovery)
     if self.mpc.mode == 'acc':
       accel_limits = [A_CRUISE_MIN, recovery_accel]
       a_lat_max = 3.0

@@ -171,7 +171,7 @@ class TestPlannerRecoveryIntegration(unittest.TestCase):
                       launch_follow=NS(update=lambda **kw:kw['normal_max'],extra=0.),_launch_follow_active=False,
                       overtake_acceleration=NS(update=lambda value,*args:value),
                       turn_exit_recovery=recovery,_turn_exit_active=False,output_should_stop=False)
-    self.env = dict(np=np,self=self.planner,sm=sm,driving_policy=self.driving_policy,reset_state=False,force_slow_decel=False,
+    self.env = dict(np=np,self=self.planner,sm=sm,driving_policy=self.driving_policy,overtake=None,reset_state=False,force_slow_decel=False,
                     v_ego=6.,v_cruise=15.,ModelConstants=NS(IDX_N=33),
                     XState=NS(e2eStop=1,e2eStopped=2,e2ePrepare=3),cloudlog=MagicMock(),
                     get_future_curvature=lambda *args,**kwargs:.004,A_CRUISE_MIN=-2.,ACCEL_MIN=-3.5,ACCEL_MAX=2.,
@@ -180,6 +180,57 @@ class TestPlannerRecoveryIntegration(unittest.TestCase):
   def enabled(self):
     exec(self.block,self.env)
     return self.planner.turn_exit_recovery.update.call_args.kwargs['enabled']
+
+  def test_auto_pass_raises_acc_ceiling_before_curve_limit_and_resets_on_hazards(self):
+    import ast
+    import math
+    from openpilot.selfdrive.controls.lib.overtake_plan import OvertakeAcceleration
+
+    path = Path(__file__).parents[1]/'lib/longitudinal_planner.py'
+    method = next(n for n in ast.walk(ast.parse(path.read_text(encoding='utf8')))
+                  if isinstance(n, ast.FunctionDef) and n.name == '_pass_recovery_allowed')
+    env = dict(math=math, XState=self.env['XState'])
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), 'exec'), env)
+    planner, sm = self.planner, self.sm
+    planner._pass_recovery_allowed = lambda *args: env['_pass_recovery_allowed'](planner, *args)
+    planner.cutin_anticipation = NS(limit=None)
+    planner.overtake_acceleration = OvertakeAcceleration()
+    planner.fcw = False
+    planner.turn_exit_recovery.update.return_value = .7
+    self.driving_policy.navigation_hold_stop = False
+    sm['carControl'] = NS(latActive=True, longActive=True)
+    sm['controlsState'].forceDecel = False
+    sm['modelV2'].action = NS(shouldStop=False)
+    sm.logMonoTime = {k: 10_000_000_000 for k in sm}
+    cs, nav = sm['carState'], sm['kisaNavigation']
+    cs.vEgo, cs.vCruise, cs.canValid = 27., 110., True
+    cs.leftBlindspot = cs.steeringPressed = False
+    nav.naviHighway, nav.roadLimitSpeedValid, nav.roadLimitSpeedRaw = True, True, 110
+    self.env.update(v_ego=27., v_cruise=110./3.6, overtake=NS(recovery_allowed=True))
+
+    def ceiling():
+      exec(self.block, self.env)
+      return self.env['accel_limits'][1]
+
+    self.assertAlmostEqual(ceiling(), .7075)
+    for _ in range(50):
+      ceiling()
+    self.assertEqual(self.env['accel_limits'][1], 1.)
+    self.assertEqual(self.env['accel_limits_turns'][1], .9)
+    self.assertEqual(self.env['v_cruise'], 110./3.6)
+    for obj, name, value in ((sm['radarState'].leadOne, 'present', True), (sm['radarState'].leadTwo, 'present', True),
+                             (sm['controlsState'], 'forceDecel', True), (sm['modelV2'].action, 'shouldStop', True),
+                             (planner, 'fcw', True), (planner.cutin_anticipation, 'limit', .2),
+                             (cs, 'brakePressed', True), (cs, 'vCruise', 98.), (nav, 'roadLimitSpeedValid', False),
+                             (self.env['overtake'], 'recovery_allowed', False)):
+      with self.subTest(name=name):
+        original = getattr(obj, name)
+        setattr(obj, name, value)
+        self.assertEqual(ceiling(), .7)
+        setattr(obj, name, original)
+        self.assertAlmostEqual(ceiling(), .7075)
+    sm.logMonoTime['carControl'] -= 300_000_000
+    self.assertEqual(ceiling(), .7)
 
   def test_lateral_acceleration_cap_still_follows_recovery(self):
     self.assertTrue(self.enabled())

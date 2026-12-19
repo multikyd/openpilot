@@ -310,9 +310,80 @@ class TestOvertakeCountdown(unittest.TestCase):
 
   def tick(self, frame, enabled=True):
     self.sm.logMonoTime = {key: 10_000_000_000 + frame*50_000_000 for key in self.sm}
-    self.observe(self.sm, self.plan, 0.)
+    self.observe(self.sm, self.plan, 0., automatic_enabled=enabled)
     self.signal(self.sm, self.test, enabled, True, self.plan.pass_advised)
     return self.plan.advice_confirmation.countdown
+
+  def approach(self, speed):
+    self.cs.vCruise = speed
+    self.cs.vEgo = speed/3.6
+    self.lead.vLead = 80./3.6
+    self.sm['radarState'].leadsCenter[0].dRel = 210.
+    for i in range(61):
+      self.lead.dRel = 100. + (self.cs.vEgo-self.lead.vLead)*((60-i)/20.)
+      count = self.tick(i)
+      if i < 60:
+        self.assertEqual(count, 3 - i//20)
+        self.assertFalse(self.plan.pass_advised)
+        self.assertFalse(self.test.request.exists())
+    self.assertEqual(self.plan.phase, 'signal_left')
+    self.assertTrue(self.plan.pass_advised)
+    self.assertEqual(read_json(self.test.request)['action'], 'left')
+
+  def test_100_approaching_80(self):
+    self.approach(100.)
+
+  def test_110_approaching_80(self):
+    self.approach(110.)
+
+  def test_no_request_if_still_outside_100m(self):
+    self.lead.dRel = 105.
+    self.sm['radarState'].leadsCenter[0].dRel = 210.
+    for i in range(80):
+      self.tick(i)
+      self.assertFalse(self.plan.pass_advised)
+      self.assertFalse(self.test.request.exists())
+
+  def change_frame(self, i, state, crossed=False, owner=40, enabled=True):
+    meta = self.sm['modelV2'].meta
+    meta.laneChangeState = NS(raw=state)
+    meta.laneChangeDirection = NS(raw=1 if state else 0)
+    meta.laneChangeCrossed = crossed
+    meta.overtakeSignalOwner = owner if state else -1
+    self.tick(i, enabled)
+    return self.plan.decision().recovery_allowed
+
+  def automated_start(self, owner=40):
+    for i in range(61):
+      self.tick(i)
+    self.cs.leftBlinker = True
+    for i in range(61, 95):
+      self.assertFalse(self.change_frame(i, 1, owner=owner))
+    self.assertEqual(self.plan.phase, 'enter_left')
+    self.assertFalse(self.change_frame(95, 2, owner=owner))
+
+  def test_crossed_merge_and_same_deadline_after_finishing(self):
+    self.automated_start()
+    self.assertFalse(self.change_frame(96, 4))
+    self.assertTrue(self.change_frame(97, 4, True))
+    self.assertTrue(self.change_frame(98, 3, True))
+    self.cs.leftBlinker = False
+    for i in range(99, 177):
+      self.assertTrue(self.change_frame(i, 0))
+    self.assertEqual(self.plan.phase, 'passing')
+    self.assertFalse(self.change_frame(177, 0))
+
+  def test_skipped_merge_and_switch_off(self):
+    self.automated_start()
+    self.assertTrue(self.change_frame(96, 3, True))
+    self.assertFalse(self.change_frame(97, 3, True, enabled=False))
+    self.assertFalse(self.change_frame(98, 3, True))
+
+  def test_manual_change_has_no_recovery(self):
+    self.automated_start(owner=-1)
+    self.assertFalse(self.change_frame(96, 4, True, owner=-1))
+    self.assertFalse(self.change_frame(97, 3, True, owner=-1))
+    self.assertFalse(self.change_frame(98, 0))
 
   def test_countdown_and_request_share_boundary(self):
     for i in range(60):
