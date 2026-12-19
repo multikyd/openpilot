@@ -38,6 +38,8 @@ class BookmarkUploader:
     self.params,self.publish,self.key_dir=params,publish,Path(key_dir)
     self.preserved,self.client_factory,self.clock=preserved,client_factory,clock
     self.lock=threading.RLock()
+    self.scan_lock=threading.Lock()
+    self.transfer_lock=threading.Lock()
     self.stop_event=threading.Event()
     self.cancel=threading.Event()
     self.state={'version':1,'jobs':{}}
@@ -58,6 +60,9 @@ class BookmarkUploader:
       try: state=json.loads(path.read_text(encoding='utf8'))
       except (OSError, ValueError): raise TransferError('QUEUE_INVALID') from None
       if state.get('version')!=1 or not isinstance(state.get('jobs'),dict): raise TransferError('QUEUE_INVALID')
+      cancelled=state.get('cancelled',[])
+      if not isinstance(cancelled,list) or not all(isinstance(k,str) for k in cancelled):
+        raise TransferError('QUEUE_INVALID')
       self.state=state
       for job in self.state['jobs'].values():
         if job['state']=='uploading': job.update(state='ready',retry_at=0)
@@ -93,14 +98,54 @@ class BookmarkUploader:
               'uploading':sending,'recording_wait':sum(j['state']=='waiting' for j in pending),
               'other_destination_pending':sum(j['state']!='done' and j['destination']!=dest for j in self.state['jobs'].values())}
 
+  def reset_preview(self):
+    with self.lock:
+      if not self.loaded:raise TransferError('QUEUE_UNAVAILABLE')
+      dest=destination_id(self.config())
+      ids=sorted(k for k,j in self.state['jobs'].items() if j['destination']==dest and j['state']!='done')
+      token=hashlib.sha256(json.dumps([dest,ids]).encode()).hexdigest()
+      return ids,token
+
+  def reset_pending(self, token):
+    # Never race a ZIP build, remote probe or transfer. Refuse instead of
+    # reporting a cancellation after bytes may already have been sent.
+    if not self.scan_lock.acquire(False):raise TransferError('TRANSFER_BUSY')
+    try:
+      if not self.transfer_lock.acquire(False):raise TransferError('TRANSFER_BUSY')
+      try:
+        with self.lock:
+          ids,current=self.reset_preview()
+          if token!=current:raise TransferError('QUEUE_CHANGED')
+          if not ids:return 0
+          removed=set(ids)
+          replacement=dict(self.state, jobs={k:j for k,j in self.state['jobs'].items() if k not in removed},
+                           cancelled=sorted(removed.union(self.state.get('cancelled',[]))))
+          path=self.spool/'queue.json'
+          if path.is_symlink():raise TransferError('QUEUE_INVALID')
+          atomic_write(self.spool/'queue.before-reset.json',path.read_bytes())
+          self.params.put_bool('KisaBookmarkUploadEnabled',False,block=True)
+          atomic_write(path,json.dumps(replacement,ensure_ascii=False,sort_keys=True).encode('utf8'))
+          self.state=replacement
+          self.verify_pending.difference_update(removed)
+          for identity in removed:self.observed.pop(identity,None)
+          self.error=''
+          self.last_done=0.
+      finally:
+        self.transfer_lock.release()
+    finally:
+      self.scan_lock.release()
+    self.publish(self.summary())
+    return len(ids)
+
   def discover(self, config):
     dest=destination_id(config)
     changed=False
+    cancelled=set(self.state.get('cancelled',[]))
     for directory in self.root.iterdir():
       parsed=split_segment(directory.name)
       if not parsed or directory.is_symlink() or not directory.is_dir() or not self.preserved(directory):continue
       identity=hashlib.sha256((dest+'\n'+directory.name).encode()).hexdigest()[:32]
-      if identity not in self.state['jobs']:
+      if identity not in self.state['jobs'] and identity not in cancelled:
         if len(self.state['jobs'])>=10000: raise TransferError('QUEUE_FULL')
         # Until the closed log reveals the event time, protect the previous
         # segment conservatively too. Never wait for/protect the successor.
@@ -186,6 +231,9 @@ class BookmarkUploader:
       temporary.unlink(missing_ok=True)
 
   def scan_step(self):
+    with self.scan_lock:return self._scan_step()
+
+  def _scan_step(self):
     if not self.loaded:self.load()
     if not self.params.get_bool('KisaBookmarkUploadEnabled'):
       self.cancel.set()
@@ -208,6 +256,9 @@ class BookmarkUploader:
           self.save()
 
   def upload_step(self):
+    with self.transfer_lock:return self._upload_step()
+
+  def _upload_step(self):
     if not self.loaded or not self.params.get_bool('KisaBookmarkUploadEnabled'):return False
     config=self.config()
     with self.lock:

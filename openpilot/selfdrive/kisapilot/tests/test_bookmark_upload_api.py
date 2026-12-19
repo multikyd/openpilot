@@ -44,6 +44,25 @@ class TestUploadApi(unittest.TestCase):
     (self.keys/'known_hosts').write_text('trusted')
     self.assertEqual(self.client.post('/bookmarks/server/config',json=body).status_code,200)
 
+  def test_reset_only_confirmed_destination_without_sending(self):
+    worker=self.api.worker
+    worker.load()
+    from openpilot.selfdrive.kisapilot.bookmark_sftp import destination_id
+    dest=destination_id(worker.config())
+    worker.state['jobs']={str(i):dict(id=str(i),state='waiting',destination=dest,error='PREPARE_FAILED') for i in range(51)}
+    worker.state['jobs']['other']=dict(state='waiting',destination='other')
+    worker.save()
+    url='/bookmarks/server/reset'
+    preview=self.client.get(url).json
+    self.assertEqual(preview['pending'],51)
+    self.assertEqual(self.client.post(url,json=preview).status_code,409)
+    self.assertEqual(self.client.post(url,json=dict(confirm=True,token='wrong')).status_code,409)
+    response=self.client.post(url,json=dict(confirm=True,token=preview['token']))
+    self.assertEqual(response.json,dict(ok=True,cancelled=51))
+    self.assertEqual(worker.summary()['pending'],0)
+    self.assertEqual(worker.summary()['other_destination_pending'],1)
+    self.assertEqual(worker.summary()['error'],'')
+
   def test_status_response_never_contains_server_fields_or_key_contents(self):
     response=self.client.get('/bookmarks/server/status')
     self.assertEqual(response.status_code,200)

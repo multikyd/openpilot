@@ -56,6 +56,49 @@ class TestBookmarkUpload(unittest.TestCase):
 
   def job(self):return next(iter(self.worker.state['jobs'].values()))
 
+  def test_reset_preserves_files_and_never_rediscovers_cancelled_jobs(self):
+    self.segment(1,True)
+    self.prepare()
+    self.worker.upload_step()
+    path=self.segment(2,True)
+    self.prepare()
+    ids,token=self.worker.reset_preview()
+    job=self.worker.state['jobs'][ids[0]]
+    archive=self.worker.spool/job['archive']
+    job.update(state='retry',error='SFTP_FAILED')
+    self.worker.save()
+    self.assertEqual(self.worker.reset_pending(token),1)
+    self.assertFalse(self.params.get_bool('KisaBookmarkUploadEnabled'))
+    self.assertEqual(self.worker.summary()['error'],'')
+    self.assertTrue(archive.exists())
+    self.assertTrue((path/'qcamera.ts').exists())
+    self.assertIn(ids[0],json.loads((self.worker.spool/'queue.before-reset.json').read_text())['jobs'])
+    self.params.put_bool('KisaBookmarkUploadEnabled',True)
+    self.worker=self.new_worker()
+    self.prepare()
+    self.assertFalse(self.worker.upload_step())
+    self.assertEqual(self.worker.summary()['done'],1)
+    self.assertEqual(self.worker.summary()['pending'],0)
+    self.assertEqual(len(self.sent),1)
+    self.segment(3,True)
+    self.prepare()
+    self.assertTrue(self.worker.upload_step())
+    self.assertEqual(len(self.sent),2)
+
+  def test_reset_refuses_busy_or_changed_queue(self):
+    self.segment(1,True)
+    self.worker.scan_step()
+    _,token=self.worker.reset_preview()
+    for lock in (self.worker.transfer_lock,self.worker.scan_lock):
+      with lock,self.assertRaisesRegex(TransferError,'TRANSFER_BUSY'):
+        self.worker.reset_pending(token)
+    self.segment(2,True)
+    self.worker.scan_step()
+    with self.assertRaisesRegex(TransferError,'QUEUE_CHANGED'):
+      self.worker.reset_pending(token)
+    self.assertEqual(self.worker.summary()['pending'],2)
+    self.assertTrue(self.params.get_bool('KisaBookmarkUploadEnabled'))
+
   def test_locked_segment_never_prepares_even_after_long_wait(self):
     path=self.segment(1,True,True)
     self.prepare();self.now+=1000;self.worker.scan_step()

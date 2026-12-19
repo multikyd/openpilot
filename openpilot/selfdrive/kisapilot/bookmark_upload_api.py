@@ -84,7 +84,19 @@ class UploadApi:
     @app.route('/bookmarks/server/status',methods=['GET'])
     @guarded
     def server_status():
-      return jsonify(dict(self.worker.summary(),connection_test=self.test_result))
+      return jsonify(dict(self.worker.summary(),connection_test=self.test_result,reset_supported=True))
+
+    @app.route('/bookmarks/server/reset',methods=['GET','POST'])
+    @guarded
+    def server_reset():
+      if request.method=='GET':
+        ids,token=self.worker.reset_preview()
+        return jsonify({'pending':len(ids),'token':token})
+      if request.content_length is None or request.content_length>512:raise TransferError('INVALID_CONFIRMATION')
+      body=request.get_json(silent=True)
+      if not isinstance(body,dict) or body.get('confirm') is not True:raise TransferError('INVALID_CONFIRMATION')
+      count=self.worker.reset_pending(body.get('token'))
+      return jsonify({'ok':True,'cancelled':count})
 
     @app.route('/bookmarks/server/keys',methods=['GET'])
     @guarded
