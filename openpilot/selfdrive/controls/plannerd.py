@@ -187,7 +187,7 @@ def main():
                            poll='modelV2', ignore_avg_freq=['radarState'],
                            ignore_alive=['leadBrakeObservation'], ignore_valid=['leadBrakeObservation'])
   driving_policy = KisaLongitudinalPolicy()
-  observe_overtake = CP.carFingerprint == 'HYUNDAI_IONIQ_5_PE' and CP.openpilotLongitudinalControl
+  observe_overtake = CP.openpilotLongitudinalControl
   last_overtake_log = -1.
   overtake_plan = OvertakePlan()
   last_overtake_plan_log = -1.

@@ -464,8 +464,7 @@ class CarController(CarControllerBase):
     self.next_spas_poll_nanos += SPAS_PERIOD_NS
     self.last_spas_poll_nanos = now_nanos
     now = now_nanos / 1e9
-    test_supported = (self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_5_PE and
-                      any(int(c.safetyParam) & SAFETY_FLAG for c in self.CP.safetyConfigs) and
+    test_supported = (any(int(c.safetyParam) & SAFETY_FLAG for c in self.CP.safetyConfigs) and
                       not (self.CP.flags & HyundaiFlags.CANFD_ENABLE_BLINKERS) and
                       self.CAN.ECAN % 4 == (1 if lka_steering and not camera_scc else 0))
     stock_fresh = 0 <= now - getattr(CS, "stock_spas_time", 0) < .25

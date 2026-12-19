@@ -555,7 +555,7 @@ class CarState(CarStateBase):
       corner = False
       self.adrv_info_161 = cp_cam.vl["CCNC_0x161"] if self.CCNC_0x161 else None
       self.adrv_info_162 = cp_cam.vl["CCNC_0x162"] if self.CCNC_0x162 else None
-      if self.adrv_info_161 is not None:
+      if self.adrv_info_162 is not None:
         ret.leftLongDist = self.lf_distance = self.adrv_info_162["LEAD_LEFT_DISTANCE"]
         ret.rightLongDist = self.rf_distance = self.adrv_info_162["LEAD_RIGHT_DISTANCE"]
         self.lr_distance = self.adrv_info_162["LEAD_LEFT_REAR_DISTANCE"]
