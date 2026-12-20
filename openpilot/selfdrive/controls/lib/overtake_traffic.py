@@ -80,7 +80,7 @@ def assess_traffic(*, ego_speed, fresh, limit_valid, road_limit, set_speed, lead
 
 
 class OvertakeAdviceConfirmation:
-  """Confirm sustained evidence for the same lead; invalidate immediately on loss."""
+  """Count only verified intervals. A brief confidence dip cannot authorize a request."""
   CONFIRM_SECONDS = 3.
 
   @property
@@ -93,18 +93,55 @@ class OvertakeAdviceConfirmation:
     self.previous = None
     self.lead_id = -1
     self.duration = 0.
+    self.last_good = None
+    self.paused = self.used_pause = False
 
-  def update(self, now, eligible, lead_id):
-    if not math.isfinite(now):
+  def _same_distant_track(self, now, lead, center):
+    if self.last_good is None:
+      return False
+    stamp, distance, speed = self.last_good
+    if not (0. <= now-stamp <= .16 and distance >= 100. and lead.dRel >= 100. and
+            abs(distance-lead.dRel) <= 3. and abs(speed-lead.vLead) <= 1.):
+      return False
+    matched = False
+    for track in center:
+      if not track.present or not track.radar:
+        continue
+      if track.radarTrackId == self.lead_id:
+        matched = abs(track.dPath) <= .8 and abs(track.dRel-lead.dRel) <= 1.
+      elif 0. < track.dRel < lead.dRel and abs(track.dPath) <= 1.5:
+        return False
+    return matched
+
+  def update(self, now, eligible, lead_id, lead=None, center=()):
+    dt = 0. if self.previous is None else now-self.previous
+    if not math.isfinite(now) or not eligible or lead_id < 0 or not 0. <= dt <= .2:
       self.__init__()
       return False
-    dt = 0. if self.previous is None else now-self.previous
-    self.previous = now
-    if not eligible or lead_id < 0 or not 0. <= dt <= .2:
-      self.lead_id, self.duration = -1, 0.
-      return False
     if self.lead_id != lead_id:
-      self.lead_id, self.duration = lead_id, 0.
-    else:
-      self.duration += dt
+      self.__init__()
+      self.lead_id = lead_id
+      dt = 0.
+    self.previous = now
+    if lead is not None:
+      if not (lead.present and lead.radar and lead.radarTrackId == lead_id and math.isfinite(lead.modelProb)):
+        self.__init__()
+        return False
+      if lead.modelProb < .9:
+        # One short interruption during acquisition only. Never hold an existing recommendation.
+        if (.85 <= lead.modelProb and .5 <= self.duration < self.CONFIRM_SECONDS and not self.used_pause
+            and self._same_distant_track(now, lead, center)):
+          self.paused = True
+          self.duration = min(self.duration, self.CONFIRM_SECONDS - 1.)
+        else:
+          self.__init__()
+        return False
+      if self.paused:
+        if not self._same_distant_track(now, lead, center):
+          self.__init__()
+          return False
+        self.paused, self.used_pause = False, True
+        dt = 0.
+      self.last_good = now, lead.dRel, lead.vLead
+    self.duration += dt
     return self.duration >= self.CONFIRM_SECONDS

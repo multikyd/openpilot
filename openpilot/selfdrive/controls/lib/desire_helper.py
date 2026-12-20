@@ -5,6 +5,7 @@ import numpy as np
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.common.params import Params
 from openpilot.selfdrive.controls.lib.overtake_traffic import _left_conflict
+from openpilot.selfdrive.controls.lib.overtake_plan import overtake_request_distance
 from collections import deque
 
 LaneChangeState = log.LaneChangeState
@@ -437,7 +438,7 @@ class DesireHelper:
       self.turn_direction = self.lane_change_direction = direction
     return True
 
-  def _observe_overtake(self, cs, radar, lateral_active, busy):
+  def _observe_overtake(self, cs, radar, lateral_active, busy, follow_time=0.):
     """Left-only diagnostic. Never feed the result into the maneuver state machine."""
     self.overtake_ready = False
     self.desireLog = self.desireLog.partition(" | SIM-L:")[0]
@@ -459,7 +460,8 @@ class DesireHelper:
       reason = "vehicle_guard"
     elif not cs.blinkerStalkSupported or not cs.blinkerStalkValid or cs.leftBlinker or cs.rightBlinker:
       reason = "indicator_busy_or_unknown"
-    elif not (lead.present and lead.radar and lead.radarTrackId >= 0 and lead.modelProb >= .9 and 15 <= lead.dRel <= 100):
+    elif not (lead.present and lead.radar and lead.radarTrackId >= 0 and lead.modelProb >= .9 and
+              max(15., cs.vEgo) <= lead.dRel <= overtake_request_distance(cs.vEgo, lead.vLead, follow_time)):
       reason = "lead_unreliable"
     elif not 70 / 3.6 <= cs.vEgo <= 130 / 3.6:
       reason = "speed"
@@ -579,7 +581,7 @@ class DesireHelper:
         self._end_maneuver(navigation, completed=True)
 
   def update(self, carstate, modeldata, lateral_active, lane_change_prob, kisaNavigation, radarState, *,
-             pass_advised: bool = False, overtake_lamp_lead: int = -1):
+             pass_advised: bool = False, overtake_lamp_lead: int = -1, overtake_follow_time: float = 0.):
     # Advisory only. Lane change requests still come from the driver or ATC.
     self.overtake_advised = bool(pass_advised)
     self.frame += 1
@@ -779,5 +781,6 @@ class DesireHelper:
       self.overtake_signal_owner = (overtake_lamp_lead if overtake_enabled and
                                     self.lane_change_state == LaneChangeState.preLaneChange else -1)
 
-    self._observe_overtake(carstate, radarState, lateral_active, desire_enabled or driver_blinker_state != BLINKER_NONE)
+    self._observe_overtake(carstate, radarState, lateral_active, desire_enabled or driver_blinker_state != BLINKER_NONE,
+                           overtake_follow_time)
     self._update_overtake_request(driver_blinker_state)

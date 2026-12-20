@@ -7,6 +7,17 @@ from dataclasses import dataclass
 import math
 
 
+def overtake_request_distance(speed, lead_speed, follow_time):
+  """Nominal request window in metres, independent of the longitudinal braking limits."""
+  if not all(map(math.isfinite, (speed, lead_speed, follow_time))) or min(speed, lead_speed) < 0. or not .3 <= follow_time <= 4.:
+    return 0.
+  closing = max(0., speed - lead_speed)
+  # Equal nominal braking (2.5 m/s²), plus six seconds of closing for prediction and lateral motion.
+  gap = 2.5 + speed * follow_time
+  approach = closing * ((speed + lead_speed) / 5. + 6.)
+  return min(180., max(70., gap + approach))
+
+
 @dataclass(frozen=True)
 class OvertakeInput:
   now: float
@@ -45,13 +56,19 @@ class OvertakeInput:
   owner: int = -1
   lane_state: int = 0
   crossed: bool = False
+  follow_time: float = 1.3
+
+  def distance_limit(self, horizon=0.):
+    request = overtake_request_distance(self.speed, self.lead_speed, self.follow_time)
+    return min(200., request + max(0., self.speed - self.lead_speed) * horizon) if request else 0.
 
   def slow_lead_within(self, horizon=0.):
-    # Only evidence collection may look ahead. Requests still require the current 100 m gate.
-    closing = max(0., self.speed - self.lead_speed)
-    return (self.traffic_eligible and self.lead_reliable and self.lead_id >= 0 and
+    return self.lead_reliable and self.in_approach_window(horizon)
+
+  def in_approach_window(self, horizon):
+    return (self.traffic_eligible and self.lead_id >= 0 and
             0. <= self.lead_speed <= self.set_speed-3./3.6 and
-            max(15., self.speed) <= self.lead_distance <= 100. + min(30., closing * horizon))
+            max(15., self.speed) <= self.lead_distance <= self.distance_limit(horizon))
 
 
 @dataclass(frozen=True)

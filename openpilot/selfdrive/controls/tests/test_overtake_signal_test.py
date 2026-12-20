@@ -308,20 +308,23 @@ class TestOvertakeCountdown(unittest.TestCase):
                                leadsCenter=[NS(present=True, radar=True, radarTrackId=50, dRel=165., vLead=30., dPath=0.)],
                                leadsLeft=[NS(present=True, radar=True, radarTrackId=60, dRel=-65., vLead=27., dPath=3.5)]))
 
-  def tick(self, frame, enabled=True):
+  def tick(self, frame, enabled=True, follow_time=1.3):
     self.sm.logMonoTime = {key: 10_000_000_000 + frame*50_000_000 for key in self.sm}
-    self.observe(self.sm, self.plan, 0., automatic_enabled=enabled)
+    self.observe(self.sm, self.plan, 0., automatic_enabled=enabled, follow_time=follow_time)
     self.signal(self.sm, self.test, enabled, True, self.plan.pass_advised)
     return self.plan.advice_confirmation.countdown
 
-  def approach(self, speed):
+  def approach(self, speed, request, follow_time=1.3):
     self.cs.vCruise = speed
     self.cs.vEgo = speed/3.6
     self.lead.vLead = 80./3.6
-    self.sm['radarState'].leadsCenter[0].dRel = 210.
+    # Both adjacent flows are faster, so the test needs no fictitious distant center track.
+    radar = self.sm['radarState']
+    radar.leadsCenter = []
+    radar.leadsRight = [NS(present=True, radar=True, radarTrackId=61, dRel=75., vLead=29., dPath=-3.5)]
     for i in range(61):
-      self.lead.dRel = 100. + (self.cs.vEgo-self.lead.vLead)*((60-i)/20.)
-      count = self.tick(i)
+      self.lead.dRel = request + (self.cs.vEgo-self.lead.vLead)*((60-i)/20.)
+      count = self.tick(i, follow_time=follow_time)
       if i < 60:
         self.assertEqual(count, 3 - i//20)
         self.assertFalse(self.plan.pass_advised)
@@ -331,18 +334,64 @@ class TestOvertakeCountdown(unittest.TestCase):
     self.assertEqual(read_json(self.test.request)['action'], 'left')
 
   def test_100_approaching_80(self):
-    self.approach(100.)
+    self.approach(100., 127.49)
 
   def test_110_approaching_80(self):
-    self.approach(110.)
+    self.approach(110., 175.)
 
-  def test_no_request_if_still_outside_100m(self):
-    self.lead.dRel = 105.
+  def test_short_gap_approaching_80(self):
+    self.approach(100., 116.38, .9)
+
+  def test_follow_time_shifts_both_limits(self):
+    from openpilot.selfdrive.controls.lib.overtake_plan import OvertakeInput
+    for speed in (100., 110.):
+      limits = [OvertakeInput(now=0., speed=speed/3.6, lead_speed=80./3.6, follow_time=tf)
+                for tf in (.9, 1.1, 1.3, 1.6)]
+      for horizon in (0., 3.):
+        distances = [x.distance_limit(horizon) for x in limits]
+        self.assertEqual(distances, sorted(distances))
+        self.assertLess(distances[0], distances[-1])
+        self.assertLessEqual(distances[-1], 200. if horizon else 180.)
+    for tf in (0., float('nan'), float('inf')):
+      self.assertEqual(OvertakeInput(now=0., speed=30., lead_speed=22., follow_time=tf).distance_limit(3.), 0.)
+
+  def test_unstable_distant_lead_needs_full_confirmation(self):
+    self.cs.vEgo, self.cs.vCruise = 110./3.6, 110.
+    self.lead.vLead, self.lead.dRel = 86./3.6, 138.
+    self.sm['radarState'].leadsCenter[0].dRel = 215.
+    for i in range(120):
+      self.lead.modelProb = .89 if i == 59 else .95
+      self.lead.dRel = 138. - i/3.
+      self.tick(i)
+      self.assertFalse(self.test.request.exists())
+    self.tick(120)
+    self.assertTrue(self.test.request.exists())
+
+  def test_no_request_outside_adaptive_distance(self):
+    self.lead.dRel = 90.
     self.sm['radarState'].leadsCenter[0].dRel = 210.
     for i in range(80):
       self.tick(i)
       self.assertFalse(self.plan.pass_advised)
       self.assertFalse(self.test.request.exists())
+
+  def test_desire_helper_uses_the_same_gap(self):
+    from openpilot.selfdrive.controls.lib.overtake_plan import overtake_request_distance
+    from openpilot.selfdrive.controls.lib.overtake_traffic import _left_conflict
+    path = Path(__file__).parents[1]/'lib/desire_helper.py'
+    method = next(n for n in ast.walk(ast.parse(path.read_text(encoding='utf8')))
+                  if isinstance(n, ast.FunctionDef) and n.name == '_observe_overtake')
+    env = dict(overtake_request_distance=overtake_request_distance, _left_conflict=_left_conflict,
+               LaneChangeState=NS(off=0), TurnDirection=NS(none=0))
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), 'exec'), env)
+    dh = NS(overtake_auto_enabled=True, overtake_test_enabled=False, overtake_advised=True, desireLog='',
+            overtake_sim_lead=-1, lane_change_state=0, turn_direction=0, desire_disable_count=0,
+            available_left_lane=True, blindspot_detected_counter=0)
+    self.cs.vEgo = 100./3.6
+    self.lead.vLead, self.lead.dRel = 80./3.6, 122.
+    for follow, expected in ((.9, False), (1.3, True), (0., False)):
+      env['_observe_overtake'](dh, self.cs, self.sm['radarState'], True, False, follow)
+      self.assertEqual(dh.overtake_ready, expected)
 
   def change_frame(self, i, state, crossed=False, owner=40, enabled=True):
     meta = self.sm['modelV2'].meta

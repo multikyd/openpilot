@@ -19,7 +19,7 @@ import openpilot.cereal.messaging as messaging
 from openpilot.selfdrive.kisapilot.driving_policy import KisaLongitudinalPolicy
 
 
-def log_highway_overtake_candidate(sm, last_logged):
+def log_highway_overtake_candidate(sm, last_logged, distance_limit):
   # KYD: record candidates independently of the signal and actuation paths.
   stamp = sm.logMonoTime["modelV2"] * 1e-9
   required = ("carState", "carControl", "kisaNavigation", "radarState")
@@ -38,7 +38,7 @@ def log_highway_overtake_candidate(sm, last_logged):
     return last_logged
   if not (70. <= ego_speed <= cruise_speed + 5. and cruise_speed <= V_CRUISE_MAX):
     return last_logged
-  if not (0. <= front_speed <= cruise_speed - 10. and 10. <= front.dRel <= 100. and front.modelProb >= .9):
+  if not (0. <= front_speed <= cruise_speed - 10. and 10. <= front.dRel <= distance_limit and front.modelProb >= .9):
     return last_logged
   if not math.isfinite(front.vRel):
     return last_logged
@@ -54,7 +54,7 @@ def log_highway_overtake_candidate(sm, last_logged):
   return stamp
 
 
-def observe_overtake_plan(sm, plan, last_logged, *, automatic_enabled=False):
+def observe_overtake_plan(sm, plan, last_logged, *, automatic_enabled=False, follow_time=1.3):
   """Evaluate prerequisites only; this function cannot request any actuation."""
   now = sm.logMonoTime['modelV2']*1e-9
   cs, cc, nav = sm['carState'], sm['carControl'], sm['kisaNavigation']
@@ -105,7 +105,7 @@ def observe_overtake_plan(sm, plan, last_logged, *, automatic_enabled=False):
     rear_track_id=int(original_rear.radarTrackId) if original_rear is not None else -1,
     rear_gap=-float(original_rear.dRel) if original_rear is not None else 0.,
     change_running=change_running, change_finishing=change_finishing,
-    change_completed=change_completed, automatic_enabled=automatic_enabled,
+    change_completed=change_completed, automatic_enabled=automatic_enabled, follow_time=follow_time,
     owner=int(getattr(md.meta, 'overtakeSignalOwner', -1)),
     lane_state=int(md.meta.laneChangeState.raw), crossed=bool(md.meta.laneChangeCrossed))
   if not hasattr(plan, 'advice_confirmation'):
@@ -114,11 +114,13 @@ def observe_overtake_plan(sm, plan, last_logged, *, automatic_enabled=False):
   continuing = (plan.pass_advised and plan.phase in ('signal_left', 'enter_left') and
                 not plan.running_seen and x.lead_id == plan.target_id and not x.change_running)
   horizon = OvertakeAdviceConfirmation.CONFIRM_SECONDS if automatic_enabled and not continuing else 0.
+  plan.observation_distance = x.distance_limit(horizon)
   confirmed = plan.advice_confirmation.update(
     now, x.enabled and x.highway and x.fresh and not x.driver_override and x.route_clear and
-    x.slow_lead_within(horizon) and x.oem_permission_valid and
+    x.in_approach_window(horizon) and x.oem_permission_valid and
     x.left_ready and x.left_lane_valid and not x.left_bsm and
-    70./3.6 <= x.speed <= 130./3.6 and (plan.phase in ('idle', 'blocked') or continuing), x.lead_id)
+    70./3.6 <= x.speed <= 130./3.6 and (plan.phase in ('idle', 'blocked') or continuing), x.lead_id,
+    lead, radar.leadsCenter)
   plan.pass_advised = confirmed and x.slow_lead_within()
   result = plan.update(x, confirmed_seconds=plan.advice_confirmation.duration if plan.pass_advised else 0.)
   if result.phase == 'cooldown':
@@ -140,7 +142,8 @@ def observe_overtake_plan(sm, plan, last_logged, *, automatic_enabled=False):
                    change_running=change_running, change_finishing=change_finishing,
                    change_completed=change_completed, original_ahead_right=original_ahead,
                    original_rear_track=x.rear_track_id, original_rear_gap_m=x.rear_gap,
-                   original_lead=x.lead_id, lead_distance_m=x.lead_distance,
+                   original_lead=x.lead_id, lead_distance_m=x.lead_distance, follow_time_s=x.follow_time,
+                   observation_m=plan.observation_distance, request_m=x.distance_limit(),
                    speed_kph=x.speed*3.6, setting_kph=x.set_speed*3.6)
     return now
   return last_logged
@@ -224,9 +227,11 @@ def main():
         signal_test_enabled = params.get_bool('AutomaticOvertakeEnabled')
         signal_test_param_time = signal_now
       if observe_overtake:
-        last_overtake_log = log_highway_overtake_candidate(sm, last_overtake_log)
+        # Use the last completed MPC cycle, including speed-dependent and E2E AUTO gap selection.
         last_overtake_plan_log = observe_overtake_plan(
-          sm, overtake_plan, last_overtake_plan_log, automatic_enabled=signal_test_enabled and signal_test_supported)
+          sm, overtake_plan, last_overtake_plan_log, automatic_enabled=signal_test_enabled and signal_test_supported,
+          follow_time=float(longitudinal_planner.mpc.t_follow))
+        last_overtake_log = log_highway_overtake_candidate(sm, last_overtake_log, overtake_plan.observation_distance)
       longitudinal_planner.update(sm, driving_policy, overtake_plan.decision() if observe_overtake else None)
       lamp_confirmed = update_overtake_signal_test(
         sm, signal_test, signal_test_enabled, signal_test_supported, overtake_plan.pass_advised)

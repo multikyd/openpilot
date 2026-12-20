@@ -125,5 +125,51 @@ class TestAdviceConfirmation(unittest.TestCase):
           self.assertFalse(h.update(12.95, True, 40))
 
 
+class TestFarLeadContinuity(unittest.TestCase):
+  def setUp(self):
+    self.h = m.OvertakeAdviceConfirmation()
+    self.lead = vehicle(38, 117.1, 98.)
+    self.lead.modelProb = .912
+    for i in range(51):
+      self.h.update(i*.05, True, 38, self.lead, [self.lead])
+
+  def sample(self, now, prob, eligible=True, other=()):
+    self.lead.modelProb = prob
+    return self.h.update(now, eligible, self.lead.radarTrackId, self.lead, [self.lead, *other])
+
+  def test_test29_track_38_dip_does_not_advance_confirmation(self):
+    self.lead.dRel, self.lead.dPath = 116.95, -.195
+    self.assertFalse(self.sample(2.558, .892))
+    self.lead.dRel, self.lead.dPath = 116.85, -.052
+    self.assertFalse(self.sample(2.599, .938))
+    self.assertEqual(self.h.duration, 2.)
+    for i in range(1, 20):
+      self.assertFalse(self.sample(2.599+i*.05, .95))
+    self.assertTrue(self.sample(3.60, .95))
+    self.assertFalse(self.sample(3.65, .89))
+    self.assertEqual(self.h.duration, 0.)
+
+  def test_second_dip_and_timeout_reset(self):
+    self.sample(2.55, .89)
+    self.sample(2.6, .95)
+    self.sample(2.65, .89)
+    self.assertEqual(self.h.duration, 0.)
+    self.setUp()
+    self.sample(2.55, .89)
+    self.sample(2.68, .95)
+    self.assertEqual(self.h.duration, 0.)
+
+  def test_hazards_and_lost_tracks_never_bridge(self):
+    for changes in ({'radar': False}, {'radarTrackId': 40}, {'dRel': 90.}, {'vLead': 10.}, {'dPath': 1.2}):
+      self.setUp()
+      vars(self.lead).update(changes)
+      self.assertFalse(self.sample(2.55, .89))
+      self.assertEqual(self.h.duration, 0.)
+    for kwargs in ({'eligible': False}, {'other': [vehicle(41, 80., 70.)]}):
+      self.setUp()
+      self.sample(2.55, .89, **kwargs)
+      self.assertEqual(self.h.duration, 0.)
+
+
 if __name__ == '__main__':
   unittest.main()
