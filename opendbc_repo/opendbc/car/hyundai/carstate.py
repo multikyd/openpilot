@@ -503,6 +503,8 @@ class CarState(CarStateBase):
     right_blinker_lamp = blinkers_info["RIGHT_LAMP"] or blinkers_info["RIGHT_LAMP_ALT"]
     # Keep raw lamp edges separate from the held UI indication.
     self.left_lamp_raw = bool(left_blinker_lamp)
+    self.right_lamp_raw = bool(right_blinker_lamp)
+    self.lamp_feedback_ns = max(cp.ts_nanos.get("BLINKERS", {}).values(), default=0)
     ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_lamp(50, left_blinker_lamp, right_blinker_lamp)
 
     if self.CP.enableBsm:

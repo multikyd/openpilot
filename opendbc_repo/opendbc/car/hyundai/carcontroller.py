@@ -13,8 +13,8 @@ from opendbc.car.hyundai.blinker_test import BlinkerTestSender, MOVING_ROAD_SAFE
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 
-SPAS_DEADLINE_NS = 10_000_000
-
+SPAS_PERIOD_NS = 20_000_000
+SPAS_JITTER_NS = 2_000_000
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
@@ -102,7 +102,8 @@ class CarController(CarControllerBase):
     self.spas_sender = self.blinker_test
 
     self.stock_spas2_rx_nanos = 0
-    self.last_spas_rx_ns = 0
+    self.last_spas_poll_nanos = -SPAS_PERIOD_NS
+    self.next_spas_poll_nanos = 0
     self.accel_last = 0
     self.apply_torque_last = 0
     self.car_fingerprint = CP.carFingerprint
@@ -451,12 +452,17 @@ class CarController(CarControllerBase):
     if self.blinker_test is None:
       return []
 
-    # Offline only. Each request belongs to one stock sample. Never put
-    # this test envelope in sendcan, including with a legacy Panda.
-    rx = self.stock_spas2_rx_nanos
-    if rx <= self.last_spas_rx_ns or not 0 <= now_nanos - rx < SPAS_DEADLINE_NS:
+    # A slightly early control tick should not cost another full loop interval.
+    elapsed = now_nanos - self.last_spas_poll_nanos
+    offset = now_nanos - self.next_spas_poll_nanos
+    if 0 <= elapsed and (elapsed < SPAS_PERIOD_NS - SPAS_JITTER_NS or offset < -SPAS_JITTER_NS):
       return []
-    self.last_spas_rx_ns = rx
+
+    # Keep the 50 Hz phase across small jitter. Drop missed slots after a stall.
+    if elapsed < 0 or offset > SPAS_JITTER_NS:
+      self.next_spas_poll_nanos = now_nanos
+    self.next_spas_poll_nanos += SPAS_PERIOD_NS
+    self.last_spas_poll_nanos = now_nanos
     now = now_nanos / 1e9
     test_supported = (any(int(c.safetyParam) & SAFETY_FLAG for c in self.CP.safetyConfigs) and
                       not (self.CP.flags & HyundaiFlags.CANFD_ENABLE_BLINKERS) and
@@ -476,7 +482,11 @@ class CarController(CarControllerBase):
         sender.last_status = -1.0
         self.spas_sender = sender
     raw_left = getattr(CS, "left_lamp_raw", None) if self.spas_sender is self.overtake_signal_test else None
-    test_command = self.spas_sender.update(now, CS.out, CC, test_supported, stock_active, overtake_lamp=raw_left)
+    lamp_stamp = getattr(CS, "lamp_feedback_ns", 0)
+    lamp_fresh = lamp_stamp > 0 and 0 <= now_nanos - lamp_stamp < 250_000_000
+    raw_lamps = (getattr(CS, "left_lamp_raw", False), getattr(CS, "right_lamp_raw", False))
+    test_command = self.spas_sender.update(now, CS.out, CC, test_supported, stock_active,
+                                           overtake_lamp=raw_left, lamp_fresh=lamp_fresh, raw_lamps=raw_lamps)
     if test_command is None or not test_supported:
       return []
     return [self.packer.make_can_msg("SPAS2", self.CAN.ECAN, {"BLINKER_CONTROL": test_command})]

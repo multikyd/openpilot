@@ -28,6 +28,77 @@ class SenderTest(unittest.TestCase):
    self.assertEqual(self.update(),3)
    self.req['action']='right';self.write();self.assertEqual(self.update(),4)
    self.req['action']='left';self.write()
+ def tick(self, tick, on=False, **kw):
+  self.now = 100. + tick * .02
+  self.req.update(expires=min(self.now + .3, 110.), deadline=110.)
+  self.write()
+  return self.update(raw_lamps=(on, False), **kw)
+
+ def test_repeat_pause_and_original_deadline(self):
+  from unittest.mock import patch
+  with patch.object(m.random, 'uniform', side_effect=[.15, .25] * 6) as draw:
+   self.assertEqual(self.tick(1), 3)
+   self.assertIsNone(self.tick(51))
+   self.assertIsNone(self.tick(58))
+   self.assertEqual(self.tick(59), 3)
+   self.assertIsNone(self.tick(109))
+   self.assertIsNone(self.tick(121))
+   self.assertEqual(self.tick(122), 3)
+   self.assertEqual(draw.call_count, 2)
+   draw.assert_called_with(.15, .25)
+   for i in range(123, 500):
+    self.tick(i)
+   self.assertEqual(self.tick(500), 0)
+   self.assertEqual(self.sender.reason, 'expired')
+
+ def test_normal_variation_and_irregular_pulses(self):
+  for i in range(1, 175):
+   on = any(start <= i < start+20 for start in (2, 41, 82, 110, 150))
+   self.assertEqual(self.tick(i, on), 3)
+  self.assertEqual(self.tick(175, True), 3)
+  self.assertEqual(self.tick(185), 3)
+  self.assertEqual(self.tick(200, True), 3)
+  self.assertIsNone(self.tick(210))
+
+ def test_balanced_cycles_and_boundary_jitter(self):
+  c = m.LampCadence()
+  self.assertFalse(c.pause(0., False))
+  now = .02
+  for lit, dark in ((.4, .4), (.34, .46), (.46, .34), (.43, .43), (.37, .37)):
+   self.assertFalse(c.pause(now, True))
+   self.assertFalse(c.pause(now+lit, False))
+   now += lit+dark
+  self.assertFalse(c.pause(now, True))
+  self.assertEqual(c.outliers, 0)
+
+ def test_uneven_halves_with_regular_period_and_slow_cycles(self):
+  from unittest.mock import patch
+  for lit, dark in ((.30, .50), (.50, .30), (.44, .44), (.36, .36)):
+   c = m.LampCadence()
+   c.pause(0., False)
+   with patch.object(m.random, 'uniform', return_value=.2) as draw:
+    for i in range(3):
+     now = .02 + i*(lit+dark)
+     self.assertFalse(c.pause(now, True))
+     self.assertEqual(c.pause(now+lit, False), i == 2)
+    self.assertTrue(c.pause(now+lit+.14, False))
+    self.assertFalse(c.pause(now+lit+.22, False))
+    draw.assert_called_once_with(.15, .25)
+
+ def test_feedback_loss_and_release_during_pause(self):
+  self.tick(1)
+  self.assertIsNone(self.tick(51))
+  self.req['action'] = 'stop'
+  self.assertEqual(self.tick(52), 0)
+  self.req['action'] = 'left'
+  self.assertEqual(self.tick(70), 0)
+  self.assertEqual(self.sender.reason, 'request_cancelled')
+
+ def test_stale_feedback_blocks_instead_of_retrying(self):
+  self.assertEqual(self.tick(1, lamp_fresh=False), 0)
+  self.assertEqual(self.tick(2), 0)
+  self.assertEqual(self.sender.reason, 'lamp_feedback_stale')
+
  def test_first_packet_is_neutral(self):
   sender=m.BlinkerTestSender(self.path,self.status);self.assertEqual(sender.update(self.now,self.cs,self.cc,True),0)
   self.assertEqual(sender.update(self.now,self.cs,self.cc,True),3)

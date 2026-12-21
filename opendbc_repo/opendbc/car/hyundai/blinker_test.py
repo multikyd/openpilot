@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import random
 from pathlib import Path
 
 SAFETY_FLAG = 1024
@@ -17,6 +18,52 @@ CANCEL = Path("/dev/shm/kisa_blinker_cancel.json")
 LEASE_SECONDS = 0.65
 MAX_SECONDS = 10.0
 OVERTAKE_FLASH_LIMIT = 10
+LAMP_CONFIRM_SECONDS = 1.0
+LAMP_PHASE_MS = 400
+LAMP_TOLERANCE_MS = 60
+LAMP_PAUSE_RANGE = (.15, .25)
+
+
+class LampCadence:
+  def __init__(self):
+    self.reset()
+
+  def reset(self):
+    self.started = self.last_rise = self.last_fall = self.retry_at = None
+    self.on = False
+    self.outliers = 0
+
+  def pause(self, now, on):
+    if self.retry_at is not None:
+      if now < self.retry_at:
+        return True
+      self.reset()
+    if self.started is None:
+      self.started = now
+      # An already illuminated lamp has an unknown start time.
+      self.on = on
+    if on and not self.on:
+      if self.last_rise is not None and self.last_fall is not None:
+        # Count each completed cycle once, even if both halves are out of range.
+        lit_ms = round((self.last_fall - self.last_rise) * 1000)
+        dark_ms = round((now - self.last_fall) * 1000)
+        cycle_ms = round((now - self.last_rise) * 1000)
+        regular = (abs(lit_ms - LAMP_PHASE_MS) <= LAMP_TOLERANCE_MS and
+                   abs(dark_ms - LAMP_PHASE_MS) <= LAMP_TOLERANCE_MS and
+                   abs(cycle_ms - 2 * LAMP_PHASE_MS) <= LAMP_TOLERANCE_MS)
+        self.outliers = 0 if regular else self.outliers + 1
+      self.last_rise = now
+      self.last_fall = None
+    elif not on and self.on:
+      self.last_fall = now
+    self.on = on
+    reference = self.last_rise if self.last_rise is not None else self.started
+    if self.last_rise is None and self.last_fall is not None:
+      reference = self.last_fall
+    if not on and (self.outliers >= 2 or now - reference >= LAMP_CONFIRM_SECONDS):
+      self.retry_at = now + random.uniform(*LAMP_PAUSE_RANGE)
+      return True
+    return False
 
 
 def write_json(path, value):
@@ -82,6 +129,7 @@ class BlinkerTestSender:
     self.moving_road_test = moving_road_test
     self.max_seconds = TBT_WAIT_MAX_SECONDS if tbt else MAX_SECONDS
     self.request_path, self.status_path, self.cancel_path = request, status, cancel
+    self.cadence = LampCadence()
     self.lamp_was_off = False
     self.confirmed = False
     self.blocked_id = None
@@ -100,7 +148,7 @@ class BlinkerTestSender:
     return (request.get("action") in ("left", "right") and
             type(expires) in (int, float) and 0 < expires - now <= LEASE_SECONDS + .05)
 
-  def update(self, now, cs, cc, supported, stock_spas_active=False, *, overtake_lamp=None):
+  def update(self, now, cs, cc, supported, stock_spas_active=False, *, overtake_lamp=None, lamp_fresh=True, raw_lamps=None):
     """Called at 50Hz. Return 0/3/4 to pack, or None for no test message."""
     req = read_json(self.request_path)
     identity = req.get("id")
@@ -122,7 +170,7 @@ class BlinkerTestSender:
     elif not isinstance(identity, str) or not identity or len(identity) > 100:
       reason = "no_request"
     elif identity == self.blocked_id or read_json(self.cancel_path).get("id") == identity:
-      reason = ("flashes_complete" if identity == self.blocked_id and self.reason == "flashes_complete"
+      reason = (self.reason if identity == self.blocked_id and self.reason in ("flashes_complete", "lamp_feedback_stale")
                 else "request_cancelled")
     else:
       try:
@@ -154,9 +202,26 @@ class BlinkerTestSender:
         if self.flashes >= OVERTAKE_FLASH_LIMIT:
           reason = "flashes_complete"
     result = None
+    same_action = self.active_id == identity and self.active_action == action
+    was_paused = self.cadence.retry_at is not None
+    if not same_action:
+      self.cadence.reset()
+    if reason == "ok" and not self.tbt and not lamp_fresh:
+      reason = "lamp_feedback_stale"
+    paused = False
+    if reason == "ok" and self.active_id == identity:
+      # Observe actual lamp edges, not the held UI indication. Keep the original lease and flash count.
+      raw_on = raw_lamps[0 if action == "left" else 1] if raw_lamps is not None else lamp_on
+      if not self.tbt:
+        paused = self.cadence.pause(now, raw_on)
+      if same_action and self.sent > 0:
+        self.confirmed |= self.lamp_was_off and lamp_on
+      if paused:
+        self.confirmed = False
+    else:
+      self.cadence.reset()
     if reason == "ok":
       self.clear_frames = 10
-      same_action = self.active_id == identity and self.active_action == action
       if not same_action:
         self.lamp_was_off = not lamp_on
         self.confirmed = False
@@ -165,9 +230,8 @@ class BlinkerTestSender:
         self.active_id = identity
         self.sent = 0
         result = 0  # explicit neutral first; resets Panda's previous burst after cooldown
-      else:
+      elif not paused:
         result = 3 if action == "left" else 4
-        self.confirmed |= same_action and self.sent > 0 and self.lamp_was_off and lamp_on
         self.sent += 1
     else:
       if identity:
@@ -176,7 +240,7 @@ class BlinkerTestSender:
       if self.clear_frames:
         result = 0
         self.clear_frames -= 1
-    changed = self.reason != reason
+    changed = self.reason != reason or paused != was_paused
     self.reason = reason
     try:
       if not changed and now - self.last_status < .1:
@@ -184,6 +248,7 @@ class BlinkerTestSender:
       self.last_status = now
       write_json(self.status_path, {"time": now, "id": identity, "reason": reason,
                                    "command": result, "requested_frames": self.sent,
+                                   "lamp_paused": paused, "lamp_retry_at": self.cadence.retry_at,
                                    "action": action if reason == "ok" else None,
                                    "voice_id": req.get("voice_id", identity) if self.tbt else identity,
                                    "lamp_confirmed": reason == "ok" and self.confirmed,
