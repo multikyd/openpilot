@@ -36,17 +36,17 @@ class SenderTest(unittest.TestCase):
 
  def test_repeat_pause_and_original_deadline(self):
   from unittest.mock import patch
-  with patch.object(m.random, 'uniform', side_effect=[.15, .25] * 6) as draw:
+  with patch.object(m.random, 'uniform', side_effect=[.10, .15] * 6) as draw:
    self.assertEqual(self.tick(1), 3)
    self.assertIsNone(self.tick(51))
-   self.assertIsNone(self.tick(58))
-   self.assertEqual(self.tick(59), 3)
-   self.assertIsNone(self.tick(109))
-   self.assertIsNone(self.tick(121))
-   self.assertEqual(self.tick(122), 3)
+   self.assertIsNone(self.tick(55))
+   self.assertEqual(self.tick(56), 3)
+   self.assertIsNone(self.tick(106))
+   self.assertIsNone(self.tick(113))
+   self.assertEqual(self.tick(114), 3)
    self.assertEqual(draw.call_count, 2)
-   draw.assert_called_with(.15, .25)
-   for i in range(123, 500):
+   draw.assert_called_with(.10, .15)
+   for i in range(115, 500):
     self.tick(i)
    self.assertEqual(self.tick(500), 0)
    self.assertEqual(self.sender.reason, 'expired')
@@ -76,14 +76,14 @@ class SenderTest(unittest.TestCase):
   for lit, dark in ((.30, .50), (.50, .30), (.44, .44), (.36, .36)):
    c = m.LampCadence()
    c.pause(0., False)
-   with patch.object(m.random, 'uniform', return_value=.2) as draw:
+   with patch.object(m.random, 'uniform', return_value=.125) as draw:
     for i in range(3):
      now = .02 + i*(lit+dark)
      self.assertFalse(c.pause(now, True))
      self.assertEqual(c.pause(now+lit, False), i == 2)
-    self.assertTrue(c.pause(now+lit+.14, False))
-    self.assertFalse(c.pause(now+lit+.22, False))
-    draw.assert_called_once_with(.15, .25)
+    self.assertTrue(c.pause(now+lit+.12, False))
+    self.assertFalse(c.pause(now+lit+.14, False))
+    draw.assert_called_once_with(.10, .15)
 
  def test_feedback_loss_and_release_during_pause(self):
   self.tick(1)
