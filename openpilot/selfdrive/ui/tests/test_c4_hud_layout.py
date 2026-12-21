@@ -1,5 +1,6 @@
 """Geometry and actual drawing-path checks without a GPU."""
 import ast
+import math
 import importlib.util
 from pathlib import Path
 import sys
@@ -18,11 +19,12 @@ spec.loader.exec_module(layout)
 def drawing_class(state, ray, name="HudRenderer"):
   tree = ast.parse((ROOT / "mici/onroad/hud_renderer.py").read_text(encoding="utf-8-sig"))
   methods = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == name)
-  wanted = {"_draw_lower_left", "_draw_car_stat", "_draw_steering_wheel"} if name == "HudRenderer" else {"_render"}
+  wanted = {"_render", "_road_notice", "_draw_set_speed", "_draw_lower_left", "_draw_car_stat", "_draw_steering_wheel"} if name == "HudRenderer" else {"_render"}
   methods.body = [n for n in methods.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
   methods.bases = []
   methods.decorator_list = []
-  namespace = dict(rl=ray, ui_state=state, UIStatus=NS(DISENGAGED=0), time=time, KM_TO_MILE=.621371,
+  namespace = dict(rl=ray, ui_state=state, math=math, SET_SPEED_PERSISTENCE=2.5,
+                   FONT_SIZES=NS(set_speed=112, max_speed=36), CRUISE_DISABLED_CHAR="-", UIStatus=NS(DISENGAGED=0), time=time, KM_TO_MILE=.621371,
                    LEFT_CENTER=layout.LEFT_CENTER, lower_notice_box=layout.lower_notice_box,
                    left_car_box=layout.left_car_box, gap_bar_boxes=layout.gap_bar_boxes,
                    select_road_notice=layout.select_road_notice,
@@ -69,13 +71,13 @@ class LayoutTest(unittest.TestCase):
 
   def test_shared_center_and_clearance(self):
     for x,y in ((0,0),(15,25)):
-      car=layout.left_car_box(x,y)
+      car=layout.left_car_box(x,y,compact=True)
       notice=layout.lower_notice_box(x,y,240)
       self.assertEqual(car[0]+car[2]/2,x+46)
       self.assertEqual(notice[0]+notice[2]/2,x+46)
       self.assertLess(car[1]+car[3],notice[1])
       self.assertLessEqual(notice[1]+notice[3],y+240)
-      for bx,by,bw,bh in layout.gap_bar_boxes(x,y):
+      for bx,by,bw,bh in layout.gap_bar_boxes(x,y,compact=True):
         self.assertEqual(bx+bw/2,x+46)
         self.assertGreater(by,car[1]);self.assertLess(by+bh,car[1]+car[3])
   def test_signal_header_and_inset(self):
@@ -122,30 +124,123 @@ class DrawingTest(unittest.TestCase):
     self.hud._show_wheel_critical=False;self.hud._can_draw_top_icons=True
     self.hud.setspeed_changed=False;self.hud._font_bold=None
     self.hud.img_speed_bump=NS(width=32,height=22)
-    self.hud.img_car=NS(width=40,height=70)
-    self.hud.img_car_width=40;self.hud.img_car_height=70
+    self.hud.img_car=NS(width=56,height=98)
+    self.hud._txt_wheel=NS(width=50,height=50)
+    self.hud._turn_intent=MagicMock()
     self.hud._draw_steering_wheel=MagicMock()
     self.rect=NS(x=0,y=0,width=476,height=240)
+  def test_notice_and_set_speed_keep_sizes_when_combined(self):
+    hud = self.hud
+    hud._font_semi_bold = hud._font_display = None
+    hud._set_speed_alpha_filter = NS(update=lambda active: float(active))
+    hud._engaged = hud.is_cruise_set = True
+    hud._set_speed_changed_time = 1
+    hud.set_speed = 110
+    self.state.enabled = self.state.has_longitudinal_control = True
+    self.state.desiredSpeed = 80
+    self.state.desiredSource = "CAM"
+    for width in (300, 476):
+      self.rect.width = width
+      for target in (30, 0):
+        self.state.bumpTarget = target
+        self.ray.get_time.return_value = 2
+        self.ray.draw_text_ex.reset_mock()
+        hud._draw_set_speed(self.rect, False)
+        original = [c.args[3] for c in self.ray.draw_text_ex.call_args_list]
+        self.assertEqual(original, [54, 45, 25] if width == 300 else [82, 71, 56])
+        self.ray.draw_text_ex.reset_mock()
+        hud._draw_set_speed(self.rect, True)
+        calls = self.ray.draw_text_ex.call_args_list
+        self.assertEqual([c.args[3] for c in calls], original)
+        self.assertTrue(all(c.args[2].y+c.args[3] <= 149 for c in calls))
+        self.assertTrue(hud.setspeed_changed)
+        self.ray.draw_text_ex.reset_mock()
+        hud._draw_lower_left(self.rect, hud._road_notice(self.rect))
+        during = list(self.ray.draw_text_ex.call_args_list)
+        self.assertEqual(len(during), 2)
+        self.ray.get_time.return_value = 4
+        hud._draw_set_speed(self.rect, True)
+        self.assertFalse(hud.setspeed_changed)
+        self.ray.draw_text_ex.reset_mock()
+        hud._draw_lower_left(self.rect, hud._road_notice(self.rect))
+        self.assertEqual(during, self.ray.draw_text_ex.call_args_list)
+
+  def test_render_restores_compact_then_full_car(self):
+    hud = self.hud
+    hud._torque_bar = MagicMock()
+    hud._draw_model_source = MagicMock()
+    hud._draw_navigation_status = MagicMock()
+    hud._draw_car_stat = MagicMock(wraps=hud._draw_car_stat)
+    hud._font_semi_bold = hud._font_display = None
+    hud._set_speed_alpha_filter = NS(update=lambda active: float(active))
+    hud._engaged = hud.is_cruise_set = True
+    hud._set_speed_changed_time = 1
+    hud.set_speed = 100
+    self.state.started = False  # omit unrelated signal and bookmark overlays
+    self.state.bumpLearningText = ""
+    self.state.enabled = self.state.has_longitudinal_control = True
+    self.state.desiredSpeed = 30
+    self.state.desiredSource = "BUMP"
+    self.ray.get_time.return_value = 2
+    hud._render(self.rect)
+    hud._draw_car_stat.assert_not_called()
+    self.assertEqual([c.args[1] for c in self.ray.draw_text_ex.call_args_list], ["100", "30", "BUMP", "30", "100m"])
+    self.ray.get_time.return_value = 4
+    hud._render(self.rect)
+    hud._draw_car_stat.assert_called_once_with(self.rect, compact=True)
+    self.state.bumpTarget = self.state.xSpdDist = 0
+    hud._render(self.rect)
+    hud._draw_car_stat.assert_called_with(self.rect, compact=False)
+    hud._draw_steering_wheel.assert_not_called()
+    hud._draw_car_stat.reset_mock()
+    hud._show_wheel_critical = True
+    hud._render(self.rect)
+    hud._draw_car_stat.assert_not_called()
+    hud._draw_steering_wheel.assert_called_once()
+
+  def test_steering_rotates_front_only_and_compact_panel_clears_notice(self):
+    class SM(dict):
+      valid = alive = {"carState": True}
+      recv_time = {"carState": time.monotonic()}
+    cs = NS(leftBlinkerLamp=False, rightBlinkerLamp=False)
+    self.state.sm = SM(carState=cs)
+    for compact in (True, False):
+      for angle in (-90, 0, 90):
+        cs.steeringAngleDeg = angle
+        self.ray.reset_mock()
+        self.hud._draw_car_stat(self.rect, compact)
+        car, wheel = self.ray.draw_texture_pro.call_args_list
+        self.assertEqual(car.args[2].width, 32 if compact else 56)
+        self.assertEqual(wheel.args[4], -angle)
+        for i, call in enumerate(self.ray.draw_line_ex.call_args_list[::3]):
+          top, bottom = call.args[:2]
+          if i >= 2 or angle == 0:
+            self.assertEqual(top.x, bottom.x)
+          else:
+            self.assertLess((top.x-bottom.x)*angle, 0)
+        for call in self.ray.draw_text_ex.call_args_list:
+          self.assertLessEqual(call.args[2].y+call.args[3], 149 if compact else 240)
+
   def test_bump_then_camera_switch(self):
-    self.hud._draw_lower_left(self.rect)
+    self.hud._draw_lower_left(self.rect, self.hud._road_notice(self.rect))
     self.assertIs(self.ray.draw_texture_pro.call_args.args[0],self.hud.img_speed_bump)
     self.assertEqual([call.args[1] for call in self.ray.draw_text_ex.call_args_list],["30","100m"])
     self.state.bumpTarget=0
     self.ray.draw_text_ex.reset_mock()
     self.ray.draw_texture_pro.reset_mock()
-    self.hud._draw_lower_left(self.rect)
+    self.hud._draw_lower_left(self.rect, self.hud._road_notice(self.rect))
     self.ray.draw_texture_pro.assert_not_called()
     self.assertEqual(self.ray.draw_circle.call_count,2)
     self.assertEqual([call.args[1] for call in self.ray.draw_text_ex.call_args_list],["50","200m"])
     self.hud._draw_steering_wheel.assert_not_called()
-  def test_stale_and_critical_use_wheel(self):
+  def test_stale_uses_integrated_wheel_and_critical_uses_warning(self):
     self.state.sm.recv_time["kisaNavigation"]-=2
-    self.hud._draw_lower_left(self.rect)
-    self.assertEqual(self.hud._draw_steering_wheel.call_count,1)
+    self.hud._draw_lower_left(self.rect, self.hud._road_notice(self.rect))
+    self.hud._draw_steering_wheel.assert_not_called()
     self.state.sm.recv_time["kisaNavigation"]=time.monotonic()
     self.hud._show_wheel_critical=True
-    self.hud._draw_lower_left(self.rect)
-    self.assertEqual(self.hud._draw_steering_wheel.call_count,2)
+    self.hud._draw_lower_left(self.rect, self.hud._road_notice(self.rect))
+    self.hud._draw_steering_wheel.assert_called_once()
     self.ray.draw_text_ex.assert_not_called()
   def test_rotating_wheel_and_lane_change_icons_pass_vector_origins(self):
     self.state.sm = {"carState": NS(steeringAngleDeg=15)}
@@ -176,7 +271,7 @@ class DrawingTest(unittest.TestCase):
         self.state.xSpdDist = distance
         self.state.bumpTarget = 0
         self.ray.draw_text_ex.reset_mock()
-        self.hud._draw_lower_left(self.rect)
+        self.hud._draw_lower_left(self.rect, self.hud._road_notice(self.rect))
         top, bottom = self.ray.draw_text_ex.call_args_list
         x, y, width, height = layout.lower_notice_box(0, 0, 240)
         for call, minimum in ((top, min_speed_size), (bottom, min_distance_size)):
@@ -187,6 +282,26 @@ class DrawingTest(unittest.TestCase):
           self.assertGreaterEqual(position.y, y)
           self.assertLessEqual(position.y+size, y+height)
         self.assertLess(top.args[2].y+top.args[3], bottom.args[2].y)
+  def test_ioniq_lamps_follow_raw_signals_and_clear_on_stale_data(self):
+    class SM(dict):
+      valid = alive = {"carState": True}
+      recv_time = {"carState": time.monotonic()}
+    cs = NS(steeringAngleDeg=15, leftBlinker=True, rightBlinker=True)
+    self.state.sm = SM(carState=cs)
+    for left, right in ((True, False), (False, True), (False, False), (True, True)):
+      cs.leftBlinkerLamp, cs.rightBlinkerLamp = left, right
+      self.ray.reset_mock()
+      self.hud._draw_car_stat(self.rect)
+      pixels = self.ray.draw_rectangle_rec.call_args_list
+      xs = ([22.2,27.8] if left else []) + ([58.6,64.2] if right else [])
+      self.assertEqual(sorted((round(c.args[0].x,1),round(c.args[0].y,1)) for c in pixels), [(x,y) for x in xs for y in (109.6,183.8)])
+      self.assertTrue(all(c.args[1] == (255,219,0,255) for c in pixels))
+      self.assertEqual(sum(c.args[-1] == (255,38,36,255) for c in self.ray.draw_rectangle_rounded.call_args_list), 2)
+    self.state.sm.recv_time["carState"] -= 1.
+    self.ray.reset_mock()
+    self.hud._draw_car_stat(self.rect)
+    self.ray.draw_rectangle_rec.assert_not_called()
+
   def test_four_slots_fixed_and_own_brake_lamps_preserved(self):
     boxes=[]
     for gap in (1,2,3,4):
@@ -194,12 +309,12 @@ class DrawingTest(unittest.TestCase):
       self.state.cruise_gap=gap
       self.hud._draw_car_stat(self.rect)
       calls=self.ray.draw_rectangle_rounded.call_args_list
-      self.assertEqual(len(calls),7)
+      self.assertEqual(len(calls),8)
       rects=[c.args[0] for c in calls]
-      self.assertEqual([r.y for r in rects[-4:]],[96,103,110,117])
-      self.assertEqual((rects[0].x+rects[1].x+8)/2,46)
+      self.assertEqual([r.y for r in rects[-4:]],[169,172,175,178])
+      self.assertAlmostEqual((rects[1].x+rects[2].x+rects[1].width)/2,46)
       self.assertEqual(sum(c.args[-1] != (59,68,77,255) for c in calls[-4:]), gap)
-      self.assertTrue(all(r.width == 20 and r.height == 5 for r in rects[-4:]))
+      self.assertTrue(all(r.width == 20 and r.height == 2 for r in rects[-4:]))
       boxes.append([(r.x,r.y,r.width,r.height) for r in rects[-4:]])
     self.assertTrue(all(box == boxes[0] for box in boxes))
 

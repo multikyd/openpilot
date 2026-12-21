@@ -266,6 +266,9 @@ struct CarState {
   oemLaneChangeStateValid @95 :Bool;
   e2eRequested @96 :Bool;
   e2eMode @97 :UInt8; # requested axes: 0 off, 1 lateral, 2 longitudinal, 3 both
+  # Display only: instantaneous lamps, independent of held lane-change indicators.
+  leftBlinkerLamp @98 :Bool;
+  rightBlinkerLamp @99 :Bool;
 
   struct TPMS {
     unit @0 :Int8;
