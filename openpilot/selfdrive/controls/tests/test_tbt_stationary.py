@@ -58,6 +58,30 @@ class TestStationaryTbt(unittest.TestCase):
       self.requester = tbt.TbtBlinker(self.path, self.cancel)
       self.assertEqual(self.request(boundary+.01, width), {})
 
+  def test_direction_specific_moving_windows(self):
+    self.cs.standstill = False
+    for speed, left, right in ((10., 10./3.6*7.5, 10./3.6*6.), (15., 31.25, 25.),
+                               (30., 62.5, 40.), (40., 70., 40./3.6*4.)):
+      self.cs.vEgo = speed/3.6
+      for code, action, boundary in ((12, 'left', left), (16, 'left', left), (13, 'right', right), (19, 'right', right)):
+        with self.subTest(speed=speed, code=code):
+          self.path.unlink(missing_ok=True)
+          self.requester = tbt.TbtBlinker(self.path, self.cancel)
+          self.assertEqual(self.request(boundary+.01, code=code), {})
+          req = self.request(boundary, code=code)
+          self.assertEqual(req['action'], action)
+          self.assertEqual(req['deadline'], 110.)
+
+  def test_left_wait_and_moving_to_wait_deadline(self):
+    self.assertEqual(self.request(70.01, width=10., code=12), {})
+    self.assertEqual(self.request(70., width=10., code=12)['deadline'], 220.)
+    self.requester = tbt.TbtBlinker(self.path, self.cancel)
+    self.cs.standstill, self.cs.vEgo = False, 15./3.6
+    self.assertEqual(self.request(30., code=12)['deadline'], 110.)
+    self.cs.standstill, self.cs.vEgo = True, 0.
+    self.assertEqual(self.request(20., now=105., code=12)['deadline'], 220.)
+    self.assertEqual(self.request(20., now=220., code=12)['action'], 'off')
+
   def test_gas_stale_nav_gear_and_manual_stalk_still_block(self):
     for field, value in (('gasPressed',True),('gearShifter','neutral'),('leftBlinkerStalk',True),
                          ('canValid',False),('blinkerStalkValid',False),('vEgo',.06)):

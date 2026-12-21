@@ -8,6 +8,10 @@ TURN_START_DISTANCE = 70.0
 TURN_MAX_START_DISTANCE = 90.0
 TURN_FALLBACK_START_DISTANCE = TURN_START_DISTANCE
 TURN_APPROACH_SECONDS = 4.0
+LEFT_APPROACH_SECONDS = 7.5
+RIGHT_SLOW_APPROACH_SECONDS = 6.0
+RIGHT_SLOW_DISTANCE = 40.0
+LEFT_WAIT_EXTRA_DISTANCE = 10.0
 FOLLOWING_TURN_APPROACH_SECONDS = 7.5
 TURN_FINISH_SECONDS = 5.0
 
@@ -106,9 +110,18 @@ class TbtBlinker:
     self.stationary_wait = self.stationary_wait or waiting
 
     stopped_threshold = 40. + min(20., max(0., 4. * (next_road_width - 5.)))
-    # Reserve time for the turn inside the moving request deadline.
-    approach_seconds = FOLLOWING_TURN_APPROACH_SECONDS if self.close_following_turn else TURN_APPROACH_SECONDS
-    threshold = stopped_threshold if waiting else min(moving_threshold, abs(speed) * approach_seconds)
+    # Avoid a fixed minimum distance while crawling: the moving lease is only ten seconds.
+    if waiting:
+      threshold = stopped_threshold + (LEFT_WAIT_EXTRA_DISTANCE if direction == "left" else 0.)
+    else:
+      if self.close_following_turn:
+        approach = abs(speed) * FOLLOWING_TURN_APPROACH_SECONDS
+      elif direction == "left":
+        approach = abs(speed) * LEFT_APPROACH_SECONDS
+      else:
+        # Extend slow right approaches without advancing the existing high-speed trigger.
+        approach = max(abs(speed) * TURN_APPROACH_SECONDS, min(RIGHT_SLOW_DISTANCE, abs(speed) * RIGHT_SLOW_APPROACH_SECONDS))
+      threshold = min(moving_threshold, approach)
     if self.request_id is None:
       if not 0 <= distance <= threshold or cs.leftBlinker or cs.rightBlinker:
         return
