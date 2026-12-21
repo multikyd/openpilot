@@ -19,15 +19,49 @@ ALLOWED = {'qcamera.ts', 'qcamera.mp4', 'qlog', 'qlog.zst', 'qlog.bz2', 'rlog', 
 
 
 def pending_segments(root):
-  """Small cross-process view used by loggerd's deleter, not its own queue API."""
-  path=Path(root)/'bookmark_uploads/queue.json'
+  """KYD: protect queued files and new bookmarks that the scanner has not registered yet."""
+  root = Path(root)
+  path = root/'bookmark_uploads/queue.json'
   try:
-    if path.is_symlink() or path.stat().st_size > 8*1024*1024: return set()
-    state=json.loads(path.read_text(encoding='utf8'))
-    return {name for job in state.get('jobs',{}).values() if job.get('state') != 'done'
-            for name in job.get('segments',[]) if isinstance(name,str) and split_segment(name)}
-  except (OSError, ValueError, TypeError, AttributeError):
-    return set()
+    if path.is_symlink() or (path.exists() and path.stat().st_size > 8*1024*1024):
+      raise ValueError('invalid queue')
+    state = json.loads(path.read_text(encoding='utf8')) if path.exists() else {'jobs': {}}
+    jobs = state['jobs'].values()
+    known = {job['bookmark'] for job in jobs}
+    protected = {name for job in jobs
+                 if job['state'] != 'retired' and (job['state'] != 'done' or
+                    not job.get('sha256') or job.get('verified_sha256') != job['sha256'])
+                 for name in job['segments'] if isinstance(name, str) and split_segment(name)}
+  except (OSError, ValueError, TypeError, AttributeError, KeyError):
+    # A broken receipt must not turn a preserved recording into an eviction candidate.
+    known, protected = set(), set()
+  else:
+    try:
+      if Path('/data/params/d/KisaBookmarkUploadEnabled').read_bytes().strip() != b'1':
+        return protected
+    except FileNotFoundError:
+      return protected
+    except OSError:
+      pass
+  for directory in root.iterdir():
+    parsed = split_segment(directory.name)
+    if parsed and directory.name not in known and is_preserved(directory):
+      route, number = parsed
+      protected.update(f'{route}--{i}' for i in range(max(0, number-1), number+1))
+  return protected
+
+
+def upload_protected(path, root='/data/media/0/realdata'):
+  """Apply the same retention rule to companion file deletion and moves."""
+  if not isinstance(path, str) or not path:
+    return False
+  target, root = Path(path).resolve(), Path(root).resolve()
+  if root.is_relative_to(target):
+    return True
+  if not target.is_relative_to(root):
+    return False
+  name = target.relative_to(root).parts[0]
+  return name == 'bookmark_uploads' or name in pending_segments(root)
 
 
 class BookmarkUploader:
@@ -64,10 +98,18 @@ class BookmarkUploader:
       if not isinstance(cancelled,list) or not all(isinstance(k,str) for k in cancelled):
         raise TransferError('QUEUE_INVALID')
       self.state=state
+      migrated=False
       for job in self.state['jobs'].values():
+        # KYD: revisit legacy size-only receipts when a local recovery source still exists.
+        if (job['state']=='done' and job.get('verified_sha256') != job.get('sha256') and job.get('sha256') and
+            job.get('archive') and job.get('size') and
+            ((self.spool/job['archive']).is_file() or all((self.root/name).is_dir() for name in job['segments']))):
+          job.update(state='retry', retry_at=0, legacy_receipt=True)
+          migrated=True
         if job['state']=='uploading': job.update(state='ready',retry_at=0)
         if job['state']=='retry' and job.get('size',0)>0:
           self.verify_pending.add(job['id'])
+      if migrated:self.save()
     self.loaded=True
 
   def save(self):
@@ -87,7 +129,7 @@ class BookmarkUploader:
         dest=None
         if enabled:self.error=str(error)
       jobs=[j for j in self.state['jobs'].values() if j['destination']==dest]
-      pending=[j for j in jobs if j['state']!='done']
+      pending=[j for j in jobs if j['state'] not in ('done','retired')]
       sending=any(j['state']=='uploading' for j in pending)
       retry=next((j.get('error') for j in pending if j.get('error')),None)
       error=self.error or retry or ''
@@ -96,13 +138,13 @@ class BookmarkUploader:
       return {'state':phase,'target':'server','pending':len(pending),
               'done':sum(j['state']=='done' for j in jobs),'error':error,
               'uploading':sending,'recording_wait':sum(j['state']=='waiting' for j in pending),
-              'other_destination_pending':sum(j['state']!='done' and j['destination']!=dest for j in self.state['jobs'].values())}
+              'other_destination_pending':sum(j['state'] not in ('done','retired') and j['destination']!=dest for j in self.state['jobs'].values())}
 
   def reset_preview(self):
     with self.lock:
       if not self.loaded:raise TransferError('QUEUE_UNAVAILABLE')
       dest=destination_id(self.config())
-      ids=sorted(k for k,j in self.state['jobs'].items() if j['destination']==dest and j['state']!='done')
+      ids=sorted(k for k,j in self.state['jobs'].items() if j['destination']==dest and j['state'] not in ('done','retired'))
       token=hashlib.sha256(json.dumps([dest,ids]).encode()).hexdigest()
       return ids,token
 
@@ -281,6 +323,14 @@ class BookmarkUploader:
       # A lost acknowledgement can outlive both the local ZIP and the process.
       # Probe outside the lock and preserve the retry deadline for actual writes.
       local_ok=not early_probe and archive.is_file() and hash_file(archive)==job['sha256']
+      # Do not restore a deliberately removed server ZIP from the historical queue.
+      if job.get('legacy_receipt'):
+        if client.stat(client.final_path(job['sha256'],job.get('remote_name'))) is None:
+          with self.lock:
+            job.update(state='retired',error='')
+            self.save()
+          return True
+        with self.lock:job.pop('legacy_receipt',None)
       probe=early_probe or (not local_ok and job.get('size',0)>0)
       complete=probe and client.is_complete(job['sha256'],job.get('remote_name'),job['size'])
       if early_probe and not complete:return False
@@ -297,7 +347,7 @@ class BookmarkUploader:
           self.save()
         client.upload(archive,job['sha256'],job.get('remote_name'))
       with self.lock:
-        job.update(state='done',error='',completed=self.clock())
+        job.update(state='done',error='',completed=self.clock(),verified_sha256=job['sha256'])
         self.save()  # Persist completion before discarding the resume source.
         self.last_done=self.clock()
     except (OSError, TransferError) as error:

@@ -35,7 +35,7 @@ class TestNativeSftp(unittest.TestCase):
       def check_channel_request(self,kind,channel):return paramiko.OPEN_SUCCEEDED if kind=='session' else paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
     root=self.remote
     class Handle(paramiko.SFTPHandle):
-      def stat(self):return paramiko.SFTPAttributes.from_stat(os.fstat(self.writefile.fileno() if self.writefile else self.readfile.fileno()))
+      def stat(self):return paramiko.SFTPAttributes.from_stat(os.fstat(self.writefile.fileno() if hasattr(self,'writefile') else self.readfile.fileno()))
     class FS(paramiko.SFTPServerInterface):
       def local(self,path):
         relative=posixpath.normpath('/'+path).lstrip('/')
@@ -102,6 +102,33 @@ class TestNativeSftp(unittest.TestCase):
     final=partial.with_suffix('')
     self.assertEqual(final.read_bytes(),data);self.assertFalse(partial.exists())
     self.assertEqual(client.upload(local,digest),'already_done')
+
+  def test_repair_corrupt_partial_and_same_size_final(self):
+    data = bytes(range(256))*384
+    local = self.root/'original.zip'
+    local.write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    client = SftpClient(self.config, self.keys)
+    final = self.remote/'incoming'/('bookmark-'+digest+'.zip')
+    final.parent.mkdir()
+    partial = final.with_suffix('.zip.part')
+    partial.write_bytes(b'!'*8192)
+    final.write_bytes(b'?'*len(data))
+    self.assertFalse(client.is_complete(digest, None, len(data)))
+    self.assertEqual(client.upload(local, digest), 'saved')
+    self.assertEqual(final.read_bytes(), data)
+    self.assertFalse(partial.exists())
+    self.assertEqual(next(final.parent.glob('*.unverified-*')).read_bytes(), b'?'*len(data))
+    self.assertTrue(client.is_complete(digest, None, len(data)))
+
+  def test_failed_hash_never_publishes_partial(self):
+    local = self.root/'original.zip'
+    local.write_bytes(b'wrong bytes')
+    client = SftpClient(self.config, self.keys)
+    digest = hashlib.sha256(b'right bytes').hexdigest()
+    with self.assertRaisesRegex(TransferError, 'REMOTE_HASH_MISMATCH'):
+      client.upload(local, digest)
+    self.assertFalse((self.remote/'incoming'/('bookmark-'+digest+'.zip')).exists())
 
   def test_real_unknown_host_is_rejected(self):
     self.hosts.write_text('')

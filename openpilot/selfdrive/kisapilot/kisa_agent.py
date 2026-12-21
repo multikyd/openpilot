@@ -24,6 +24,7 @@ import requests
 import shutil
 
 from openpilot.selfdrive.kisapilot.agent_flask import add_package_path
+from openpilot.selfdrive.kisapilot.bookmark_upload import upload_protected
 
 import logging
 log = logging.getLogger('werkzeug')
@@ -210,6 +211,8 @@ def list_files():
 def file_delete():
     data = request.get_json(silent=True) or {}
     path = data.get("path")
+    if upload_protected(path):
+        return jsonify({"error": "BOOKMARK_UPLOAD_PENDING"}), 409
     if protected_key_path(path, ancestors=True):
         return jsonify({"error": "Managed private keys are protected"}), 403
 
@@ -231,6 +234,8 @@ def file_delete():
 def file_rename():
     data = request.get_json(silent=True) or {}
     old_path = data.get("old_path")
+    if upload_protected(old_path):
+        return jsonify({"error": "BOOKMARK_UPLOAD_PENDING"}), 409
     if protected_key_path(old_path, ancestors=True):
         return jsonify({"error": "Managed private keys are protected"}), 403
     new_name = data.get("new_name")
@@ -241,6 +246,8 @@ def file_rename():
     try:
         directory = os.path.dirname(old_path)
         new_path = os.path.join(directory, new_name)
+        if upload_protected(new_path):
+            return jsonify({"error": "BOOKMARK_UPLOAD_PENDING"}), 409
         if protected_key_path(new_path, ancestors=True):
             return jsonify({"error": "Managed private keys are protected"}), 403
 
@@ -644,6 +651,9 @@ def delete_files():
                 errors.append(f"Deletion not allowed for: {item_path}")
                 continue
 
+            if upload_protected(item_path):
+                errors.append("BOOKMARK_UPLOAD_PENDING")
+                continue
             if os.path.isdir(item_path):
                 shutil.rmtree(item_path)
                 print(f"Directory deleted: {item_path}")

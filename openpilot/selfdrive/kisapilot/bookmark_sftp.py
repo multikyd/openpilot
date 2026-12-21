@@ -6,8 +6,10 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -139,17 +141,23 @@ class SftpClient:
     self.key_dir = Path(key_dir)
     self.cancel = cancel or threading.Event()
     self.runner = run
+    self.server_hash = bool(shutil.which('ssh'))
 
-  def command(self):
+  def command(self, *, checksum_path=None):
     c = self.config
     hosts = self.key_dir/'known_hosts'
     if not hosts.is_file() or hosts.is_symlink(): raise TransferError('HOST_KEY_REQUIRED')
-    binary = shutil.which('sftp')
+    binary = shutil.which('sftp' if checksum_path is None else 'ssh')
     if not binary: raise TransferError('SFTP_CLIENT_MISSING')
     host = '['+c['host']+']' if ':' in c['host'] else c['host']
-    command = [binary, '-F', os.devnull, '-oBatchMode='+('no' if c['auth_mode']=='password' else 'yes'), '-b', '-', '-f', '-P', str(c['port']), '-l', str(c['rate_kbps']),
-               '-oStrictHostKeyChecking=yes', '-oUserKnownHostsFile='+str(hosts),
-               '-oConnectTimeout=12', '-oServerAliveInterval=10', '-oServerAliveCountMax=3']
+    command = [binary, '-F', os.devnull, '-oBatchMode='+('no' if c['auth_mode']=='password' else 'yes')]
+    if checksum_path is None:
+      command += ['-b', '-', '-f', '-P', str(c['port']), '-l', str(c['rate_kbps'])]
+    else:
+      host = c['host']
+      command += ['-T', '-p', str(c['port'])]
+    command += ['-oStrictHostKeyChecking=yes', '-oUserKnownHostsFile='+str(hosts),
+                '-oConnectTimeout=12', '-oServerAliveInterval=10', '-oServerAliveCountMax=3']
     if c['auth_mode'] == 'key':
       key = self.key_dir/c['key_name']
       if not key.is_file() or key.is_symlink():raise TransferError('KEY_MISSING')
@@ -162,13 +170,18 @@ class SftpClient:
                   '-oPreferredAuthentications=password', '-oPasswordAuthentication=yes',
                   '-oKbdInteractiveAuthentication=no']
     command += [c['user']+'@'+host]
+    if checksum_path is not None:
+      command.append('sha256sum < '+shlex.quote(checksum_path))
     nice = shutil.which('nice') if os.name != 'nt' else None
     return ([nice, '-n', '15'] if nice else [])+command
 
   def batch(self, commands, timeout=1800):
     payload='\n'.join(commands+['bye'])+'\n'
+    return self._run(self.command(), payload, timeout)
+
+  def _run(self, command, payload, timeout):
     if self.runner:
-      return self.runner(self.command(), payload, timeout)
+      return self.runner(command, payload, timeout)
     env=dict(os.environ, LC_ALL='C')
     if self.config['auth_mode'] == 'password':
       helper = self.key_dir/'transport.askpass'
@@ -176,7 +189,7 @@ class SftpClient:
       os.chmod(helper, 0o700)
       env.update(SSH_ASKPASS=str(helper), SSH_ASKPASS_REQUIRE='force', DISPLAY='kisa:0',
                  KISA_SFTP_PASSWORD_FILE=str(password_path(self.config, self.key_dir)))
-    process=subprocess.Popen(self.command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    process=subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True, encoding='utf8', errors='replace', env=env)
     start=time.monotonic()
     try:
@@ -215,27 +228,78 @@ class SftpClient:
       raise TransferError('INVALID_ARCHIVE_NAME')
     return self.config['remote_dir'].rstrip('/')+'/'+remote_name
 
+  def matches(self, path, sha256, size):
+    # KYD: prefer the server digest to avoid downloading video over mobile data.
+    if self.stat(path) != size:
+      return False
+    if self.server_hash:
+      code, out, err = self._run(self.command(checksum_path=path), '', 60)
+      match = re.fullmatch(r'([0-9a-f]{64})[ \t]+-', out.strip())
+      if code == 0 and match:
+        return match[1] == sha256
+      if code and error_code(err, '') in ('HOST_KEY', 'NETWORK'):
+        raise TransferError(error_code(err, 'SFTP_VERIFY_FAILED'))
+      # Restricted SFTP accounts may not permit a shell or have sha256sum installed.
+      self.server_hash = False
+    return self._readback(path, sha256, size)
+
+  def _readback(self, path, sha256, size):
+    with tempfile.TemporaryDirectory(prefix='bookmark-check-') as directory:
+      if shutil.disk_usage(directory).free < size + 32*1024*1024:
+        raise TransferError('LOCAL_SPACE')
+      copy = Path(directory)/'remote.zip'
+      code, _, err = self.batch(['@get '+quote(path)+' '+quote(copy.as_posix())])
+      if code:
+        raise TransferError(error_code(err, 'SFTP_VERIFY_FAILED'))
+      digest = hashlib.sha256()
+      with copy.open('rb') as stream:
+        for block in iter(lambda: stream.read(1024*1024), b''):
+          if self.cancel.is_set():
+            raise TransferError('CANCELLED')
+          digest.update(block)
+      return digest.hexdigest() == sha256
+
   def is_complete(self, sha256, remote_name, size):
-    # Only a renamed final ZIP counts. Never acknowledge an equal-size .part.
-    complete=self.stat(self.final_path(sha256,remote_name))
-    if complete is None:return False
-    if complete != size:raise TransferError('REMOTE_CONFLICT')
-    return True
+    return self.matches(self.final_path(sha256, remote_name), sha256, size)
 
   def upload(self, local, sha256, remote_name=None):
-    local=Path(local)
-    size=local.stat().st_size
-    if self.is_complete(sha256,remote_name,size):return 'already_done'
-    final=self.final_path(sha256,remote_name)
-    partial=self.stat(final+'.part')
-    if partial is not None and partial>size: raise TransferError('REMOTE_CONFLICT')
-    # OpenSSH expects reput's destination to exist and be smaller than the source.
-    # Rewrite an equal-size temporary file since size alone cannot verify its contents.
-    transfer = 'reput' if partial is not None and 0 < partial < size else 'put'
-    code, _, err=self.batch(self.prepare_directory()+['@'+transfer+' '+quote(local.as_posix())+' '+quote(final+'.part'),
-                            '@rename '+quote(final+'.part')+' '+quote(final)])
-    if code: raise TransferError(error_code(err, 'SFTP_UPLOAD_FAILED'))
-    if self.stat(final) != size: raise TransferError('REMOTE_SIZE')
+    local = Path(local)
+    size = local.stat().st_size
+    final = self.final_path(sha256, remote_name)
+    part = final+'.part'
+    if self.matches(final, sha256, size):
+      return 'already_done'
+
+    # KYD: a short partial may belong to an interrupted or damaged transfer.
+    # Allow one resume attempt. A bad prefix must never survive a full retry.
+    partial = self.stat(part)
+    resume = partial is not None and 0 < partial < size
+    for attempt in range(2):
+      if self.cancel.is_set():
+        raise TransferError('CANCELLED')
+      transfer = '@reput' if resume and not attempt else '@put'
+      code, _, err = self.batch(self.prepare_directory()+[transfer+' '+quote(local.as_posix())+' '+quote(part)])
+      if code:
+        reason = error_code(err, 'SFTP_UPLOAD_FAILED')
+        if transfer == '@reput' and reason == 'SFTP_UPLOAD_FAILED':
+          continue
+        raise TransferError(reason)
+      if self.matches(part, sha256, size):
+        break
+    else:
+      raise TransferError('REMOTE_HASH_MISMATCH')
+
+    # Keep any displaced file for recovery, including a name collision from another device.
+    commands = []
+    if self.stat(final) is not None:
+      backup = final+'.unverified-'+secrets.token_hex(8)
+      commands.append('@rename '+quote(final)+' '+quote(backup))
+    commands.append('@rename '+quote(part)+' '+quote(final))
+    code, _, err = self.batch(commands)
+    if code:
+      raise TransferError(error_code(err, 'SFTP_RENAME_FAILED'))
+    if not self.matches(final, sha256, size):
+      raise TransferError('REMOTE_HASH_MISMATCH')
     return 'saved'
 
   def prepare_directory(self):
@@ -245,7 +309,6 @@ class SftpClient:
   def test_connection(self):
     # Actually test write permission without writing log/video data.
     probe=self.config['remote_dir'].rstrip('/')+'/.kisa-test-'+secrets.token_hex(8)
-    import tempfile
     fd, name=tempfile.mkstemp()
     try:
       with os.fdopen(fd,'wb') as f: f.write(b'kisa-sftp-test\n')

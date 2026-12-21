@@ -2,6 +2,7 @@ import ast
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -184,6 +185,92 @@ class TestBookmarkUpload(unittest.TestCase):
     self.assertTrue(restarted.upload_step())
     self.assertIsNone(self.sent[0][2])
 
+  def test_hash_failure_protects_source_and_spool_until_verified(self):
+    original=self.segment(0,True)
+    self.prepare()
+    job=self.job()
+    archive=self.worker.spool/job['archive']
+    with patch.object(self.factory,'upload',side_effect=TransferError('REMOTE_HASH_MISMATCH')):
+      self.worker.upload_step()
+    self.assertEqual(job['state'],'retry')
+    self.assertNotIn('verified_sha256',job)
+    self.assertIn(original.name,pending_segments(self.root))
+    self.assertTrue(archive.is_file())
+    restarted=self.new_worker()
+    restarted.load()
+    self.now+=301
+    self.assertTrue(restarted.upload_step())
+    record=restarted.state['jobs'][job['id']]
+    self.assertEqual(record['verified_sha256'],job['sha256'])
+    self.assertFalse(archive.exists())
+    self.assertNotIn(original.name,pending_segments(self.root))
+    self.assertTrue((original/'rlog.zst').exists())
+
+  def test_old_receipt_rebuilds_only_when_remote_is_damaged(self):
+    self.segment(0,True)
+    self.prepare()
+    self.worker.upload_step()
+    job=self.job()
+    job.pop('verified_sha256')
+    self.worker.save()
+    self.factory=SftpClient
+    worker=self.new_worker()
+    worker.load()
+    with patch.object(SftpClient,'stat',return_value=job['size']), patch.object(SftpClient,'matches',return_value=False):
+      self.assertFalse(worker.upload_step())
+    self.assertEqual(worker.state['jobs'][job['id']]['state'],'waiting')
+    self.assertIn(job['bookmark'],pending_segments(self.root))
+    worker.scan_step()
+    self.now+=4
+    worker.scan_step()
+    self.assertEqual(worker.state['jobs'][job['id']]['state'],'ready')
+
+  def test_failed_readback_never_acknowledges_equal_size(self):
+    self.segment(0,True)
+    self.prepare()
+    job=self.job()
+    self.worker.client_factory=SftpClient
+    with patch.object(SftpClient,'stat',return_value=job['size']), patch.object(SftpClient,'command',return_value=[]), \
+         patch.object(SftpClient,'_run',return_value=(1,'','connection closed')):
+      self.worker.upload_step()
+    self.assertEqual(job['state'],'retry')
+    self.assertEqual(job['error'],'NETWORK')
+    self.assertTrue((self.worker.spool/job['archive']).exists())
+    self.assertIn(job['bookmark'],pending_segments(self.root))
+
+  def test_unverified_source_protected_against_file_operations(self):
+    from openpilot.selfdrive.kisapilot.bookmark_upload import upload_protected
+    segment=self.segment(0,True)
+    self.prepare()
+    self.assertTrue(upload_protected(str(segment/'qlog.zst'),self.root))
+    self.assertTrue(upload_protected(str(self.worker.spool/'queue.json'),self.root))
+    self.worker.upload_step()
+    self.assertFalse(upload_protected(str(segment),self.root))
+
+  def test_preserved_before_discovery_or_corrupt_queue(self):
+    self.segment(0)
+    self.segment(1,True)
+    with patch.object(Path,'read_bytes',return_value=b'1'), patch('openpilot.selfdrive.kisapilot.bookmark_upload.is_preserved',
+                                                                  side_effect=lambda p:p.name in self.marks):
+      self.assertEqual(pending_segments(self.root),{'route--0','route--1'})
+      (self.worker.spool/'queue.json').write_bytes(b'broken')
+      self.assertEqual(pending_segments(self.root),{'route--0','route--1'})
+
+  def test_old_server_deletion_is_not_undone(self):
+    self.segment(0,True)
+    self.prepare()
+    self.worker.upload_step()
+    self.job().pop('verified_sha256')
+    self.worker.save()
+    self.factory=SftpClient
+    worker=self.new_worker()
+    worker.load()
+    with patch.object(SftpClient,'stat',return_value=None), patch.object(SftpClient,'upload') as upload:
+      worker.upload_step()
+      upload.assert_not_called()
+    self.assertEqual(worker.summary()['pending'],0)
+    self.assertEqual(worker.summary()['done'],0)
+
   def test_failure_keeps_same_archive_and_persistent_retry(self):
     self.segment(0,True);self.prepare();original=self.job()['archive']
     class Client:
@@ -204,9 +291,9 @@ class TestBookmarkUpload(unittest.TestCase):
     (self.worker.spool/job['archive']).unlink()
     self.factory=SftpClient
     restarted=self.new_worker();restarted.load()
-    with patch.object(SftpClient,'stat',return_value=job['size']) as stat, patch.object(SftpClient,'upload') as upload:
+    with patch.object(SftpClient,'matches',return_value=True) as matches, patch.object(SftpClient,'upload') as upload:
       self.assertTrue(restarted.upload_step())
-      stat.assert_called_once_with('/incoming/'+job['remote_name'])
+      matches.assert_called_once_with('/incoming/'+job['remote_name'],job['sha256'],job['size'])
       upload.assert_not_called()
     again=self.new_worker();again.load()
     summary=again.summary()
@@ -233,7 +320,7 @@ class TestBookmarkUpload(unittest.TestCase):
     self.segment(0,True);self.prepare()
     self.worker.client_factory=SftpClient
     with patch.object(SftpClient,'upload',side_effect=TransferError('NETWORK')) as upload, \
-         patch.object(SftpClient,'stat',return_value=self.job()['size']):
+         patch.object(SftpClient,'matches',return_value=True):
       self.worker.upload_step()
       self.assertEqual(self.worker.summary()['state'],'error')
       self.worker.upload_step()
@@ -296,6 +383,40 @@ class TestBookmarkUpload(unittest.TestCase):
 
 
 class TestSftpContract(unittest.TestCase):
+  def test_server_hash_with_quoted_directory_and_bad_digest(self):
+    import hashlib
+    from openpilot.selfdrive.kisapilot.bookmark_sftp import read_config
+    with tempfile.TemporaryDirectory() as directory:
+      keys = Path(directory)
+      (keys/'known_hosts').touch()
+      (keys/'key.pem').touch()
+      data = b'original'
+      expected = hashlib.sha256(data).hexdigest()
+      name = keys/"owner's $archive; 1.zip"
+      name.write_bytes(data)
+      client = SftpClient(read_config(Params()), keys)
+      def execute(command, payload, timeout):
+        self.assertIn('-oStrictHostKeyChecking=yes',command)
+        self.assertIn('-T',command)
+        result = subprocess.run(['sh','-c',command[-1]],capture_output=True,text=True)
+        return result.returncode,result.stdout,result.stderr
+      with patch.object(client,'stat',return_value=len(data)), patch.object(client,'_run',side_effect=execute), \
+           patch.object(client,'_readback') as get:
+        self.assertTrue(client.matches(str(name), expected, len(data)))
+        name.write_bytes(b'changed!')
+        self.assertFalse(client.matches(str(name), expected, len(data)))
+        get.assert_not_called()
+
+  def test_final_mismatch_never_returns_success(self):
+    from openpilot.selfdrive.kisapilot.bookmark_sftp import read_config
+    with tempfile.TemporaryDirectory() as directory:
+      archive=Path(directory)/'source.zip'
+      archive.write_bytes(b'contents')
+      client=SftpClient(read_config(Params()))
+      with patch.object(client,'matches',side_effect=[False,True,False]), patch.object(client,'stat',return_value=None), \
+           patch.object(client,'batch',return_value=(0,'','')), self.assertRaisesRegex(TransferError,'REMOTE_HASH_MISMATCH'):
+        client.upload(archive,'a'*64)
+
   def test_timestamped_destination_is_used_for_partial_and_final_zip(self):
     from openpilot.selfdrive.kisapilot.bookmark_sftp import read_config
     with tempfile.TemporaryDirectory() as directory:
@@ -304,10 +425,10 @@ class TestSftpContract(unittest.TestCase):
       client = SftpClient(read_config(Params()))
       name = '2026-11-21_09-18-27.123456.zip'
       final = '/incoming/' + name
-      with patch.object(client, 'stat', side_effect=[None, None, 4]) as stat, \
+      with patch.object(client, 'stat', side_effect=[None, None]), patch.object(client,'matches',side_effect=[False, True, True]) as checks, \
            patch.object(client, 'batch', return_value=(0, '', '')) as batch:
         self.assertEqual(client.upload(archive, 'a'*64, name), 'saved')
-        self.assertEqual([call.args[0] for call in stat.call_args_list], [final, final+'.part', final])
+        self.assertEqual([call.args[0] for call in checks.call_args_list], [final, final+'.part', final])
         self.assertEqual(batch.call_args.args[0][-1], f'@rename "{final}.part" "{final}"')
         with self.assertRaisesRegex(TransferError, 'INVALID_ARCHIVE_NAME'):
           client.upload(archive, 'a'*64, '../'+name)
@@ -319,10 +440,10 @@ class TestSftpContract(unittest.TestCase):
       archive.write_bytes(b'data')
       client = SftpClient(read_config(Params()))
       for partial, command in ((None, '@put'), (0, '@put'), (2, '@reput'), (4, '@put')):
-        with self.subTest(partial=partial), patch.object(client, 'stat', side_effect=[None, partial, 4]), \
+        with self.subTest(partial=partial), patch.object(client, 'stat', side_effect=[partial, None]), patch.object(client,'matches',side_effect=[False, True, True]), \
              patch.object(client, 'batch', return_value=(0, '', '')) as batch:
           self.assertEqual(client.upload(archive, 'a'*64), 'saved')
-          transfer, rename = batch.call_args.args[0][-2:]
+          transfer, rename = [call.args[0][-1] for call in batch.call_args_list]
           self.assertTrue(transfer.startswith(command+' '))
           self.assertTrue(rename.startswith('@rename '))
 
