@@ -4,6 +4,7 @@ import math
 import time
 import raylib_nb as rl
 from dataclasses import dataclass
+from opendbc.car.hyundai.blinker_test import active_status
 from openpilot.common.constants import CV
 from openpilot.selfdrive.ui.mici.onroad.torque_bar import TorqueBar
 from openpilot.selfdrive.ui.mici.onroad.lead_brake_panel import LeadBrakePanel
@@ -207,6 +208,8 @@ class HudRenderer(Widget):
     # KYD: leave the road horizon clear by stacking transient notices above a low torque arc.
     self._torque_bar.reserve_notice = bool(ui_state.bumpLearningText or ui_state.xSpdType == 4)
     self._torque_bar.render(rect)
+    if ui_state.started and self._can_draw_top_icons and not self._show_wheel_critical:
+      self._draw_tbt_indicator(rect)
 
     notice = self._road_notice(rect)
     if self.is_cruise_set:
@@ -601,12 +604,49 @@ class HudRenderer(Widget):
     text(f'{label} {preview}', center, 44, 22, rl.Color(95, 220, 255, 255), width-8, 25)
     text(reason, center, 72, 18, rl.WHITE, width-8, 21)
 
+  def _fresh_car_state(self):
+    sm = ui_state.sm
+    if (sm.valid.get("carState", False) and sm.alive["carState"] and
+        0 <= time.monotonic() - sm.recv_time["carState"] <= .3):
+      return sm["carState"]
+    return None
+
+  def _draw_tbt_indicator(self, rect):
+    cs = self._fresh_car_state()
+    if cs is None:
+      return
+    # KYD: distinguish a live TBT request from the vehicle's raw lamp phase.
+    status = active_status(time.monotonic())
+    action = status.get("action")
+    if status.get("tbt") is not True or action not in ("left", "right"):
+      return
+    left = action == "left"
+    if (not cs.canValid or cs.leftBlinkerStalk or cs.rightBlinkerStalk or
+        (cs.rightBlinkerLamp if left else cs.leftBlinkerLamp)):
+      return
+    lit = cs.leftBlinkerLamp if left else cs.rightBlinkerLamp
+    opacity = 205 if lit or not status.get("lamp_confirmed") else 65
+    ink = rl.Color(255, 179, 46, opacity)
+    if status.get("lamp_confirmed") is True:
+      ink = rl.Color(65, 255, 139, opacity)
+
+    # KYD: flank the torque bar midpoint in the visible camera area, including split map mode.
+    dx = -1 if left else 1
+    cx = rect.x + rect.width / 2 + 8
+    cy = rect.y + rect.height - 27
+    # KYD: use a single filled contour per layer so translucent strokes never overlap at the tip.
+    for border, color in ((2, rl.Color(4, 13, 21, opacity // 2)), (0, ink)):
+      tail, neck, tip = 12-border, 34-border, 52+border*1.5
+      shaft, head = 8+border, 18+border*2
+      outline = ((neck, 0), (tail, -shaft), (tail, shaft), (neck, shaft), (neck, head),
+                 (tip, 0), (neck, -head), (neck, -shaft), (tail, -shaft))
+      points = [rl.Vector2(cx+dx*x, cy+dx*y) for x, y in outline]
+      rl.draw_triangle_fan(points, len(points), color)
+
   def _draw_car_stat(self, rect: rl.Rectangle, compact=False) -> None:
     s = ui_state
-    sm = s.sm
-    fresh = (sm.valid.get("carState", False) and sm.alive["carState"] and
-             0 <= time.monotonic() - sm.recv_time["carState"] <= .3)
-    cs = sm["carState"] if fresh else None
+    cs = self._fresh_car_state()
+    fresh = cs is not None
     rotation = -cs.steeringAngleDeg if fresh else 0.
     if not math.isfinite(rotation):
       rotation = 0.

@@ -1136,7 +1136,8 @@ class NavigationGuidance:
                               tbt_now-self.tbt_blinker_stamp, CS,
                               self.params.get_bool("NavTurnSignalExperiment") and
                               tbt_fresh('carState') and tbt_fresh('selfdriveState'),
-                              next_road_width=self.nTBTNextRoadWidth, lane_width=lane_width)
+                              next_road_width=self.nTBTNextRoadWidth, lane_width=lane_width,
+                              lane_count=self.turn_speed.lanes)
     except OSError:
       # Existing requests expire if IPC cannot be refreshed.
       pass

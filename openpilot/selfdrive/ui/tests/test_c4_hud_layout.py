@@ -19,11 +19,11 @@ spec.loader.exec_module(layout)
 def drawing_class(state, ray, name="HudRenderer"):
   tree = ast.parse((ROOT / "mici/onroad/hud_renderer.py").read_text(encoding="utf-8-sig"))
   methods = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == name)
-  wanted = {"_render", "_road_notice", "_draw_set_speed", "_draw_lower_left", "_draw_car_stat", "_draw_steering_wheel"} if name == "HudRenderer" else {"_render"}
+  wanted = {"_render", "_road_notice", "_draw_set_speed", "_draw_lower_left", "_draw_car_stat", "_fresh_car_state", "_draw_tbt_indicator", "_draw_steering_wheel"} if name == "HudRenderer" else {"_render"}
   methods.body = [n for n in methods.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
   methods.bases = []
   methods.decorator_list = []
-  namespace = dict(rl=ray, ui_state=state, math=math, SET_SPEED_PERSISTENCE=2.5,
+  namespace = dict(active_status=lambda now: getattr(state, "tbt_status", {}), rl=ray, ui_state=state, math=math, SET_SPEED_PERSISTENCE=2.5,
                    FONT_SIZES=NS(set_speed=112, max_speed=36), CRUISE_DISABLED_CHAR="-", UIStatus=NS(DISENGAGED=0), time=time, KM_TO_MILE=.621371,
                    LEFT_CENTER=layout.LEFT_CENTER, lower_notice_box=layout.lower_notice_box,
                    left_car_box=layout.left_car_box, gap_bar_boxes=layout.gap_bar_boxes,
@@ -282,6 +282,40 @@ class DrawingTest(unittest.TestCase):
           self.assertGreaterEqual(position.y, y)
           self.assertLessEqual(position.y+size, y+height)
         self.assertLess(top.args[2].y+top.args[3], bottom.args[2].y)
+  def test_tbt_arrow_tracks_command_and_lamp(self):
+    cs = NS(canValid=True, leftBlinkerStalk=False, rightBlinkerStalk=False, leftBlinkerLamp=False, rightBlinkerLamp=False)
+    class SM(dict):
+      valid = alive = {"carState": True}
+      recv_time = {"carState": time.monotonic()}
+    self.state.sm = SM(carState=cs)
+    for width in (300, 456, 476):
+      self.rect.x, self.rect.y, self.rect.width = 11, 7, width
+      for action, dx in (("left", -1), ("right", 1)):
+        for confirmed, lit, rgba in ((False, False, (255,179,46,205)), (True, True, (65,255,139,205)), (True, False, (65,255,139,65))):
+          self.state.tbt_status = dict(tbt=True, action=action, lamp_confirmed=confirmed)
+          setattr(cs, action+"BlinkerLamp", lit)
+          self.ray.draw_triangle_fan.reset_mock()
+          self.hud._draw_tbt_indicator(self.rect)
+          self.assertEqual(self.ray.draw_triangle_fan.call_count, 2)
+          points, count, color = self.ray.draw_triangle_fan.call_args.args
+          cx = 11+width/2+8
+          self.assertEqual((count, color, points[1]), (len(points), rgba, points[-1]))
+          self.assertEqual(abs(points[1].y-points[2].y), 16)
+          self.assertEqual([(p.x, p.y) for p in points[4:7]],
+                           [(cx+dx*34, 220+dx*18), (cx+dx*52, 220), (cx+dx*34, 220-dx*18)])
+    self.ray.draw_triangle_fan.reset_mock()
+    for status in ({}, dict(tbt=False, action="left"), dict(tbt=True, action="unknown")):
+      self.state.tbt_status = status
+      self.hud._draw_tbt_indicator(self.rect)
+    self.state.tbt_status = dict(tbt=True, action="right")
+    for key in ("leftBlinkerLamp", "rightBlinkerStalk", "canValid"):
+      setattr(cs, key, not getattr(cs, key))
+      self.hud._draw_tbt_indicator(self.rect)
+      setattr(cs, key, not getattr(cs, key))
+    self.state.sm.recv_time["carState"] -= 1.
+    self.hud._draw_tbt_indicator(self.rect)
+    self.ray.draw_triangle_fan.assert_not_called()
+
   def test_ioniq_lamps_follow_raw_signals_and_clear_on_stale_data(self):
     class SM(dict):
       valid = alive = {"carState": True}

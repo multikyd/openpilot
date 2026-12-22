@@ -35,8 +35,8 @@ class TestStationaryTbt(unittest.TestCase):
     self.cc = NS(longActive=False, latActive=False, enabled=False)
     self.requester = tbt.TbtBlinker(self.path, self.cancel)
 
-  def request(self, distance=40., width=5., now=100., code=13):
-    self.requester.update(now, code, distance, .1, self.cs, True, next_road_width=width)
+  def request(self, distance=40., width=5., now=100., code=13, lanes=0, lane_width=0.):
+    self.requester.update(now, code, distance, .1, self.cs, True, next_road_width=width, lane_count=lanes, lane_width=lane_width)
     return sender.read_json(self.path)
 
   def test_scc_stop_without_driver_brake_or_op_long_requests_and_sends(self):
@@ -48,6 +48,34 @@ class TestStationaryTbt(unittest.TestCase):
     self.assertEqual(tx.update(100., self.cs, self.cc, True), 0)
     self.assertEqual(tx.update(100.02, self.cs, self.cc, True), 4)
     self.assertEqual(tx.reason, 'ok')
+
+    self.cs.rightBlinker = True
+    tx.update(100.12, self.cs, self.cc, True)
+    status = sender.active_status(100.13, tx.status_path, self.cancel)
+    self.assertTrue(status["tbt"] and status["lamp_confirmed"])
+    self.assertEqual(sender.active_status(100.4, tx.status_path, self.cancel), {})
+    sender.write_json(self.cancel, {"id": status["id"]})
+    self.assertEqual(sender.active_status(100.14, tx.status_path, self.cancel), {})
+
+  def test_lane_count_boundaries(self):
+    def check(kph, lanes, left, right, width=0.):
+      self.cs.standstill = not kph
+      self.cs.vEgo = kph/3.6
+      for code, limit in ((12, left), (13, right)):
+        with self.subTest(kph=kph, lanes=lanes, code=code):
+          self.path.unlink(missing_ok=True)
+          self.requester = tbt.TbtBlinker(self.path, self.cancel)
+          self.assertEqual(self.request(limit+.01, 10., code=code, lanes=lanes, lane_width=width), {})
+          req = self.request(limit-.001, 10., code=code, lanes=lanes, lane_width=width)
+          self.assertEqual(req["action"], "left" if code == 12 else "right")
+    for lanes in (None, True, 0, 1, 2, 13):
+      check(30, lanes, 62.5, 40.)
+    for lanes in (3, 4, 5, 12):
+      extra = min(3, lanes-2)
+      check(30, lanes, 62.5 + extra*30/10.8, 40. + 3*extra)
+    check(0, 5, 82., 69.)
+    check(10, 5, 8.5*10/3.6, 7.5*10/3.6)
+    check(40, 5, 90., 40*4/3.6+9, 3.5)
 
   def test_stopped_distance_doubles_to_40_60_meters(self):
     for width, boundary in ((0.,40.),(5.,40.),(7.5,50.),(10.,60.),(20.,60.)):
