@@ -74,7 +74,12 @@ def _road_panel(info, describe_notice):
   ]
   if additional_code not in (None, 0, -1):
     lines.append(("SDI+", f"{describe_notice(additional_code)}  {shown('nSdiPlusDist')}m"))
-  if info.get("currentLane") is not None or info.get("nLaneCount") is not None:
+  # KYD: show the same lane sample recorded in navi_guidance_rx.rgdata.
+  if "laneStatus" in info:
+    distance = finite_number(info.get("nLaneDist"), 0, integer=True)
+    remaining = "--" if distance is None else f"{distance}m"
+    lines.append(("Lane", f"{shown('laneStatus')} count {shown('nLaneCount')} rec {shown('recommendedLaneNumbers')} dist {remaining}"))
+  elif info.get("currentLane") is not None or info.get("nLaneCount") is not None:
     lines.append(("Lane", f"{shown('currentLane')}/{shown('nLaneCount')} rec {shown('recommendedLaneNumbers')}"))
   return severity, lines, finite_number(info.get("nRoadLimitSpeed"), 1, 300, integer=True)
 
