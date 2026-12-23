@@ -409,3 +409,72 @@ class TestNormalStopGap(unittest.TestCase):
   def test_moving_lead_does_not_hold_stop(self):
     for _ in range(20):self.tick()
     self.lead.vLead=1.;self.assertIsNone(self.tick());self.assertFalse(self.h.stopping)
+
+  def arm_stationary_approach(self):
+    self.lead.dRel = 9.
+    for _ in range(14):
+      self.lead.dRel -= .16
+      self.tick(speed=3.2)
+    self.assertTrue(self.h.gap_locked)
+
+  def test_cf_bus_return_handoff_keeps_gap_and_braking(self):
+    self.arm_stationary_approach()
+    for speed, distance in ((2.8, 6.3), (2.4, 5.55), (2.3, 5.4)):
+      self.lead.dRel = distance
+      self.tick(speed=speed)
+    second = SimpleNamespace(**vars(self.lead))
+    second.dRel, second.vRel, second.vLead = 5.15, -2.4, -.12
+    self.lead.radarTrackId, self.lead.vRel, self.lead.vLead = 0, -2.6, -.32
+    for _ in range(2):
+      stamp = self.h.stamp+.05
+      cap = self.h.update(self.lead, 2.23, -1.12, stamp, stamp, True, other=second)
+      self.assertIsNotNone(cap)
+      self.assertEqual(self.h.identity, 7)
+      self.assertEqual(self.h.target_gap, 2.5)
+    self.lead = second
+    self.lead.dRel = 5.05
+    self.assertIsNotNone(self.tick(speed=2.1))
+    self.assertTrue(self.h.armed)
+
+  def test_unrelated_secondary_cannot_bridge_track_change(self):
+    for fields in (dict(dPath=.6), dict(dRel=6.9), dict(vLead=1.), dict(radar=False),
+                   dict(modelProb=.7), dict(radarTrackId=99), dict(dRel=5.)):
+      self.arm_stationary_approach()
+      other = SimpleNamespace(**vars(self.lead))
+      other.vRel = -2.4
+      vars(other).update(fields)
+      self.lead.radarTrackId, self.lead.vRel = 0, -2.4
+      stamp = self.h.stamp+.05
+      self.assertIsNone(self.h.update(self.lead, 2.4, -1., stamp, stamp, True, other=other))
+      self.assertFalse(self.h.armed)
+      self.setUp()
+
+  def test_fading_confidence_can_finish_but_not_start_or_transfer_a_stop(self):
+    self.arm_stationary_approach()
+    for d in (6., 5.4, 4.8, 4.2, 3.6, 3.1):
+      self.lead.dRel = d
+      self.tick(speed=2.)
+    self.lead.modelProb = .78
+    self.lead.dRel = 2.6
+    self.assertIsNotNone(self.tick(speed=.22))
+    self.assertTrue(self.h.stopping)
+    self.assertEqual(self.h.target_gap, 2.5)
+    self.lead.radarTrackId += 1
+    self.assertIsNone(self.tick(speed=.2))
+    self.assertFalse(self.h.stopping)
+    self.assertFalse(self.h.armed)
+
+  def test_locked_stop_releases_on_motion_override_or_stale_radar(self):
+    for reason in ('motion', 'override', 'stale'):
+      self.setUp()
+      self.arm_stationary_approach()
+      if reason == 'motion':
+        self.lead.vLead = 1.
+        self.assertIsNone(self.tick(speed=2.))
+      elif reason == 'override':
+        self.assertIsNone(self.tick(enabled=False))
+      else:
+        t = self.h.stamp
+        self.assertIsNone(self.h.update(self.lead, 3.2, -.5, t, t+.21, True))
+      self.assertFalse(self.h.gap_locked)
+      self.assertFalse(self.h.stopping)

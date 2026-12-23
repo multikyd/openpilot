@@ -388,6 +388,11 @@ class TestTerminalStopRelease(unittest.TestCase):
       previous=result
     self.assertAlmostEqual(previous,-.5)
 
+  def test_no_release_when_only_shorter_stop_gap_would_fit(self):
+    self.arm()
+    self.l.dRel = 2.7
+    self.assertEqual(self.tick(speed=.5), -1.2)
+
   def test_insufficient_room_and_high_closing_keep_original_braking(self):
     self.arm()
     self.l.dRel=2.55;self.l.vRel=-1.4

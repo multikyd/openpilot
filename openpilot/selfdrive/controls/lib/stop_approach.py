@@ -290,8 +290,8 @@ class TerminalStopRelease:
         not 2.5 <= lead.dRel <= 4.5 or not (gentle or settled_strong)):
       return command
     closing = max(speed, -lead.vRel, 0.)
-    # Include actuator travel before evaluating room above a 2 m reserve.
-    room = lead.dRel-2.-.3*closing
+    # Include actuator travel before easing braking toward the normal 2.5 m stop gap.
+    room = lead.dRel-2.5-.3*closing
     required = closing**2/(2.*max(.01, room))
     if room <= 0. or required > .9:
       return command
