@@ -592,18 +592,22 @@ class TestPositionGuardRouting(unittest.TestCase):
     self.narrow=NS(update=Mock(side_effect=lambda model,cs,curvature,guarded,*args,**kw:guarded),
                    reset=Mock(),active=False,single_lane=NS(update=Mock(),supported=False))
     sm={'lateralManeuverPlan':NS(desiredCurvature=.006),'kisaNavigation':NS(naviHighway=False)}
+    sm['radarState'] = NS(leadOne=NS(present=True, dRel=4., vLead=0.))
     class Messages(dict):
       valid={'lateralManeuverPlan':False}
-      logMonoTime={'modelV2':10_000_000_000,'carState':10_000_000_000}
+      logMonoTime=dict.fromkeys(('modelV2','carState','radarState','longitudinalPlan'),10_000_000_000)
       def all_checks(self, services):
         return True
-    self.controls=NS(lane_position_guard=self.position,model_lane_guard=self.boundary,
+    self.approach = NS(update=Mock(side_effect=lambda value,*args,**kwargs:value), reset=Mock())
+    self.controls=NS(LaC=NS(),stop_approach_guard=self.approach,lane_position_guard=self.position,model_lane_guard=self.boundary,
                     model_narrow_road_guard=self.narrow,
                     sm=Messages(sm),lanefull_mode_enabled=True,e2e_lat=False,curvature=.001,
-                    CP=None,lat_smooth_seconds=.1,desired_curvature=.002,
+                    CP=NS(brand="hyundai"),lat_smooth_seconds=.1,desired_curvature=.002,
                     lane_center_preference=-.03,camera_offset=.04,narrow_guard_used=False)
-    self.env=dict(self=self.controls,exit_limit=None,CC=NS(latActive=True),
-                  CS=NS(vEgo=17.,steeringPressed=False,leftBlinker=False,rightBlinker=False,
+    self.env=dict(self=self.controls,exit_limit=None,CC=NS(latActive=True,longActive=True),
+                  LatControlAngle=NS,driving_gear=True,long_plan=NS(shouldStop=True,aTarget=-.8),
+                  CS=NS(vEgo=17.,aEgo=-.8,canValid=True,latEnabled=True,gasPressed=False,brakePressed=False,
+                        steerFaultTemporary=False,steerFaultPermanent=False,steeringPressed=False,leftBlinker=False,rightBlinker=False,
                         leftBlindspot=False,rightBlindspot=False),
                   model_v2=NS(action=NS(desiredCurvature=.004),
                               meta=NS(laneChangeDirection=0,laneChangeState=0)),
@@ -619,6 +623,29 @@ class TestPositionGuardRouting(unittest.TestCase):
     self.controls.narrow_guard_used=False
     self.env.update(position_guard_used=False,model_lane_guard_used=False)
     exec(self.code,self.env)
+
+  def test_stop_approach_only_with_fresh_stationary_lead_and_unmodified_model(self):
+    self.controls.lanefull_mode_enabled = False
+    self.env['CS'].vEgo = 1.8
+    self.position.update.return_value = .004
+
+    def enabled():
+      self.run_selection()
+      return self.approach.update.call_args.kwargs['enabled']
+
+    self.assertTrue(enabled())
+    self.env['CS'].steeringPressed = True
+    self.assertFalse(enabled())
+    self.env['CS'].steeringPressed = False
+    self.position.update.return_value = .003
+    self.assertFalse(enabled())
+    self.position.update.return_value = .004
+    lead = self.controls.sm['radarState'].leadOne
+    lead.vLead = 2.
+    self.assertFalse(enabled())
+    lead.vLead = 0.
+    self.controls.sm.logMonoTime['radarState'] -= 300_000_000
+    self.assertFalse(enabled())
 
   def test_e2e_uses_direct_model_curvature(self):
     self.controls.e2e_lat = True
