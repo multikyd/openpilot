@@ -273,6 +273,16 @@ class NormalStopGap:
       self.stopping=True
     if self.cap is None:
       self.cap=min(0.,planned)
+    # On a late approach to a stationary queue, the original 2.5 m/s²
+    # ceiling can unwind a stronger stop even while the gap is shrinking.
+    # Retain existing braking only, never build a new emergency request.
+    if (self.cap < -2.5 and planned <= -2. and 3. < speed <= 10. and
+        2.5 < lead.dRel <= 20. and -.5 < lead.vLead < .2 and lead.vRel < -2. and
+        lead.modelProb >= .95 and abs(lead.dPath) <= .5 and abs(lead.vLead-speed-lead.vRel) < .6 and
+        (other is None or not other.present or (other.radar and other.radarTrackId == self.identity and
+         abs(other.dRel-lead.dRel) < .5 and abs(other.vRel-lead.vRel) < .3))):
+      required = speed**2 / (2. * (lead.dRel-2.5))
+      target = min(target, max(self.cap, -3., -required))
     # Hand back unnecessary extra braking smoothly once the shorter target
     # fits the original plan; never weaken the original MPC command itself.
     release_rate = 1.5 if self.target_gap < 2.5 and target >= planned else .8

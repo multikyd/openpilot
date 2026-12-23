@@ -360,6 +360,39 @@ class TestNormalStopGap(unittest.TestCase):
   def test_normal_approach_arms_and_requests_braking(self):
     for _ in range(20):self.lead.dRel-=.25;cap=self.tick()
     self.assertTrue(self.h.armed);self.assertLess(cap,-.5)
+  def test_late_stationary_approach_keeps_existing_brake_only_while_needed(self):
+    for case in ('closing', 'opening', 'weak', 'different', 'more_room', 'gentle', 'disabled'):
+      with self.subTest(case=case):
+        self.setUp()
+        self.lead.vLead = -.3
+        for i in range(12):
+          self.lead.dRel = 10.4 - .25*i
+          self.lead.vRel = -5.8
+          self.h.update(self.lead, 5.5, -2.85, i*.05, i*.05, True)
+        self.assertTrue(self.h.armed)
+        previous = self.h.cap
+        self.lead.dRel -= .25
+        other = None
+        speed = 5.4
+        if case == 'opening':
+          self.lead.vLead = .4
+        if case == 'weak':
+          self.lead.modelProb = .92
+        if case == 'different':
+          other = SimpleNamespace(present=True, radar=True, radarTrackId=9)
+        if case == 'more_room':
+          speed = 4.
+        self.lead.vRel = self.lead.vLead-speed
+        planned = -1. if case == 'gentle' else -2.6
+        cap = self.h.update(self.lead, speed, planned, .6, .6, case != 'disabled', other)
+        if case == 'disabled':
+          self.assertIsNone(cap)
+        elif case == 'closing':
+          self.assertAlmostEqual(cap, previous)
+          self.assertEqual(apply_lead_gap_cap(-3.3, 0., 0., cap, speed, .5, previous, .05)[0], -3.3)
+        else:
+          self.assertGreater(cap, previous)
+
   def test_low_speed_only_does_not_force_more_gap(self):
     self.lead.dRel=2.
     for _ in range(20):self.assertIsNone(self.tick(speed=.5))
