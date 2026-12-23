@@ -79,6 +79,7 @@ class LanePlanner:
     self.single_lane_highway = False
     self.boundary_guard = LaneBoundaryGuard()
     self.center_recovery = LaneCenterRecovery()
+    self.yellow_neighbor_time = 0.
     self.right_neighbor_hold = 0.
     self.boundary_shift = 0.
     self.lane_release_delta = np.zeros(TRAJECTORY_SIZE)
@@ -331,7 +332,27 @@ class LanePlanner:
     limit = max(-.1,high) if straight_weight > 0. else max(0.,high)
     return max(low, min(blended, limit))
 
-  def _near_left_preference(self, path_x, requested, applied, corridor, *, eligible):
+  def _yellow_neighbor_visible(self, CS, active):
+    # Keep only short-lived evidence of an adjacent lane. Weak paint can
+    # spend accumulated time, but cannot establish or renew it.
+    geometry = self.lane_position_geometry
+    if not (active and self.lane_position_ready and self.narrow_right_ready and
+            self.lane_position_class == 'unknown' and self.lane_change_multiplier > .5 and
+            self.lane_width_right >= 2.5 and geometry is not None and np.all(np.isfinite(geometry)) and
+            20 <= getattr(CS, 'leftLaneLine', 0) < 30 and
+            not (CS.leftBlinker or CS.rightBlinker or CS.steeringPressed or getattr(CS, 'leftBlindspot', False))):
+      self.yellow_neighbor_time = 0.
+      return False
+    _, outer, _, std, _, edge, _, right = geometry
+    if outer < .1 or (0. <= std < .6 and -.1 <= edge-right <= 1.8):
+      self.yellow_neighbor_time = 0.
+    elif outer >= .3:
+      self.yellow_neighbor_time = min(.6, self.yellow_neighbor_time+2.*DT_MDL)
+    else:
+      self.yellow_neighbor_time = max(0., self.yellow_neighbor_time-DT_MDL)
+    return self.yellow_neighbor_time >= .15
+
+  def _near_left_preference(self, path_x, requested, applied, corridor, *, eligible, retain=False):
     # A distant pinch point can block a uniform offset while the near path
     # still has clearance. Let at most 2 cm fade out before the pinch point.
     previous = self.applied_near_left_offset
@@ -342,17 +363,21 @@ class LanePlanner:
     stations, clearance = corridor
     available = clearance+applied
     tight = np.flatnonzero(available <= 1e-6)
-    if not len(tight) or stations[tight[0]] < 6.:
+    # While the uniform offset ramps back in, taper the remaining local
+    # correction to zero at the last checked station if the pinch has gone.
+    stop = tight[0] if len(tight) else len(stations)-1
+    if stations[stop] < 6. or (not len(tight) and (not retain or previous <= -applied)):
       return 0.
-    end = stations[tight[0]]
+    end = stations[stop]
 
     def weight(x):
       t = np.clip((x-2.)/(end-2.), 0., 1.)
       return (1.-t)**3*(1.+3.*t+6.*t**2)
 
-    near_weights = weight(stations[:tight[0]])
-    room = float(np.min(available[:tight[0]]/near_weights))
-    shift = min(.02, remaining, room, max(0., previous+applied+.03*DT_MDL))
+    near_weights = weight(stations[:stop])
+    room = float(np.min(available[:stop]/near_weights))
+    step = .03*DT_MDL if len(tight) else 0.
+    shift = min(.02, remaining, room, max(0., previous+applied+step))
     self.applied_near_left_offset += shift
     return -shift*weight(path_x)
 
@@ -629,9 +654,10 @@ class LanePlanner:
       self.confirmed_left_preference = (stamp, lane_center_offset, time.monotonic()) if stamp > 0 else None
     middle_geometry = (self.lane_position_class == 'unknown' and self.lane_width_left>2.2 and
                        self.lane_width_right>2.2 and geometry is not None and geometry[0]>.3 and geometry[1]>.3)
+    yellow_neighbor = self._yellow_neighbor_visible(CS, laneline_active)
     near_offset = self._near_left_preference(
       path_xyz[:,0], requested_offset, lane_center_offset, corridor,
-      eligible=middle_geometry or self.lane_position_class in ('left','left_open','middle'))
+      retain=yellow_neighbor, eligible=middle_geometry or yellow_neighbor or self.lane_position_class in ('left','left_open','middle'))
     base_path = path_xyz.copy()
     base_path[:,1] += base_offset + position_offset + lane_center_offset + near_offset
     # Only narrow rightmost corridors get this preference, in either path mode.
