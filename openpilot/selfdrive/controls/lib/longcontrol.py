@@ -103,7 +103,7 @@ class LongControl:
       radar_stamp, observation_time,
       enabled=self._stop_assist_allowed(terminal_stop_ready, active, holding, CS, long_plan,
                                         (LongCtrlState.pid, LongCtrlState.stopping), cruise_cushion),
-      stopping=self.long_control_state == LongCtrlState.stopping, dt=DT_CTRL)
+      stopping=self.long_control_state == LongCtrlState.stopping, dt=DT_CTRL, acceleration=CS.aEgo)
     if (terminal_stop_ready and active and self.CP.brand == 'hyundai' and not holding and
         self.long_control_state == LongCtrlState.stopping and not (lead.present or radarState.leadTwo.present) and
         long_plan.e2eLongActive and long_plan.shouldStop and long_plan.e2eStopRoom > 0. and
