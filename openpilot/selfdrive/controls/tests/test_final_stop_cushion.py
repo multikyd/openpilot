@@ -28,6 +28,39 @@ class TestFinalStopCushion(unittest.TestCase):
 
   def arm(self):self.tick(15)
 
+  def test_slow_handoff_limits_rebuild_then_restores_normal_cushion(self):
+    self.tick(25)
+    # Recorded 00:50 handoff: brake was already sufficient at 0.26 m/s.
+    self.lead.dRel = 2.65
+    previous = -.278
+    for speed, expected in ((.26, -.30), (.14, -.35), (.10, -.40)):
+      self.lead.vRel = -speed
+      for _ in range(9):
+        result = self.tick(stopping=True, speed=speed, planned=-.5, acceleration=-.25,
+                           command=previous-.008, previous=previous)
+        self.assertLessEqual(result, previous)
+        self.assertGreaterEqual(result, previous-.008)
+        previous = result
+      self.assertAlmostEqual(previous, expected)
+    self.assertEqual(self.tick(standstill=True, speed=0., previous=-.4, command=-.408), -.408)
+
+  def test_handoff_requires_fresh_stable_stopping_room_and_measured_braking(self):
+    for change in (dict(standstill=True), dict(acceleration=-.05), dict(planned=-.6),
+                   dict(planned=float('nan')), dict(command=-.37), dict(enabled=False),
+                   dict(lead=lead(dRel=2.05)), dict(lead=lead(vRel=-.51)), dict(lead=lead(modelProb=.94)),
+                   dict(other=lead(radarTrackId=100))):
+      with self.subTest(change=change):
+        self.setUp()
+        self.tick(25)
+        args = dict(stopping=True, previous=-.30, command=-.308, acceleration=-.3, planned=-.4)
+        args.update(change)
+        self.assertEqual(self.tick(**args), args['command'])
+
+  def test_handoff_window_cannot_be_renewed(self):
+    self.tick(25)
+    self.assertEqual(self.tick(stopping=True, previous=-.30, command=-.308, acceleration=-.3, planned=-.4), -.30)
+    self.assertEqual(self.tick(20), -.308)
+
   def test_only_final_moving_stopping_phase_gets_small_negative_release(self):
     self.arm()
     self.assertEqual(self.tick(),-.7)

@@ -13,9 +13,10 @@ class FinalStopCushion:
     self.last_confident = None
     self.faded = False
     self.last_command = None
+    self.stop_started = None
 
   def update(self, lead, other, speed, standstill, command, previous, stamp, now,
-             enabled, stopping, dt, *, acceleration=None):
+             enabled, stopping, dt, *, acceleration=None, planned=None):
     values = (speed, command, previous, stamp, now, dt, lead.dRel, lead.vRel,
               lead.vLead, lead.modelProb, lead.dPath, lead.aLeadK)
     if (not enabled or not all(math.isfinite(v) for v in values) or
@@ -79,6 +80,27 @@ class FinalStopCushion:
       floor = -max(.6, 1.3*required)
       if acceleration <= floor and previous <= floor and required <= .9:
         return max(command, min(floor, previous+1.5*dt, command+.1))
+    # Avoid rebuilding brake just because PID handed off to stopping.
+    # Only limit the buildup while measured braking is sufficient. Never
+    # unwind an existing command or extend this treatment into standstill.
+    if stopping and self.stop_started is None:
+      self.stop_started = now
+    if (stopping and not self.finished and not standstill and not self.faded and
+        self.confirm >= 1. and 0. <= now-self.stop_started <= .9 and now-stamp <= .1 and
+        .10 < speed <= .35 and lead.modelProb >= .98 and abs(lead.dPath) < .5 and
+        abs(lead.vLead) < .15 and abs(lead.aLeadK) < .5 and abs(lead.vLead-speed-lead.vRel) < .3 and
+        planned is not None and math.isfinite(planned) and -.5 <= planned < 0. and
+        acceleration is not None and math.isfinite(acceleration) and
+        -.4 < previous <= -.25 and previous-.8*dt-1e-6 <= command < previous):
+      closing = max(speed, -lead.vRel)
+      # Reserve 1.8 m plus 5 cm and half a second of travel without
+      # deceleration. Fade back to the usual brake as the wheels slow.
+      room = lead.dRel-1.85-.5*closing
+      needed = 1.3*closing**2/(2.*max(.01, room))
+      if room > 0. and -acceleration >= max(.12, needed) and -previous >= needed:
+        limit = .3 + .1*max(0., (.18-speed)/.08)
+        self.used = True
+        return max(command, min(previous, -limit))
     if (self.finished or (standstill and speed <= .015) or not stopping or self.confirm < .5 or
         not .015 < speed <= .35 or not -1.3 < command < -.4 or previous <= -1.3):
       return command
