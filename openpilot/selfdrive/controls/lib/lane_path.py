@@ -20,6 +20,21 @@ LEFT_STRAIGHT_PREFERENCE_LIMIT = .038
 LEFT_STRAIGHT_EDGE_EXTRA = .01
 
 
+def align_lane_center(path_t, path_x, lane_t, lane_x, center):
+  # Lane timestamps saturate at the prediction horizon. np.interp at a
+  # repeated final timestamp would select the farthest lane sample (192 m),
+  # even if the vehicle is predicted to stop just a few metres ahead.
+  if len(lane_t) < 2 or lane_t[-2] < lane_t[-1]:
+    return np.interp(path_t, lane_t, center)
+
+  end = max(1, np.searchsorted(lane_t, lane_t[-1]))
+  aligned = np.interp(path_t, lane_t[:end], center[:end])
+  tail = path_t > lane_t[end - 1]
+  if np.all(np.isfinite(lane_x)) and np.all(np.diff(lane_x) > 0):
+    aligned[tail] = np.interp(path_x[tail], lane_x, center)
+  return aligned
+
+
 class LanePlanner:
   def __init__(self):
     self.params = Params()
@@ -524,7 +539,7 @@ class LanePlanner:
       self._road_bias_filter.update(np.interp(self.d_prob, (0, .3), (0, shift)))
     self.d_prob *= np.interp(speed * 3.6, (5., 10.), (0.0, 1.0))
 
-  def _blend_lane_reference(self, CS, path_t, lateral, centerline):
+  def _blend_lane_reference(self, CS, path_t, path_x, lateral, centerline):
     # KYD: blend the lane path only after confirmation and retain a bounded release from it.
     original_model_y = lateral.copy()
     laneline_active = False
@@ -543,7 +558,8 @@ class LanePlanner:
       laneline_active = True
       safe_idxs = np.isfinite(self.ll_t)
       if safe_idxs[0]:
-        aligned_center = np.interp(path_t, self.ll_t[safe_idxs], centerline[safe_idxs])
+        aligned_center = align_lane_center(path_t, path_x, self.ll_t[safe_idxs],
+                                           np.asarray(self.ll_x)[safe_idxs], centerline[safe_idxs])
         # After the existing confirmation, acquire the lane path over 0.5 s.
         # Loss of confidence or leaving lane mode still releases it immediately.
         next_lane_weight = min(self.d_prob, self.lane_path_weight + DT_MDL / 0.5)
@@ -565,7 +581,7 @@ class LanePlanner:
   def get_d_path(self, CS, v_ego, path_t, path_xyz, curve_speed):
     centerline = self._lane_centerline(v_ego)
     self._update_road_bias(v_ego, curve_speed)
-    laneline_active = self._blend_lane_reference(CS, path_t, path_xyz[:, 1], centerline)
+    laneline_active = self._blend_lane_reference(CS, path_t, path_xyz[:, 0], path_xyz[:, 1], centerline)
     self._apply_path_offsets(CS, path_xyz, laneline_active)
     return path_xyz, laneline_active
 
