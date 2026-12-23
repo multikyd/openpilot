@@ -1137,7 +1137,7 @@ class NavigationGuidance:
                               self.params.get_bool("NavTurnSignalExperiment") and
                               tbt_fresh('carState') and tbt_fresh('selfdriveState'),
                               next_road_width=self.nTBTNextRoadWidth, lane_width=lane_width,
-                              lane_count=self.turn_speed.lanes)
+                              lane_count=self.turn_speed.lanes, car_sample_time=sm.recv_time["carState"])
     except OSError:
       # Existing requests expire if IPC cannot be refreshed.
       pass

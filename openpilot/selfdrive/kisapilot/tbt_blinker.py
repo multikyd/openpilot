@@ -14,6 +14,8 @@ RIGHT_SLOW_DISTANCE = 40.0
 LEFT_WAIT_EXTRA_DISTANCE = 10.0
 FOLLOWING_TURN_APPROACH_SECONDS = 7.5
 TURN_FINISH_SECONDS = 5.0
+TURN_ENTRY_DEG = 30.
+FULL_TURN_DEG = 60.
 
 
 def lane_advance(lane_count, direction, speed, waiting):
@@ -42,7 +44,7 @@ class TbtBlinker:
     self.start = 0.
     self.request_distance_limit = 0.
     self.stationary_wait = False
-    self.steered_into_turn = False
+    self.peak_turn_angle = 0.
     self.finish_until = None
     self.centered_since = None
     self.last_center_sample = None
@@ -54,12 +56,12 @@ class TbtBlinker:
                                 "expires": now, "deadline": now})
       self.request_id = None
       self.stationary_wait = False
-      self.steered_into_turn = False
+      self.peak_turn_angle = 0.
       self.finish_until = None
       self.centered_since = None
       self.last_center_sample = None
 
-  def update(self, now, code, distance, age, cs, enabled, *, next_road_width=0, lane_width=0., lane_count=0):
+  def update(self, now, code, distance, age, cs, enabled, *, next_road_width=0, lane_width=0., lane_count=0, car_sample_time=None):
     valid_turn = (code in (12, 13, 16, 19) and math.isfinite(distance) and 0 <= age <= 2.)
     direction = "left" if code in (12, 16) else "right"
     if valid_turn:
@@ -69,7 +71,7 @@ class TbtBlinker:
                      (self.previous_distance <= 15 and distance >= 45))))
       # Navigation can advance at the turn point while the car is still turning.
       passed_turn_point = distance < -5 or (next_turn and distance >= 45.)
-      if (self.finish_until is None and self.request_id is not None and self.steered_into_turn and
+      if (self.finish_until is None and self.request_id is not None and self.peak_turn_angle >= TURN_ENTRY_DEG and
           self.previous_distance is not None and -5. <= self.previous_distance <= 12. and passed_turn_point):
         self.finish_until = now + TURN_FINISH_SECONDS
       if self.finish_until is not None and now < self.finish_until:
@@ -157,13 +159,18 @@ class TbtBlinker:
     # Only recognize a turn near the navigation point and while moving.
     if moving and math.isfinite(angle):
       direction_angle = angle if direction == "left" else -angle
-      if distance <= 12. and direction_angle >= 30.:
-        self.steered_into_turn = True
-      if self.steered_into_turn and distance <= 8. and abs(angle) <= 8.:
-        if self.last_center_sample is None or not 0 <= now - self.last_center_sample <= .25:
-          self.centered_since = now
-        self.last_center_sample = now
-        if now - self.centered_since >= .4:
+      if distance <= 12.:
+        self.peak_turn_angle = max(self.peak_turn_angle, direction_angle)
+      # KYD: after a pronounced turn, confirm wheel return on two distinct 10 Hz samples.
+      # Keep the narrower, longer confirmation for shallow bends and approach corrections.
+      full_turn = self.peak_turn_angle >= FULL_TURN_DEG
+      center_limit, hold = (15., .09) if full_turn else (8., .4)
+      if self.peak_turn_angle >= TURN_ENTRY_DEG and distance <= 8. and abs(angle) <= center_limit:
+        sample = now if car_sample_time is None else car_sample_time
+        if self.last_center_sample is None or not 0 <= sample - self.last_center_sample <= .25:
+          self.centered_since = sample
+        self.last_center_sample = sample
+        if sample - self.centered_since >= hold:
           self.cancelled = True
           self.stop(now)
           return

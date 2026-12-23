@@ -122,6 +122,53 @@ class TestStationaryTbt(unittest.TestCase):
     self.requester.update(100., 13, 30., 2.01, self.cs, True)
     self.assertEqual(sender.read_json(self.path), {})
 
+  def test_wheel_return_releases_both_directions_and_stays_off(self):
+    self.cs.standstill, self.cs.vEgo = False, 5.
+    for code, sign, action, command in ((12, 1, 'left', 3), (13, -1, 'right', 4)):
+      with self.subTest(action=action):
+        self.requester = tbt.TbtBlinker(self.path, self.cancel)
+        tx = sender.BlinkerTestSender(self.path, Path(self.temp.name)/'status.json', self.cancel, tbt=True)
+        self.cs.steeringAngleDeg = sign*85
+        self.assertEqual(self.request(10., code=code)['action'], action)
+        self.assertEqual(tx.update(100., self.cs, self.cc, True), 0)
+        self.assertEqual(tx.update(100.02, self.cs, self.cc, True), command)
+        for i, angle in enumerate((36, 12, 28, 14), 1):
+          self.cs.steeringAngleDeg = sign*angle
+          self.assertEqual(self.request(5., now=100.+i/10, code=code)['action'], action)
+        self.cs.steeringAngleDeg = sign*6
+        self.assertEqual(self.request(4., now=100.5, code=code)['action'], 'off')
+        self.assertEqual(tx.update(100.52, self.cs, self.cc, True), 0)
+        self.assertEqual(self.request(3., now=100.6, code=code)['action'], 'off')
+
+  def test_wheel_return_requires_recent_samples_and_movement(self):
+    self.cs.standstill, self.cs.vEgo = False, 5.
+    for t, angle, distance in ((0., -80, 12.), (.1, 0, 10.), (.2, 0, 7.), (.5, 0, 5.)):
+      self.cs.steeringAngleDeg = angle
+      self.assertEqual(self.request(distance, now=100.+t)['action'], 'right')
+    self.cs.standstill, self.cs.vEgo = True, 0.
+    self.assertEqual(self.request(4., now=100.6)['action'], 'right')
+    self.cs.standstill, self.cs.vEgo = False, 5.
+    self.assertEqual(self.request(3., now=100.7)['action'], 'right')
+    self.assertEqual(self.request(2., now=100.8)['action'], 'off')
+
+  def test_return_after_navigation_advances_needs_new_car_sample(self):
+    self.cs.standstill, self.cs.vEgo = False, 5.
+    self.cs.steeringAngleDeg = 90.
+    self.request(5., code=12)
+    self.cs.steeringAngleDeg = 12.
+    for now, sample, expected in ((100.1, 100.1, 'left'), (100.2, 100.1, 'left'), (100.3, 100.3, 'off')):
+      self.requester.update(now, 13, 80., .1, self.cs, True, car_sample_time=sample)
+      self.assertEqual(sender.read_json(self.path)['action'], expected)
+
+  def test_shallow_turn_keeps_original_confirmation(self):
+    self.cs.standstill, self.cs.vEgo = False, 5.
+    self.cs.steeringAngleDeg = -35.
+    self.request(8.)
+    self.cs.steeringAngleDeg = 0.
+    for t in (.1, .2, .3, .4):
+      self.assertEqual(self.request(5., now=100.+t)['action'], 'right')
+    self.assertEqual(self.request(4., now=100.51)['action'], 'off')
+
   def test_wait_refreshes_past_ten_seconds_without_brake_and_expires_at_two_minutes(self):
     self.request()
     self.assertEqual(self.request(now=111.)['action'], 'right')
