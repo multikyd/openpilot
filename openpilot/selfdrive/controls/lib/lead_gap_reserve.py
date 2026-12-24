@@ -209,7 +209,7 @@ class NormalStopGap:
       return speed < .3 and abs(lead.vLead) < .2 and lead.dRel <= self.target_gap + .2
     return speed < .1 and lead.vLead < .2 and lead.dRel <= max(1.8, self.target_gap - .3)
 
-  def update(self, lead, speed, planned, stamp, now, enabled, other=None, *, steering_pressed=False):
+  def update(self, lead, speed, planned, stamp, now, enabled, other=None, *, steering_pressed=False, acceleration=None):
     self.stopping = False
     # Steering input inhibits the comfort command. Only retain observations
     # of a stationary in-path queue while steering at low speed.
@@ -291,6 +291,24 @@ class NormalStopGap:
         self.target_gap = 2.0 if comfortable_gap >= 2.0 else 1.8
     room = max(.3, available - self.target_gap)
     target = -min(2.5, speed * speed / (2. * room))
+    # Taper only the extra gap brake on an established stationary track.
+    # Reserve 1.8 m plus 5 cm and half a second of actuator travel.
+    taper = False
+    if (self.gap_locked and self.cap is not None and self.cap <= -.65 and self.cap < planned < 0. and
+        self.confirm >= .5 and .2 < speed <= 1.5 and 2.4 < lead.dRel < 4. and
+        acceleration is not None and math.isfinite(acceleration) and acceleration <= -.95 and
+        lead.modelProb >= .9 and abs(lead.dPath) < .5 and abs(lead.vLead) < .15 and
+        abs(lead.aLeadK) < .5 and abs(lead.vLead-speed-lead.vRel) < .3 and now-stamp <= .1 and
+        (other is None or not other.present or (other.radar and other.radarTrackId == self.identity and
+         abs(other.dRel-lead.dRel) < .3 and abs(other.vRel-lead.vRel) < .3))):
+      closing = max(speed, -lead.vRel)
+      # Credit at most 0.3 m/s² while both measured and requested braking exceed it.
+      delay = .5
+      spare = lead.dRel-1.85-closing*delay+.5*.3*delay**2
+      required = 1.3*(closing-.3*delay)**2/(2.*max(.01, spare))
+      if spare > 0. and min(-acceleration, -self.cap) >= required:
+        target = max(target, min(-.6, -required, planned))
+        taper = True
     if self._at_stop(lead, speed):
       target=min(target,-.5)
       self.stopping=True
@@ -308,7 +326,7 @@ class NormalStopGap:
       target = min(target, max(self.cap, -3., -required))
     # Hand back unnecessary extra braking smoothly once the shorter target
     # fits the original plan; never weaken the original MPC command itself.
-    release_rate = 1.5 if self.target_gap < 2.5 and target >= planned else .8
+    release_rate = 1.5 if taper or (self.target_gap < 2.5 and target >= planned) else .8
     # Recover lost braking time on a confirmed queue while there is still
     # room to ramp in. Keep the normal release and the existing brake ceiling.
     build_rate = 1.25 if queue_ready and self.gap_locked else .8

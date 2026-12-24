@@ -450,6 +450,34 @@ class TestNormalStopGap(unittest.TestCase):
       self.tick(speed=3.2)
     self.assertTrue(self.h.gap_locked)
 
+  def test_loaded_queue_tapers_only_extra_braking(self):
+    self.arm_stationary_approach()
+    self.lead.dRel = self.h.distance = 3.
+    self.lead.vRel = self.h.relative = -.9
+    self.lead.aLeadK = 0.
+    self.h.cap = -1.4
+    t = self.h.stamp + .05
+    result = self.h.update(self.lead, .9, -.7, t, t, True, acceleration=-1.2)
+    self.assertAlmostEqual(result, -1.325)
+    self.assertLessEqual(result, -.7)
+
+  def test_queue_taper_requires_brake_evidence_and_room(self):
+    from copy import copy
+    self.arm_stationary_approach()
+    for obstacle, accel, distance, planned in (
+      (False, -.6, 3., -.7), (False, float('nan'), 3., -.7), (True, -1.2, 3., -.7),
+      (False, -1.2, 2.45, -.7), (False, -1.2, 3., -1.6)):
+      h = copy(self.h)
+      self.lead.dRel = h.distance = distance
+      self.lead.vRel = h.relative = -.9
+      self.lead.aLeadK = 0.
+      h.cap = -1.4
+      baseline = copy(h)
+      other = SimpleNamespace(present=True, radar=True, radarTrackId=42) if obstacle else None
+      t = h.stamp + .05
+      args = (self.lead, .9, planned, t, t, True, other)
+      self.assertEqual(h.update(*args, acceleration=accel), baseline.update(*args))
+
   def test_cf_bus_return_handoff_keeps_gap_and_braking(self):
     self.arm_stationary_approach()
     for speed, distance in ((2.8, 6.3), (2.4, 5.55), (2.3, 5.4)):

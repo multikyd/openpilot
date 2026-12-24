@@ -485,6 +485,7 @@ class LongitudinalPlanner:
     stop_cap = self.normal_stop_gap.update(
       sm['radarState'].leadOne, cs.vEgo, output_a_target,
       sm.logMonoTime['radarState']*1e-9, now, other=sm['radarState'].leadTwo, steering_pressed=cs.steeringPressed,
+      acceleration=cs.aEgo,
       enabled=(self.CP.openpilotLongitudinalControl and not reset_state and self.mpc.mode == 'acc' and
                sm['selfdriveState'].enabled and fresh and
                not (cs.gasPressed or cs.brakePressed or cs.leftBlinker or cs.rightBlinker) and
