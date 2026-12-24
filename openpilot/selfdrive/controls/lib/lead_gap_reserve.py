@@ -10,9 +10,9 @@ class DistantLeadApproach:
     self.track = self.stamp = self.cap = None
     self.distance = self.relative = self.confirm = 0.
 
-  def update(self, lead, speed, planned, previous, dt, near, far, stamp, now, enabled):
+  def update(self, lead, speed, planned, previous, dt, near, far, stamp, now, enabled, *, acceleration):
     if (not enabled or not lead.present or not lead.radar or lead.radarTrackId < 0 or
-        not all(math.isfinite(v) for v in (speed, planned, previous, dt, near, far, stamp, now,
+        not all(math.isfinite(v) for v in (speed, planned, previous, dt, near, far, stamp, now, acceleration,
                                           lead.dRel, lead.vRel, lead.vLead, lead.aLeadK, lead.modelProb, lead.dPath)) or
         not 0. <= now-stamp <= .15 or not 0. < dt <= .1 or not 20./3.6 <= speed <= 30. or
         not (.9 if lead.vLead > .5 else .65) <= lead.modelProb <= 1. or abs(lead.dPath) > .6 or abs(lead.vLead-speed-lead.vRel) > .6 or
@@ -23,7 +23,7 @@ class DistantLeadApproach:
 
     elapsed = stamp-self.stamp if self.stamp is not None else 0.
     same = self.track == lead.radarTrackId
-    preview = -.5 < planned <= .1 and near < -.1 and far < -.25 and far <= near
+    preview = -.8 < planned <= .1 and near < -.1 and far < -.25 and far <= near
     duplicate = same and elapsed == 0.
     if duplicate:
       if self.cap is None:
@@ -42,9 +42,17 @@ class DistantLeadApproach:
     closing = min(speed, -lead.vRel)
     required = closing**2/(2.*(lead.dRel-2.5))
     weight = min(1., max(0., (required-.25)/.35), (lead.dRel/speed-3.5)/.75)
-    advance = min(.18, -.65*(near+.1), -.6*(far+.25), .6*(planned+.5))
-    limit = -.24 if lead.modelProb < .9 else -.5
-    cap = max(limit, planned-weight*advance, previous-.45*dt)
+    # Reserve the longer taper for a confident track. Do not chase the
+    # full preview when a shallower constant brake is already sufficient.
+    confidence = min(1., max(0., (lead.modelProb-.9)/.03))
+    limit = min(.24+.56*confidence, required)
+    rate = .30+.15*confidence
+    margin = max(0., limit+planned)
+    preview_room = max(0., planned - .5*(near+far))
+    # Taper as the car delivers the needed braking, even if the plan lags.
+    headroom = max(0., acceleration+limit)
+    advance = min(.12+.06*confidence, .8*margin, headroom, preview_room, -(near+.1), -(far+.25))
+    cap = max(-limit, planned-weight*advance, previous-rate*dt)
     if duplicate:
       cap = max(cap, prior)
     if cap < planned:

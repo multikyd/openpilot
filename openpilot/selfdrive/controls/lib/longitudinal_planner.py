@@ -174,7 +174,7 @@ class LongitudinalPlanner:
     lead = sm['radarState'].leadOne
     distant = self.distant_approach.update(
       lead, cs.vEgo, planned, self.output_a_target, self.dt, float(near), float(far),
-      sm.logMonoTime['radarState']*1e-9, now, approach_ready)
+      sm.logMonoTime['radarState']*1e-9, now, approach_ready, acceleration=cs.aEgo)
     # Cruise may still be the binding MPC source on a distant queue.
     # Leave the original moving-lead assist restricted to lead0.
     if self.mpc.source != log.LongitudinalPlan.LongitudinalPlanSource.lead0:

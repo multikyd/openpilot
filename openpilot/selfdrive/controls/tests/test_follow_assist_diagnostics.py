@@ -30,7 +30,7 @@ class TestFollowAssistanceIntegration(unittest.TestCase):
                  output_a_target=-.27, dt=.05, distant_approach=DistantLeadApproach())
     policy = NS(xState=0, signal_follow=NS(strength=0.))
     cs = NS(canValid=True, standstill=False, gasPressed=False, brakePressed=False, steeringPressed=False, leftBlinker=False, rightBlinker=False,
-            steeringAngleDeg=0., vEgo=14.)
+            steeringAngleDeg=0., vEgo=14., aEgo=0.)
     class SM(dict):
       def all_checks(self, services): return True
     sm = SM(carState=cs, radarState=NS(leadOne=NS(present=False)), controlsState=NS(forceDecel=False), carControl=NS(longActive=True))
@@ -64,7 +64,7 @@ class TestFollowAssistanceIntegration(unittest.TestCase):
       value = run(planned=0.)
       if i < 10:
         self.assertIsNone(value)
-    self.assertAlmostEqual(value, -.0225)
+    self.assertAlmostEqual(value, -.015)
     self.assertIsNone(run(ready=False, planned=0.))
     self.assertIsNone(run(planned=0.))
     cap.assert_called_once()

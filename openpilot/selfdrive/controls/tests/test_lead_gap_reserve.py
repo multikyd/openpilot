@@ -296,7 +296,7 @@ class TestDistantLeadApproach(unittest.TestCase):
     self.t = 1.
 
   def tick(self, count=1, **kwargs):
-    args = dict(speed=10., planned=-.05, previous=-.05, dt=.05, near=-.3, far=-.5, enabled=True)
+    args = dict(speed=10., planned=-.05, previous=-.05, dt=.05, near=-.3, far=-.5, enabled=True, acceleration=0.)
     args.update(kwargs)
     for _ in range(count):
       self.lead.dRel += self.lead.vRel*.05
@@ -307,10 +307,10 @@ class TestDistantLeadApproach(unittest.TestCase):
   def test_stationary_queue_requires_history_and_preview(self):
     self.assertIsNone(self.tick(10))
     cap = self.tick(3)
-    self.assertAlmostEqual(cap, -.0725)
-    self.assertEqual(self.h.update(self.lead, 10., -.05, cap, .05, -.3, -.5, self.t, self.t, True), cap)
-    self.assertIsNone(self.h.update(self.lead, 10., 0., cap, .05, 0., 0., self.t, self.t, True))
-    self.assertIsNone(self.h.update(self.lead, 10., 0., cap, .05, -.3, -.5, self.t, self.t, True))
+    self.assertAlmostEqual(cap, -.065)
+    self.assertEqual(self.h.update(self.lead, 10., -.05, cap, .05, -.3, -.5, self.t, self.t, True, acceleration=0.), cap)
+    self.assertIsNone(self.h.update(self.lead, 10., 0., cap, .05, 0., 0., self.t, self.t, True, acceleration=0.))
+    self.assertIsNone(self.h.update(self.lead, 10., 0., cap, .05, -.3, -.5, self.t, self.t, True, acceleration=0.))
     for args in (dict(near=-.05), dict(far=-.2), dict(far=-.35, near=-.4),
                  dict(planned=-1.), dict(far=float('nan')), dict(planned=.3)):
       self.assertIsNone(self.tick(**args))
@@ -322,7 +322,7 @@ class TestDistantLeadApproach(unittest.TestCase):
     self.lead.radarTrackId += 1
     self.assertIsNone(self.tick())
     self.assertIsNotNone(self.tick(12))
-    self.assertIsNone(self.h.update(self.lead, 10., 0., 0., .05, -.3, -.5, self.t, self.t+.2, True))
+    self.assertIsNone(self.h.update(self.lead, 10., 0., 0., .05, -.3, -.5, self.t, self.t+.2, True, acceleration=0.))
     self.assertIsNone(self.tick())
     for key, value in [('dRel', 30.), ('radar', False), ('dPath', 1.), ('modelProb', .6),
                        ('vRel', -5.), ('vLead', 2.), ('aLeadK', 1.)]:
@@ -335,12 +335,32 @@ class TestDistantLeadApproach(unittest.TestCase):
     previous = 0.
     for _ in range(20):
       cap = self.tick(previous=previous, planned=0., near=-.6, far=-.8)
-      self.assertGreaterEqual(cap, previous-.022501)
-      self.assertGreaterEqual(cap, -.18)
+      self.assertGreaterEqual(cap, previous-.015001)
+      self.assertGreaterEqual(cap, -.12)
       self.assertEqual(apply_lead_gap_cap(-1.2, 8., -.2, cap, 10., .5, previous, .05), (-1.2, 8., -.2))
       previous = cap
     self.assertIsNone(self.tick(planned=-.25))
     self.assertIsNone(self.tick(planned=-.8))
+
+
+  def test_loaded_brake_and_invalid_measurement(self):
+    self.assertIsNotNone(self.tick(15))
+    self.assertIsNone(self.tick(acceleration=-.3))
+    self.assertIsNone(self.tick(acceleration=float('nan')))
+    self.assertIsNone(self.tick())
+
+  def test_confirmed_lead_tapers_into_forecast_without_weakening_protection(self):
+    self.lead.modelProb = .99
+    self.tick(15)
+    cap = self.tick(planned=-.5, previous=-.5, near=-.65, far=-.85, acceleration=-.4)
+    self.assertAlmostEqual(cap, -.5225)
+    self.assertEqual(apply_lead_gap_cap(-1.4, 7., -.3, cap, 10., .5, -.5, .05), (-1.4, 7., -.3))
+    self.assertIsNone(self.tick(planned=-.55, previous=cap, near=-.35, far=-.5))
+    self.assertIsNone(self.tick(planned=-.5, previous=cap, near=-.65, far=-.85, acceleration=-.9))
+
+  def test_moving_lead_with_little_closure_needs_no_added_brake(self):
+    self.lead.vLead, self.lead.vRel, self.lead.modelProb = 7., -3., .99
+    self.assertIsNone(self.tick(16))
 
 
 class TestRegenApproach(unittest.TestCase):
