@@ -1,6 +1,65 @@
 import math
 
 
+class DistantLeadApproach:
+  """Advance an expected slowdown, without changing the underlying following plan."""
+  def __init__(self):
+    self.reset()
+
+  def reset(self):
+    self.track = self.stamp = self.cap = None
+    self.distance = self.relative = self.confirm = 0.
+
+  def update(self, lead, speed, planned, previous, dt, near, far, stamp, now, enabled, *, acceleration):
+    if (not enabled or not lead.present or not lead.radar or lead.radarTrackId < 0 or
+        not all(math.isfinite(v) for v in (speed, planned, previous, dt, near, far, stamp, now, acceleration,
+                                          lead.dRel, lead.vRel, lead.vLead, lead.aLeadK, lead.modelProb, lead.dPath)) or
+        not 0. <= now-stamp <= .15 or not 0. < dt <= .1 or not 20./3.6 <= speed <= 30. or
+        not (.9 if lead.vLead > .5 else .65) <= lead.modelProb <= 1. or abs(lead.dPath) > .6 or abs(lead.vLead-speed-lead.vRel) > .6 or
+        not -.3 <= lead.vLead < speed-2. or lead.aLeadK > .1 or lead.vRel >= -2. or
+        not 3.5*speed < lead.dRel < min(110., 8.*speed)):
+      self.reset()
+      return None
+
+    elapsed = stamp-self.stamp if self.stamp is not None else 0.
+    same = self.track == lead.radarTrackId
+    preview = -.8 < planned <= .1 and near < -.1 and far < -.25 and far <= near
+    duplicate = same and elapsed == 0.
+    if duplicate:
+      if self.cap is None:
+        return None
+    else:
+      error = abs(lead.dRel-self.distance-.5*(lead.vRel+self.relative)*elapsed)
+      self.confirm = self.confirm+elapsed if same and .01 <= elapsed <= .15 and error <= .65 else 0.
+      self.track, self.stamp = lead.radarTrackId, stamp
+      self.distance, self.relative = lead.dRel, lead.vRel
+    prior, self.cap = self.cap, None
+    if self.confirm < .5 or not preview:
+      return None
+
+    # Use only a fraction of the preview. Fade into the native brake request
+    # as it builds, and avoid braking for distant leads with little closure.
+    closing = min(speed, -lead.vRel)
+    required = closing**2/(2.*(lead.dRel-2.5))
+    weight = min(1., max(0., (required-.25)/.35), (lead.dRel/speed-3.5)/.75)
+    # Reserve the longer taper for a confident track. Do not chase the
+    # full preview when a shallower constant brake is already sufficient.
+    confidence = min(1., max(0., (lead.modelProb-.9)/.03))
+    limit = min(.24+.56*confidence, required)
+    rate = .30+.15*confidence
+    margin = max(0., limit+planned)
+    preview_room = max(0., planned - .5*(near+far))
+    # Taper as the car delivers the needed braking, even if the plan lags.
+    headroom = max(0., acceleration+limit)
+    advance = min(.12+.06*confidence, .8*margin, headroom, preview_room, -(near+.1), -(far+.25))
+    cap = max(-limit, planned-weight*advance, previous-rate*dt)
+    if duplicate:
+      cap = max(cap, prior)
+    if cap < planned:
+      self.cap = cap
+    return self.cap
+
+
 class LeadGapReserve:
   """Extra comfort cap; hand back to MPC smoothly without overriding its brakes."""
 
@@ -209,7 +268,7 @@ class NormalStopGap:
       return speed < .3 and abs(lead.vLead) < .2 and lead.dRel <= self.target_gap + .2
     return speed < .1 and lead.vLead < .2 and lead.dRel <= max(1.8, self.target_gap - .3)
 
-  def update(self, lead, speed, planned, stamp, now, enabled, other=None, *, steering_pressed=False):
+  def update(self, lead, speed, planned, stamp, now, enabled, other=None, *, steering_pressed=False, acceleration=None):
     self.stopping = False
     # Steering input inhibits the comfort command. Only retain observations
     # of a stationary in-path queue while steering at low speed.
@@ -291,6 +350,24 @@ class NormalStopGap:
         self.target_gap = 2.0 if comfortable_gap >= 2.0 else 1.8
     room = max(.3, available - self.target_gap)
     target = -min(2.5, speed * speed / (2. * room))
+    # Taper only the extra gap brake on an established stationary track.
+    # Reserve 1.8 m plus 5 cm and half a second of actuator travel.
+    taper = False
+    if (self.gap_locked and self.cap is not None and self.cap <= -.65 and self.cap < planned < 0. and
+        self.confirm >= .5 and .2 < speed <= 1.5 and 2.4 < lead.dRel < 4. and
+        acceleration is not None and math.isfinite(acceleration) and acceleration <= -.95 and
+        lead.modelProb >= .9 and abs(lead.dPath) < .5 and abs(lead.vLead) < .15 and
+        abs(lead.aLeadK) < .5 and abs(lead.vLead-speed-lead.vRel) < .3 and now-stamp <= .1 and
+        (other is None or not other.present or (other.radar and other.radarTrackId == self.identity and
+         abs(other.dRel-lead.dRel) < .3 and abs(other.vRel-lead.vRel) < .3))):
+      closing = max(speed, -lead.vRel)
+      # Credit at most 0.3 m/s² while both measured and requested braking exceed it.
+      delay = .5
+      spare = lead.dRel-1.85-closing*delay+.5*.3*delay**2
+      required = 1.3*(closing-.3*delay)**2/(2.*max(.01, spare))
+      if spare > 0. and min(-acceleration, -self.cap) >= required:
+        target = max(target, min(-.6, -required, planned))
+        taper = True
     if self._at_stop(lead, speed):
       target=min(target,-.5)
       self.stopping=True
@@ -308,7 +385,7 @@ class NormalStopGap:
       target = min(target, max(self.cap, -3., -required))
     # Hand back unnecessary extra braking smoothly once the shorter target
     # fits the original plan; never weaken the original MPC command itself.
-    release_rate = 1.5 if self.target_gap < 2.5 and target >= planned else .8
+    release_rate = 1.5 if taper or (self.target_gap < 2.5 and target >= planned) else .8
     # Recover lost braking time on a confirmed queue while there is still
     # room to ramp in. Keep the normal release and the existing brake ceiling.
     build_rate = 1.25 if queue_ready and self.gap_locked else .8

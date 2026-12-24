@@ -20,7 +20,7 @@ from openpilot.selfdrive.controls.lib.bump_brake_entry import BumpBrakeEntry
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost, valid_preview
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.cutin_anticipation import CutInAnticipation
-from openpilot.selfdrive.controls.lib.lead_gap_reserve import LeadGapReserve, NormalStopGap, apply_lead_gap_cap, brake_light_accel_cap
+from openpilot.selfdrive.controls.lib.lead_gap_reserve import DistantLeadApproach, LeadGapReserve, NormalStopGap, apply_lead_gap_cap, brake_light_accel_cap
 from openpilot.selfdrive.controls.lib.turn_exit_recovery import TurnExitRecovery
 from openpilot.selfdrive.controls.lib.launch_follow import LaunchFollow
 from openpilot.selfdrive.controls.lib.stop_approach import LeadTransition
@@ -82,9 +82,10 @@ def limit_accel_in_turns(v_ego, curvature, a_target, a_lat_max, safety_ratio=0.7
 class LongitudinalPlanner:
   def __init__(self, CP, init_v=0.0, init_a=0.0, dt=DT_MDL):
     self.CP = CP
-    self.mpc = LongitudinalMpc(dt=dt)
+    self.mpc = LongitudinalMpc(dt=dt, regen_enabled=CP.openpilotLongitudinalControl and CP.carFingerprint == 'HYUNDAI_IONIQ_5_PE')
     self.cutin_anticipation = CutInAnticipation()
     self.lead_gap_reserve = LeadGapReserve()
+    self.distant_approach = DistantLeadApproach()
     self.normal_stop_gap = NormalStopGap()
     self.turn_exit_recovery = TurnExitRecovery()
     self.launch_follow = LaunchFollow()
@@ -154,22 +155,35 @@ class LongitudinalPlanner:
                                           sm.logMonoTime['radarState']*1e-9, now, enabled,
                                           current_accel=max(cs.aEgo, self.a_desired))
 
-  def get_regen_approach_cap(self, sm, driving_policy, planned, curvature, preview_valid):
+  def get_regen_approach_cap(self, sm, driving_policy, planned, curvature, preview_valid, now, approach_ready):
     # This SCC interface requests acceleration only. The vehicle chooses
     # the regenerative/friction split. Keep the assist out of stop and turn control.
     cs = sm['carState']
     if (self.CP.carFingerprint != 'HYUNDAI_IONIQ_5_PE' or not self.CP.openpilotLongitudinalControl or
-        self.mpc.mode != 'acc' or self.mpc.source != log.LongitudinalPlan.LongitudinalPlanSource.lead0 or
+        self.mpc.mode != 'acc' or self.mpc.source not in (log.LongitudinalPlan.LongitudinalPlanSource.lead0,
+                                                       log.LongitudinalPlan.LongitudinalPlanSource.cruise) or
         self.mpc.solution_status != 0 or self.fcw or self.output_should_stop or self.reset_decel_timer > 0 or
         driving_policy.xState != XState.lead or driving_policy.signal_follow.strength > 0. or
         self.overtake_active or self.cutin_anticipation.limit is not None or sm['controlsState'].forceDecel or
         not sm['carControl'].longActive or not sm.all_checks(['carControl']) or not cs.canValid or
         cs.standstill or cs.brakePressed or cs.gasPressed or cs.steeringPressed or cs.leftBlinker or cs.rightBlinker or
         not preview_valid or not (abs(curvature)*cs.vEgo**2 < 1. and abs(cs.steeringAngleDeg) < 25.)):
+      self.distant_approach.reset()
       return None
     near, far = np.interp((1.25, 2.), CONTROL_N_T_IDX, self.a_desired_trajectory)
-    return self.lead_gap_reserve.regen_approach_cap(sm['radarState'].leadOne, cs.vEgo, planned,
-                                                    self.output_a_target, self.dt, float(near), float(far))
+    lead = sm['radarState'].leadOne
+    distant = self.distant_approach.update(
+      lead, cs.vEgo, planned, self.output_a_target, self.dt, float(near), float(far),
+      sm.logMonoTime['radarState']*1e-9, now, approach_ready, acceleration=cs.aEgo)
+    # Cruise may still be the binding MPC source on a distant queue.
+    # Leave the original moving-lead assist restricted to lead0.
+    if self.mpc.source != log.LongitudinalPlan.LongitudinalPlanSource.lead0:
+      return distant
+    moving = self.lead_gap_reserve.regen_approach_cap(
+      lead, cs.vEgo, planned, self.output_a_target, self.dt, float(near), float(far))
+    if distant is None:
+      return moving
+    return distant if moving is None else min(distant, moving)
 
   def log_follow_assistance(self, now, lead, gap_cap, before_gap, final_accel, regen_cap=None):
     cut = self.cutin_anticipation
@@ -401,6 +415,13 @@ class LongitudinalPlanner:
     use_preview = (self.CP.openpilotLongitudinalControl and fresh and sm.all_checks(['modelV2', 'radarState']) and
                    0 < sm['radarState'].mdMonoTime and abs(sm.logMonoTime['modelV2'] - sm['radarState'].mdMonoTime) <= 100_000_000)
     self.mpc.update(driving_policy, reset_state, sm['radarState'], v_cruise, x, v, a, j, personality=follow_profile,
+                    allow_regen=(fresh and prev_accel_constraint and sm['selfdriveState'].enabled and
+                                 sm['carControl'].longActive and not force_slow_decel and not self.fcw and
+                                 not self.output_should_stop and not self.overtake_active and self.reset_decel_timer == 0 and
+                                 cs.canValid and not (cs.gasPressed or cs.brakePressed or cs.steeringPressed or
+                                                      cs.leftBlinker or cs.rightBlinker) and
+                                 preview_valid and abs(curvature_future)*cs.vEgo**2 < 1. and abs(cs.steeringAngleDeg) < 25. and
+                                 sm.all_checks(['carState', 'radarState', 'modelV2', 'controlsState', 'selfdriveState', 'carControl'])),
                     model_leads=sm['modelV2'].leadsV3 if use_preview else (),
                     auto_gap=bool(self.auto_gap.level),
                     prev_accel_constraint=prev_accel_constraint, future_curvature=curvature_future,
@@ -460,21 +481,22 @@ class LongitudinalPlanner:
       sm, now, fresh, cs, nav, reset_state, force_slow_decel, accel_limits_turns[0], action_t,
       output_a_target, output_v_target_now)
     # Lead-gap, stopping and brake-light caps below always take priority.
+    gap_ready = (self.CP.openpilotLongitudinalControl and not reset_state and self.mpc.mode == 'acc' and
+                 sm['selfdriveState'].enabled and not self.output_should_stop and
+                 not (cs.gasPressed or cs.brakePressed) and driving_policy.desireState <= .1 and
+                 driving_policy.xState not in [XState.e2eStop, XState.e2eStopped] and fresh and
+                 sm.all_checks(['carState', 'radarState', 'modelV2', 'controlsState', 'selfdriveState']))
     gap_cap = self.lead_gap_reserve.update(
       sm['radarState'].leadOne, cs.vEgo, self.mpc.t_follow, driving_policy.stop_distance,
       sm.logMonoTime['radarState']*1e-9, now,
-      enabled=(self.CP.openpilotLongitudinalControl and not reset_state and self.mpc.mode == 'acc' and
-               sm['selfdriveState'].enabled and not self.output_should_stop and
-               not (cs.gasPressed or cs.brakePressed) and driving_policy.desireState <= .1 and
-               driving_policy.xState not in [XState.e2eStop, XState.e2eStopped] and fresh and
-               sm.all_checks(['carState', 'radarState', 'modelV2', 'controlsState', 'selfdriveState'])),
+      enabled=gap_ready,
       desired_distance=self.mpc.desired_distance, planned_accel=output_a_target,
       previous_accel=self.output_a_target, plan_dt=self.dt)
     before_gap_a = output_a_target
     output_a_target, output_v_target_now, output_j_target = apply_lead_gap_cap(
       output_a_target, output_v_target_now, output_j_target, gap_cap,
       cs.vEgo, action_t, self.output_a_target, self.dt)
-    regen_cap = self.get_regen_approach_cap(sm, driving_policy, before_gap_a, curvature_future, preview_valid)
+    regen_cap = self.get_regen_approach_cap(sm, driving_policy, before_gap_a, curvature_future, preview_valid, now, gap_ready)
     if regen_cap is not None and regen_cap < output_a_target:
       output_a_target, output_v_target_now, output_j_target = apply_lead_gap_cap(
         output_a_target, output_v_target_now, output_j_target, regen_cap,
@@ -485,6 +507,7 @@ class LongitudinalPlanner:
     stop_cap = self.normal_stop_gap.update(
       sm['radarState'].leadOne, cs.vEgo, output_a_target,
       sm.logMonoTime['radarState']*1e-9, now, other=sm['radarState'].leadTwo, steering_pressed=cs.steeringPressed,
+      acceleration=cs.aEgo,
       enabled=(self.CP.openpilotLongitudinalControl and not reset_state and self.mpc.mode == 'acc' and
                sm['selfdriveState'].enabled and fresh and
                not (cs.gasPressed or cs.brakePressed or cs.leftBlinker or cs.rightBlinker) and
