@@ -1,6 +1,57 @@
 import math
 
 
+class DistantLeadApproach:
+  """Advance an expected slowdown, without changing the underlying following plan."""
+  def __init__(self):
+    self.reset()
+
+  def reset(self):
+    self.track = self.stamp = self.cap = None
+    self.distance = self.relative = self.confirm = 0.
+
+  def update(self, lead, speed, planned, previous, dt, near, far, stamp, now, enabled):
+    if (not enabled or not lead.present or not lead.radar or lead.radarTrackId < 0 or
+        not all(math.isfinite(v) for v in (speed, planned, previous, dt, near, far, stamp, now,
+                                          lead.dRel, lead.vRel, lead.vLead, lead.aLeadK, lead.modelProb, lead.dPath)) or
+        not 0. <= now-stamp <= .15 or not 0. < dt <= .1 or not 20./3.6 <= speed <= 30. or
+        not (.9 if lead.vLead > .5 else .65) <= lead.modelProb <= 1. or abs(lead.dPath) > .6 or abs(lead.vLead-speed-lead.vRel) > .6 or
+        not -.3 <= lead.vLead < speed-2. or lead.aLeadK > .1 or lead.vRel >= -2. or
+        not 3.5*speed < lead.dRel < min(110., 8.*speed)):
+      self.reset()
+      return None
+
+    elapsed = stamp-self.stamp if self.stamp is not None else 0.
+    same = self.track == lead.radarTrackId
+    preview = -.5 < planned <= .1 and near < -.1 and far < -.25 and far <= near
+    duplicate = same and elapsed == 0.
+    if duplicate:
+      if self.cap is None:
+        return None
+    else:
+      error = abs(lead.dRel-self.distance-.5*(lead.vRel+self.relative)*elapsed)
+      self.confirm = self.confirm+elapsed if same and .01 <= elapsed <= .15 and error <= .65 else 0.
+      self.track, self.stamp = lead.radarTrackId, stamp
+      self.distance, self.relative = lead.dRel, lead.vRel
+    prior, self.cap = self.cap, None
+    if self.confirm < .5 or not preview:
+      return None
+
+    # Use only a fraction of the preview. Fade into the native brake request
+    # as it builds, and avoid braking for distant leads with little closure.
+    closing = min(speed, -lead.vRel)
+    required = closing**2/(2.*(lead.dRel-2.5))
+    weight = min(1., max(0., (required-.25)/.35), (lead.dRel/speed-3.5)/.75)
+    advance = min(.18, -.65*(near+.1), -.6*(far+.25), .6*(planned+.5))
+    limit = -.24 if lead.modelProb < .9 else -.5
+    cap = max(limit, planned-weight*advance, previous-.45*dt)
+    if duplicate:
+      cap = max(cap, prior)
+    if cap < planned:
+      self.cap = cap
+    return self.cap
+
+
 class LeadGapReserve:
   """Extra comfort cap; hand back to MPC smoothly without overriding its brakes."""
 

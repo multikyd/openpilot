@@ -19,22 +19,24 @@ class TestFollowAssistanceIntegration(unittest.TestCase):
   def test_regen_preview_only_for_active_ioniq_following(self):
     method = next(n for n in PLANNER.body if isinstance(n, ast.FunctionDef) and n.name == 'get_regen_approach_cap')
     env = dict(np=np, CONTROL_N_T_IDX=ModelConstants.T_IDXS[:17], XState=NS(lead=0),
-               log=NS(LongitudinalPlan=NS(LongitudinalPlanSource=NS(lead0='lead0'))))
+               log=NS(LongitudinalPlan=NS(LongitudinalPlanSource=NS(lead0='lead0', cruise='cruise'))))
     exec(compile(ast.Module(body=[method], type_ignores=[]), 'actual_regen_approach', 'exec'), env)
+    from openpilot.selfdrive.controls.lib.lead_gap_reserve import DistantLeadApproach
     cap = MagicMock(return_value=-.3)
     planner = NS(CP=NS(carFingerprint='HYUNDAI_IONIQ_5_PE', openpilotLongitudinalControl=True),
                  mpc=NS(mode='acc', source='lead0', solution_status=0), output_should_stop=False, fcw=False,
                  cutin_anticipation=NS(limit=None), overtake_active=False, reset_decel_timer=0,
                  a_desired_trajectory=-np.array(env['CONTROL_N_T_IDX'])*.5, lead_gap_reserve=NS(regen_approach_cap=cap),
-                 output_a_target=-.27, dt=.05)
+                 output_a_target=-.27, dt=.05, distant_approach=DistantLeadApproach())
     policy = NS(xState=0, signal_follow=NS(strength=0.))
     cs = NS(canValid=True, standstill=False, gasPressed=False, brakePressed=False, steeringPressed=False, leftBlinker=False, rightBlinker=False,
             steeringAngleDeg=0., vEgo=14.)
     class SM(dict):
       def all_checks(self, services): return True
-    sm = SM(carState=cs, radarState=NS(leadOne=NS()), controlsState=NS(forceDecel=False), carControl=NS(longActive=True))
-    def run(curvature=0., valid=True):
-      return env['get_regen_approach_cap'](planner, sm, policy, -.25, curvature, valid)
+    sm = SM(carState=cs, radarState=NS(leadOne=NS(present=False)), controlsState=NS(forceDecel=False), carControl=NS(longActive=True))
+    sm.logMonoTime = {'radarState': int(100e9)}
+    def run(curvature=0., valid=True, ready=True, planned=-.25):
+      return env['get_regen_approach_cap'](planner, sm, policy, planned, curvature, valid, sm.logMonoTime['radarState']*1e-9, ready)
     self.assertEqual(run(), -.3)
     np.testing.assert_allclose(cap.call_args.args[-2:], (-.625, -1.))
     for target, name, value in ((planner.CP, 'carFingerprint', 'OTHER'), (planner.CP, 'openpilotLongitudinalControl', False),
@@ -49,6 +51,22 @@ class TestFollowAssistanceIntegration(unittest.TestCase):
         self.assertIsNone(run())
     self.assertIsNone(run(curvature=.02))
     self.assertIsNone(run(valid=False))
+    cap.assert_called_once()
+
+    planner.mpc.source = 'cruise'
+    planner.output_a_target = 0.
+    lead = NS(present=True, radar=True, radarTrackId=7, dRel=97., vRel=-14., vLead=0.,
+              dPath=.1, modelProb=.75, aLeadK=0.)
+    sm['radarState'].leadOne = lead
+    for i in range(15):
+      sm.logMonoTime['radarState'] += 50000000
+      lead.dRel -= .7
+      value = run(planned=0.)
+      if i < 10:
+        self.assertIsNone(value)
+    self.assertAlmostEqual(value, -.0225)
+    self.assertIsNone(run(ready=False, planned=0.))
+    self.assertIsNone(run(planned=0.))
     cap.assert_called_once()
 
   def test_diagnostic_rate_and_idle_suppression(self):
@@ -78,8 +96,8 @@ class TestFollowAssistanceIntegration(unittest.TestCase):
   def test_actual_planner_passes_room_and_accel_and_keeps_stronger_braking(self):
     update = next(n for n in PLANNER.body if isinstance(n, ast.FunctionDef) and n.name == 'update')
     index = next(i for i,n in enumerate(update.body) if isinstance(n, ast.Assign) and
-                 any(isinstance(t,ast.Name) and t.id == 'gap_cap' for t in n.targets))
-    statements=update.body[index:index+3]
+                 any(isinstance(t,ast.Name) and t.id == 'gap_ready' for t in n.targets))
+    statements=update.body[index:index+4]
     for base,cap,expected in ((.7,.2,.2),(-2.,.2,-2.),(-2.,-1.,-2.)):
       mock=MagicMock(return_value=cap)
       planner=NS(CP=NS(openpilotLongitudinalControl=True),mpc=NS(mode='acc',t_follow=1.1,desired_distance=8.),
