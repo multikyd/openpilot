@@ -505,6 +505,9 @@ class CarState(CarStateBase):
     self.left_lamp_raw = bool(left_blinker_lamp)
     self.right_lamp_raw = bool(right_blinker_lamp)
     self.lamp_feedback_ns = max(cp.ts_nanos.get("BLINKERS", {}).values(), default=0)
+    if self.lamp_feedback_ns > 0 and 0 <= cp._last_update_nanos - self.lamp_feedback_ns <= 300_000_000:
+      ret.leftBlinkerLamp = self.left_lamp_raw
+      ret.rightBlinkerLamp = self.right_lamp_raw
     ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_lamp(50, left_blinker_lamp, right_blinker_lamp)
 
     if self.CP.enableBsm:

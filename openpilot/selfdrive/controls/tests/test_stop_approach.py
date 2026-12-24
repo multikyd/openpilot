@@ -377,6 +377,23 @@ class TestTerminalStopRelease(unittest.TestCase):
   def arm(self):
     self.tick(15)
 
+  def test_trim_pid_excess_only_while_plan_eases_with_room(self):
+    self.l.dRel, self.l.vRel = 2.9, -.8
+    args = dict(speed=.8, planned=-1., acceleration=-1.4)
+    self.assertEqual(self.tick(**args), -1.2)
+    self.tick(25, **args)
+    previous = -1.2
+    for _ in range(10):
+      result = self.tick(previous=previous, **args)
+      self.assertGreaterEqual(result, previous)
+      self.assertLessEqual(result, previous+.015001)
+      previous = result
+    self.assertAlmostEqual(previous, -1.1)
+    self.assertEqual(self.tick(**dict(args, planned=-1.1)), -1.2)
+    self.assertEqual(self.tick(**dict(args, acceleration=-.8)), -1.2)
+    self.l.dRel, self.l.vRel = 2.5, -1.2
+    self.assertEqual(self.tick(25, **dict(args, speed=1.2)), -1.2)
+
   def test_confirmed_stop_eases_at_bounded_rate_and_stays_negative(self):
     self.arm()
     previous=-1.2
@@ -387,6 +404,11 @@ class TestTerminalStopRelease(unittest.TestCase):
       self.assertGreaterEqual(result,-1.2)
       previous=result
     self.assertAlmostEqual(previous,-.5)
+
+  def test_no_release_when_only_shorter_stop_gap_would_fit(self):
+    self.arm()
+    self.l.dRel = 2.7
+    self.assertEqual(self.tick(speed=.5), -1.2)
 
   def test_insufficient_room_and_high_closing_keep_original_braking(self):
     self.arm()

@@ -360,6 +360,39 @@ class TestNormalStopGap(unittest.TestCase):
   def test_normal_approach_arms_and_requests_braking(self):
     for _ in range(20):self.lead.dRel-=.25;cap=self.tick()
     self.assertTrue(self.h.armed);self.assertLess(cap,-.5)
+  def test_late_stationary_approach_keeps_existing_brake_only_while_needed(self):
+    for case in ('closing', 'opening', 'weak', 'different', 'more_room', 'gentle', 'disabled'):
+      with self.subTest(case=case):
+        self.setUp()
+        self.lead.vLead = -.3
+        for i in range(12):
+          self.lead.dRel = 10.4 - .25*i
+          self.lead.vRel = -5.8
+          self.h.update(self.lead, 5.5, -2.85, i*.05, i*.05, True)
+        self.assertTrue(self.h.armed)
+        previous = self.h.cap
+        self.lead.dRel -= .25
+        other = None
+        speed = 5.4
+        if case == 'opening':
+          self.lead.vLead = .4
+        if case == 'weak':
+          self.lead.modelProb = .92
+        if case == 'different':
+          other = SimpleNamespace(present=True, radar=True, radarTrackId=9)
+        if case == 'more_room':
+          speed = 4.
+        self.lead.vRel = self.lead.vLead-speed
+        planned = -1. if case == 'gentle' else -2.6
+        cap = self.h.update(self.lead, speed, planned, .6, .6, case != 'disabled', other)
+        if case == 'disabled':
+          self.assertIsNone(cap)
+        elif case == 'closing':
+          self.assertAlmostEqual(cap, previous)
+          self.assertEqual(apply_lead_gap_cap(-3.3, 0., 0., cap, speed, .5, previous, .05)[0], -3.3)
+        else:
+          self.assertGreater(cap, previous)
+
   def test_low_speed_only_does_not_force_more_gap(self):
     self.lead.dRel=2.
     for _ in range(20):self.assertIsNone(self.tick(speed=.5))
@@ -409,3 +442,122 @@ class TestNormalStopGap(unittest.TestCase):
   def test_moving_lead_does_not_hold_stop(self):
     for _ in range(20):self.tick()
     self.lead.vLead=1.;self.assertIsNone(self.tick());self.assertFalse(self.h.stopping)
+
+  def arm_stationary_approach(self):
+    self.lead.dRel = 9.
+    for _ in range(14):
+      self.lead.dRel -= .16
+      self.tick(speed=3.2)
+    self.assertTrue(self.h.gap_locked)
+
+  def test_cf_bus_return_handoff_keeps_gap_and_braking(self):
+    self.arm_stationary_approach()
+    for speed, distance in ((2.8, 6.3), (2.4, 5.55), (2.3, 5.4)):
+      self.lead.dRel = distance
+      self.tick(speed=speed)
+    second = SimpleNamespace(**vars(self.lead))
+    second.dRel, second.vRel, second.vLead = 5.15, -2.4, -.12
+    self.lead.radarTrackId, self.lead.vRel, self.lead.vLead = 0, -2.6, -.32
+    for _ in range(2):
+      stamp = self.h.stamp+.05
+      cap = self.h.update(self.lead, 2.23, -1.12, stamp, stamp, True, other=second)
+      self.assertIsNotNone(cap)
+      self.assertEqual(self.h.identity, 7)
+      self.assertEqual(self.h.target_gap, 2.5)
+    self.lead = second
+    self.lead.dRel = 5.05
+    self.assertIsNotNone(self.tick(speed=2.1))
+    self.assertTrue(self.h.armed)
+
+  def test_unrelated_secondary_cannot_bridge_track_change(self):
+    for fields in (dict(dPath=.6), dict(dRel=6.9), dict(vLead=1.), dict(radar=False),
+                   dict(modelProb=.7), dict(radarTrackId=99), dict(dRel=5.)):
+      self.arm_stationary_approach()
+      other = SimpleNamespace(**vars(self.lead))
+      other.vRel = -2.4
+      vars(other).update(fields)
+      self.lead.radarTrackId, self.lead.vRel = 0, -2.4
+      stamp = self.h.stamp+.05
+      self.assertIsNone(self.h.update(self.lead, 2.4, -1., stamp, stamp, True, other=other))
+      self.assertFalse(self.h.armed)
+      self.setUp()
+
+  def test_fading_confidence_can_finish_but_not_start_or_transfer_a_stop(self):
+    self.arm_stationary_approach()
+    for d in (6., 5.4, 4.8, 4.2, 3.6, 3.1):
+      self.lead.dRel = d
+      self.tick(speed=2.)
+    self.lead.modelProb = .78
+    self.lead.dRel = 2.6
+    self.assertIsNotNone(self.tick(speed=.22))
+    self.assertTrue(self.h.stopping)
+    self.assertEqual(self.h.target_gap, 2.5)
+    self.lead.radarTrackId += 1
+    self.assertIsNone(self.tick(speed=.2))
+    self.assertFalse(self.h.stopping)
+    self.assertFalse(self.h.armed)
+
+  def test_locked_stop_releases_on_motion_override_or_stale_radar(self):
+    for reason in ('motion', 'override', 'stale'):
+      self.setUp()
+      self.arm_stationary_approach()
+      if reason == 'motion':
+        self.lead.vLead = 1.
+        self.assertIsNone(self.tick(speed=2.))
+      elif reason == 'override':
+        self.assertIsNone(self.tick(enabled=False))
+      else:
+        t = self.h.stamp
+        self.assertIsNone(self.h.update(self.lead, 3.2, -.5, t, t+.21, True))
+      self.assertFalse(self.h.gap_locked)
+      self.assertFalse(self.h.stopping)
+
+  def observe_queue(self, count, steering=True):
+    for _ in range(count):
+      self.lead.dRel -= .14
+      self.lead.vRel = -2.8
+      stamp = 0. if self.h.stamp is None else self.h.stamp+.05
+      cap = self.h.update(self.lead, 2.8, -.6, stamp, stamp, True, steering_pressed=steering)
+      if steering:
+        self.assertIsNone(cap)
+        self.assertFalse(self.h.armed or self.h.stopping)
+    return cap
+
+  def test_d8_queue_observation_survives_steering_without_commanding_brakes(self):
+    self.lead.dRel = 10.
+    self.observe_queue(13)
+    cap = self.observe_queue(1, steering=False)
+    self.assertTrue(self.h.gap_locked)
+    self.assertAlmostEqual(cap, -.6-1.25*.05)
+    self.observe_queue(4)
+    self.assertIsNotNone(self.observe_queue(1, steering=False))
+    self.assertEqual(self.h.target_gap, 2.5)
+
+  def test_queue_reconfirmation_after_invalid_observation(self):
+    for reason in ('moving', 'side', 'confidence', 'id', 'jump', 'other', 'disabled', 'stale'):
+      with self.subTest(reason=reason):
+        self.setUp()
+        self.lead.dRel = 10.
+        self.observe_queue(12)
+        sample = SimpleNamespace(**vars(self.lead))
+        other = None
+        if reason == 'moving': sample.vLead = .6
+        if reason == 'side': sample.dPath = .9
+        if reason == 'confidence': sample.modelProb = .9
+        if reason == 'id': sample.radarTrackId += 1
+        if reason == 'jump': sample.dRel += .6
+        if reason == 'other': other = SimpleNamespace(present=True, radar=True, radarTrackId=99)
+        stamp = self.h.stamp+.05
+        now = stamp + (.25 if reason == 'stale' else 0.)
+        self.assertIsNone(self.h.update(sample, 2.8, -.6, stamp, now, reason != 'disabled', other, steering_pressed=True))
+        self.assertIsNone(self.observe_queue(1, steering=False))
+
+  def test_queue_repeated_frames_do_not_arm_or_reuse_braking(self):
+    self.lead.dRel = 10.
+    self.observe_queue(1)
+    for _ in range(30):
+      self.assertIsNone(self.h.update(self.lead, 2.8, -.6, 0., 0., True, steering_pressed=True))
+    self.assertIsNone(self.observe_queue(1, steering=False))
+    self.observe_queue(12)
+    self.assertIsNotNone(self.observe_queue(1, steering=False))
+    self.assertIsNone(self.h.update(self.lead, 2.8, -.6, self.h.stamp, self.h.stamp, True, steering_pressed=True))

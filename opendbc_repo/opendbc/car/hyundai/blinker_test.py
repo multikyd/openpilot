@@ -247,7 +247,7 @@ class BlinkerTestSender:
         return result
       self.last_status = now
       write_json(self.status_path, {"time": now, "id": identity, "reason": reason,
-                                   "command": result, "requested_frames": self.sent,
+                                   "tbt": self.tbt, "command": result, "requested_frames": self.sent,
                                    "lamp_paused": paused, "lamp_retry_at": self.cadence.retry_at,
                                    "action": action if reason == "ok" else None,
                                    "voice_id": req.get("voice_id", identity) if self.tbt else identity,

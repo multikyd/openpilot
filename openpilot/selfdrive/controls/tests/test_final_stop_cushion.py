@@ -28,6 +28,39 @@ class TestFinalStopCushion(unittest.TestCase):
 
   def arm(self):self.tick(15)
 
+  def test_slow_handoff_limits_rebuild_then_restores_normal_cushion(self):
+    self.tick(25)
+    # Recorded 00:50 handoff: brake was already sufficient at 0.26 m/s.
+    self.lead.dRel = 2.65
+    previous = -.278
+    for speed, expected in ((.26, -.30), (.14, -.35), (.10, -.40)):
+      self.lead.vRel = -speed
+      for _ in range(9):
+        result = self.tick(stopping=True, speed=speed, planned=-.5, acceleration=-.25,
+                           command=previous-.008, previous=previous)
+        self.assertLessEqual(result, previous)
+        self.assertGreaterEqual(result, previous-.008)
+        previous = result
+      self.assertAlmostEqual(previous, expected)
+    self.assertEqual(self.tick(standstill=True, speed=0., previous=-.4, command=-.408), -.408)
+
+  def test_handoff_requires_fresh_stable_stopping_room_and_measured_braking(self):
+    for change in (dict(standstill=True), dict(acceleration=-.05), dict(planned=-.6),
+                   dict(planned=float('nan')), dict(command=-.37), dict(enabled=False),
+                   dict(lead=lead(dRel=2.05)), dict(lead=lead(vRel=-.51)), dict(lead=lead(modelProb=.94)),
+                   dict(other=lead(radarTrackId=100))):
+      with self.subTest(change=change):
+        self.setUp()
+        self.tick(25)
+        args = dict(stopping=True, previous=-.30, command=-.308, acceleration=-.3, planned=-.4)
+        args.update(change)
+        self.assertEqual(self.tick(**args), args['command'])
+
+  def test_handoff_window_cannot_be_renewed(self):
+    self.tick(25)
+    self.assertEqual(self.tick(stopping=True, previous=-.30, command=-.308, acceleration=-.3, planned=-.4), -.30)
+    self.assertEqual(self.tick(20), -.308)
+
   def test_only_final_moving_stopping_phase_gets_small_negative_release(self):
     self.arm()
     self.assertEqual(self.tick(),-.7)
@@ -84,5 +117,74 @@ class TestFinalStopCushion(unittest.TestCase):
     self.assertGreater(self.tick(stopping=True),-.7)
     self.assertEqual(self.lead.dRel,distance)
 
+
+  def test_cf_bus_confidence_dip_finishes_stop_then_restores_hold(self):
+    self.lead.dRel = 2.68
+    self.arm()
+    self.lead.modelProb = .88
+    self.lead.vRel = -.25
+    # The stop would not fit if the car were coasting during the delay.
+    self.assertEqual(self.tick(stopping=True, speed=.20, acceleration=0.), -.7)
+    self.assertAlmostEqual(self.tick(acceleration=-.7), -.694)
+    self.assertEqual(self.tick(speed=.01, standstill=True, command=-.8), -.8)
+    self.assertEqual(self.tick(speed=.1, standstill=False), -.8)
+
+  def test_verified_pid_taper_requires_braking_and_projected_room(self):
+    self.lead.dRel = 2.8
+    self.lead.vRel = -.5
+    self.tick(15, speed=.45, command=-1.2, previous=-1.2)
+    self.lead.modelProb = .89
+    result = self.tick(command=-1.1, previous=-1.1, acceleration=-1.25)
+    self.assertAlmostEqual(result, -1.085)
+    self.assertEqual(self.tick(command=-1.2), -1.2)
+    self.assertEqual(self.tick(acceleration=-.3), -1.2)
+    self.lead.dRel = 2.64
+    self.assertEqual(self.tick(acceleration=-1.25), -1.2)
+
+  def test_weak_track_cannot_arm_or_extend_itself(self):
+    self.lead.dRel = 2.9
+    self.lead.modelProb = .88
+    self.assertEqual(self.tick(20, stopping=True), -.7)
+    self.lead.modelProb = .99
+    self.tick(15, stopping=False)
+    self.lead.modelProb = .88
+    self.assertGreater(self.tick(stopping=True), -.7)
+    self.assertEqual(self.tick(16), -.7)
+    self.assertEqual(self.h.confirm, 0.)
+
+  def test_fading_track_requires_continuity_and_room(self):
+    for change in ('id','range','side','motion','radar','confidence','other','late','driver','room','strong'):
+      with self.subTest(change=change):
+        self.setUp()
+        self.lead.dRel = 2.9
+        self.arm()
+        self.lead.modelProb = .86
+        if change == 'id': self.lead.radarTrackId += 1
+        if change == 'range': self.lead.dRel += .28
+        if change == 'side': self.lead.dPath = .6
+        if change == 'motion': self.lead.vLead = .24
+        if change == 'radar': self.lead.radar = False
+        if change == 'confidence': self.lead.modelProb = .79
+        if change == 'other': self.x['other'] = lead(dRel=2.25)
+        if change == 'driver': self.x['enabled'] = False
+        if change == 'strong': self.x['command'] = -1.4
+        if change == 'room':
+          self.lead.dRel = 2.55
+          self.lead.modelProb = .99
+          self.arm()
+          self.lead.modelProb = .86
+        if change == 'late':
+          self.assertEqual(self.h.update(stamp=self.t,now=self.t+.12,stopping=True,**{
+            k:v for k,v in self.x.items() if k != 'stopping'}), -.7)
+        else:
+          self.assertEqual(self.tick(stopping=True, acceleration=-.7), self.x['command'])
+
+  def test_confidence_recovery_does_not_shorten_reserve(self):
+    self.lead.dRel = 2.55
+    self.arm()
+    self.lead.modelProb = .88
+    self.assertEqual(self.tick(stopping=True), -.7)
+    self.lead.modelProb = .98
+    self.assertEqual(self.tick(), -.7)
 
 if __name__=='__main__':unittest.main()

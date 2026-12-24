@@ -20,6 +20,21 @@ LEFT_STRAIGHT_PREFERENCE_LIMIT = .038
 LEFT_STRAIGHT_EDGE_EXTRA = .01
 
 
+def align_lane_center(path_t, path_x, lane_t, lane_x, center):
+  # Lane timestamps saturate at the prediction horizon. np.interp at a
+  # repeated final timestamp would select the farthest lane sample (192 m),
+  # even if the vehicle is predicted to stop just a few metres ahead.
+  if len(lane_t) < 2 or lane_t[-2] < lane_t[-1]:
+    return np.interp(path_t, lane_t, center)
+
+  end = max(1, np.searchsorted(lane_t, lane_t[-1]))
+  aligned = np.interp(path_t, lane_t[:end], center[:end])
+  tail = path_t > lane_t[end - 1]
+  if np.all(np.isfinite(lane_x)) and np.all(np.diff(lane_x) > 0):
+    aligned[tail] = np.interp(path_x[tail], lane_x, center)
+  return aligned
+
+
 class LanePlanner:
   def __init__(self):
     self.params = Params()
@@ -64,6 +79,7 @@ class LanePlanner:
     self.single_lane_highway = False
     self.boundary_guard = LaneBoundaryGuard()
     self.center_recovery = LaneCenterRecovery()
+    self.yellow_neighbor_time = 0.
     self.right_neighbor_hold = 0.
     self.boundary_shift = 0.
     self.lane_release_delta = np.zeros(TRAJECTORY_SIZE)
@@ -316,7 +332,27 @@ class LanePlanner:
     limit = max(-.1,high) if straight_weight > 0. else max(0.,high)
     return max(low, min(blended, limit))
 
-  def _near_left_preference(self, path_x, requested, applied, corridor, *, eligible):
+  def _yellow_neighbor_visible(self, CS, active):
+    # Keep only short-lived evidence of an adjacent lane. Weak paint can
+    # spend accumulated time, but cannot establish or renew it.
+    geometry = self.lane_position_geometry
+    if not (active and self.lane_position_ready and self.narrow_right_ready and
+            self.lane_position_class == 'unknown' and self.lane_change_multiplier > .5 and
+            self.lane_width_right >= 2.5 and geometry is not None and np.all(np.isfinite(geometry)) and
+            20 <= getattr(CS, 'leftLaneLine', 0) < 30 and
+            not (CS.leftBlinker or CS.rightBlinker or CS.steeringPressed or getattr(CS, 'leftBlindspot', False))):
+      self.yellow_neighbor_time = 0.
+      return False
+    _, outer, _, std, _, edge, _, right = geometry
+    if outer < .1 or (0. <= std < .6 and -.1 <= edge-right <= 1.8):
+      self.yellow_neighbor_time = 0.
+    elif outer >= .3:
+      self.yellow_neighbor_time = min(.6, self.yellow_neighbor_time+2.*DT_MDL)
+    else:
+      self.yellow_neighbor_time = max(0., self.yellow_neighbor_time-DT_MDL)
+    return self.yellow_neighbor_time >= .15
+
+  def _near_left_preference(self, path_x, requested, applied, corridor, *, eligible, retain=False):
     # A distant pinch point can block a uniform offset while the near path
     # still has clearance. Let at most 2 cm fade out before the pinch point.
     previous = self.applied_near_left_offset
@@ -327,17 +363,21 @@ class LanePlanner:
     stations, clearance = corridor
     available = clearance+applied
     tight = np.flatnonzero(available <= 1e-6)
-    if not len(tight) or stations[tight[0]] < 6.:
+    # While the uniform offset ramps back in, taper the remaining local
+    # correction to zero at the last checked station if the pinch has gone.
+    stop = tight[0] if len(tight) else len(stations)-1
+    if stations[stop] < 6. or (not len(tight) and (not retain or previous <= -applied)):
       return 0.
-    end = stations[tight[0]]
+    end = stations[stop]
 
     def weight(x):
       t = np.clip((x-2.)/(end-2.), 0., 1.)
       return (1.-t)**3*(1.+3.*t+6.*t**2)
 
-    near_weights = weight(stations[:tight[0]])
-    room = float(np.min(available[:tight[0]]/near_weights))
-    shift = min(.02, remaining, room, max(0., previous+applied+.03*DT_MDL))
+    near_weights = weight(stations[:stop])
+    room = float(np.min(available[:stop]/near_weights))
+    step = .03*DT_MDL if len(tight) else 0.
+    shift = min(.02, remaining, room, max(0., previous+applied+step))
     self.applied_near_left_offset += shift
     return -shift*weight(path_x)
 
@@ -524,7 +564,7 @@ class LanePlanner:
       self._road_bias_filter.update(np.interp(self.d_prob, (0, .3), (0, shift)))
     self.d_prob *= np.interp(speed * 3.6, (5., 10.), (0.0, 1.0))
 
-  def _blend_lane_reference(self, CS, path_t, lateral, centerline):
+  def _blend_lane_reference(self, CS, path_t, path_x, lateral, centerline):
     # KYD: blend the lane path only after confirmation and retain a bounded release from it.
     original_model_y = lateral.copy()
     laneline_active = False
@@ -543,7 +583,8 @@ class LanePlanner:
       laneline_active = True
       safe_idxs = np.isfinite(self.ll_t)
       if safe_idxs[0]:
-        aligned_center = np.interp(path_t, self.ll_t[safe_idxs], centerline[safe_idxs])
+        aligned_center = align_lane_center(path_t, path_x, self.ll_t[safe_idxs],
+                                           np.asarray(self.ll_x)[safe_idxs], centerline[safe_idxs])
         # After the existing confirmation, acquire the lane path over 0.5 s.
         # Loss of confidence or leaving lane mode still releases it immediately.
         next_lane_weight = min(self.d_prob, self.lane_path_weight + DT_MDL / 0.5)
@@ -565,7 +606,7 @@ class LanePlanner:
   def get_d_path(self, CS, v_ego, path_t, path_xyz, curve_speed):
     centerline = self._lane_centerline(v_ego)
     self._update_road_bias(v_ego, curve_speed)
-    laneline_active = self._blend_lane_reference(CS, path_t, path_xyz[:, 1], centerline)
+    laneline_active = self._blend_lane_reference(CS, path_t, path_xyz[:, 0], path_xyz[:, 1], centerline)
     self._apply_path_offsets(CS, path_xyz, laneline_active)
     return path_xyz, laneline_active
 
@@ -613,9 +654,10 @@ class LanePlanner:
       self.confirmed_left_preference = (stamp, lane_center_offset, time.monotonic()) if stamp > 0 else None
     middle_geometry = (self.lane_position_class == 'unknown' and self.lane_width_left>2.2 and
                        self.lane_width_right>2.2 and geometry is not None and geometry[0]>.3 and geometry[1]>.3)
+    yellow_neighbor = self._yellow_neighbor_visible(CS, laneline_active)
     near_offset = self._near_left_preference(
       path_xyz[:,0], requested_offset, lane_center_offset, corridor,
-      eligible=middle_geometry or self.lane_position_class in ('left','left_open','middle'))
+      retain=yellow_neighbor, eligible=middle_geometry or yellow_neighbor or self.lane_position_class in ('left','left_open','middle'))
     base_path = path_xyz.copy()
     base_path[:,1] += base_offset + position_offset + lane_center_offset + near_offset
     # Only narrow rightmost corridors get this preference, in either path mode.

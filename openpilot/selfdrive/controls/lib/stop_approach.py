@@ -248,6 +248,7 @@ class TerminalStopRelease:
   def reset(self):
     self.identity = self.stamp = None
     self.distance = self.relative = self.confirm = 0.
+    self.last_plan = None
 
   @staticmethod
   def same_target(lead, other):
@@ -261,7 +262,7 @@ class TerminalStopRelease:
             abs(other.dRel-lead.dRel) < .75 and
             abs(other.vRel-lead.vRel) < .35 and abs(other.dPath-lead.dPath) < .2)
 
-  def update(self, lead, other, speed, command, previous, stamp, now, enabled, dt):
+  def update(self, lead, other, speed, command, previous, stamp, now, enabled, dt, *, planned=None, acceleration=None):
     values = (speed, command, previous, stamp, now, dt, lead.dRel, lead.vRel,
               lead.vLead, lead.aLeadK, lead.modelProb, lead.dPath)
     if (not enabled or not all(math.isfinite(x) for x in values) or
@@ -283,6 +284,7 @@ class TerminalStopRelease:
     # A stronger inherited brake request can also outlast a stopped lead's
     # deceleration. Relax it only in the final crawl after longer confirmation;
     # the same stopping-room calculation below still has to pass.
+    last_plan, self.last_plan = self.last_plan, planned
     gentle = -2. < command < -.5
     settled_strong = (-2.8 < command <= -2. and speed <= .8 and self.confirm >= 1. and
                       abs(lead.vLead) < .3 and lead.aLeadK > -.8)
@@ -290,8 +292,22 @@ class TerminalStopRelease:
         not 2.5 <= lead.dRel <= 4.5 or not (gentle or settled_strong)):
       return command
     closing = max(speed, -lead.vRel, 0.)
-    # Include actuator travel before evaluating room above a 2 m reserve.
-    room = lead.dRel-2.-.3*closing
+    # In a confirmed crawl the speed PID can add brake even as the plan
+    # eases. Trim only that excess. Reserve 1.8 m plus measurement margin,
+    # crediting just 0.5 m/s² over the actuator delay with brakes loaded.
+    if (gentle and self.confirm >= 1. and .35 < speed <= 1.2 and now-stamp <= .1 and
+        abs(lead.vLead) < .2 and abs(lead.aLeadK) < .5 and abs(lead.dPath) < .5 and
+        abs(lead.vLead-speed-lead.vRel) < .4 and lead.modelProb >= .98 and
+        planned is not None and math.isfinite(planned) and command < planned <= -.5 and
+        acceleration is not None and math.isfinite(acceleration) and acceleration <= planned and
+        last_plan is not None and last_plan <= planned and previous <= planned and previous > -2.):
+      delay, decel = .5, .5
+      room = lead.dRel - 1.85 - (closing*delay - .5*decel*delay**2)
+      remaining = max(0., closing-decel*delay)
+      if room > 0. and 1.3*remaining**2 <= -2.*planned*room:
+        command = max(command, min(planned, previous+1.5*dt, command+.1))
+    # Include actuator travel before easing braking toward the normal 2.5 m stop gap.
+    room = lead.dRel-2.5-.3*closing
     required = closing**2/(2.*max(.01, room))
     if room <= 0. or required > .9:
       return command

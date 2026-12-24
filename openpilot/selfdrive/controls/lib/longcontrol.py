@@ -92,7 +92,7 @@ class LongControl:
       radar_stamp, observation_time,
       enabled=self._stop_assist_allowed(terminal_stop_ready, active, holding, CS, long_plan,
                                         (LongCtrlState.pid,)),
-      dt=DT_CTRL)
+      dt=DT_CTRL, planned=feedforward, acceleration=CS.aEgo)
     # KYD: A stopped radar lead may remain visible while cruise wins the first MPC node.
     # Only the final taper can use this path. PID release still requires lead0.
     cruise_cushion = (str(long_plan.longitudinalPlanSource) == 'cruise' and lead.present and
@@ -103,7 +103,8 @@ class LongControl:
       radar_stamp, observation_time,
       enabled=self._stop_assist_allowed(terminal_stop_ready, active, holding, CS, long_plan,
                                         (LongCtrlState.pid, LongCtrlState.stopping), cruise_cushion),
-      stopping=self.long_control_state == LongCtrlState.stopping, dt=DT_CTRL)
+      stopping=self.long_control_state == LongCtrlState.stopping, dt=DT_CTRL, acceleration=CS.aEgo,
+      planned=feedforward)
     if (terminal_stop_ready and active and self.CP.brand == 'hyundai' and not holding and
         self.long_control_state == LongCtrlState.stopping and not (lead.present or radarState.leadTwo.present) and
         long_plan.e2eLongActive and long_plan.shouldStop and long_plan.e2eStopRoom > 0. and

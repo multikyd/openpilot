@@ -109,6 +109,46 @@ class TestLaneCameraProfile(unittest.TestCase):
     self.assertEqual(self.p.lane_position_class, 'single')
     self.assertAlmostEqual(self.p.effective_camera_offset, .03)
 
+  def test_local_preference_bridges_uniform_offset_recovery_only_with_room(self):
+    x = np.arange(13.)
+    self.p.applied_near_left_offset = .04
+    room = np.full_like(x, .06)
+    def apply():
+      return self.p._near_left_preference(x, -.06, -.025, (x, room), eligible=True, retain=True)
+    shift = apply()
+    self.assertAlmostEqual(shift[0], -.015)
+    self.assertEqual(shift[-1], 0.)
+    room[2] = .026
+    self.assertAlmostEqual(apply()[0], -.001)
+    self.p.applied_near_left_offset = 0.
+    self.assertEqual(apply(), 0.)
+
+  def test_yellow_neighbor_visibility_expires_and_yields(self):
+    self.geometry('middle')
+    self.cs.leftLaneLine = 21
+    self.p.narrow_right_ready = True
+    visible = self.p._yellow_neighbor_visible
+    strong = self.p.lane_position_geometry
+    weak = (strong[0], .18, *strong[2:])
+    self.p.lane_position_geometry = weak
+    self.assertFalse(visible(self.cs, True))
+    for reason in ('leftBlinker', 'leftBlindspot', 'steeringPressed', 'edge', 'timeout'):
+      self.p.lane_position_geometry = strong
+      for _ in range(15):
+        visible(self.cs, True)
+      self.p.lane_position_geometry = weak
+      for _ in range(8):
+        self.assertTrue(visible(self.cs, True))
+      if reason == 'edge':
+        self.p.lane_position_geometry = (.8,.18,1.,.3,-7.,2.2,-1.75,1.75)
+      elif reason == 'timeout':
+        for _ in range(5):
+          visible(self.cs, True)
+      else:
+        setattr(self.cs, reason, True)
+      self.assertFalse(visible(self.cs, True))
+      self.cs.leftBlinker = self.cs.leftBlindspot = self.cs.steeringPressed = False
+
   def test_yellow_left_with_same_direction_lane_on_right_is_leftmost(self):
     self.geometry('middle')
     self.cs.leftLaneLine = 21

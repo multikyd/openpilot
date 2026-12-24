@@ -4,6 +4,7 @@ import math
 import time
 import raylib_nb as rl
 from dataclasses import dataclass
+from opendbc.car.hyundai.blinker_test import active_status
 from openpilot.common.constants import CV
 from openpilot.selfdrive.ui.mici.onroad.torque_bar import TorqueBar
 from openpilot.selfdrive.ui.mici.onroad.lead_brake_panel import LeadBrakePanel
@@ -136,9 +137,9 @@ class HudRenderer(Widget):
 
 
     self.img_width = 90
-    self.img_car_width, self.img_car_height = 40, 70
+    self.img_car_width, self.img_car_height = 56, 98
     self.img_speed_bump: rl.Texture = gui_app.texture("addon/img/img_speed_bump.png", self.img_width, self.img_width)
-    self.img_car: rl.Texture = gui_app.texture("addon/img/car.png", self.img_car_width, self.img_car_height)
+    self.img_car: rl.Texture = gui_app.texture("addon/img/ioniq5_pe.png", self.img_car_width, self.img_car_height)
 
     self._wheel_alpha_filter = FirstOrderFilter(0, 0.05, 1 / gui_app.target_fps)
     self._wheel_y_filter = FirstOrderFilter(0, 0.1, 1 / gui_app.target_fps)
@@ -207,9 +208,12 @@ class HudRenderer(Widget):
     # KYD: leave the road horizon clear by stacking transient notices above a low torque arc.
     self._torque_bar.reserve_notice = bool(ui_state.bumpLearningText or ui_state.xSpdType == 4)
     self._torque_bar.render(rect)
+    if ui_state.started and self._can_draw_top_icons and not self._show_wheel_critical:
+      self._draw_tbt_indicator(rect)
 
+    notice = self._road_notice(rect)
     if self.is_cruise_set:
-      self._draw_set_speed(rect)
+      self._draw_set_speed(rect, notice is not None)
     else:
       # KYD UI: Release the speed overlay when the current set speed disappears.
       self.setspeed_changed = False
@@ -217,7 +221,7 @@ class HudRenderer(Widget):
 
     self._draw_model_source(rect)
 
-    self._draw_lower_left(rect)
+    self._draw_lower_left(rect, notice)
     self._draw_navigation_status(rect)
     if ui_state.started:
       self._bookmark_transfer.draw(rect, self._font_bold)
@@ -240,7 +244,8 @@ class HudRenderer(Widget):
         draw_signal_panel(rect, self._font_bold, nav.signalDisplay,
                           stopped=ui_state.sm['carState'].standstill)
     if self._can_draw_top_icons and not self.setspeed_changed:
-      self._draw_car_stat(rect)
+      if not self._show_wheel_critical:
+        self._draw_car_stat(rect, compact=notice is not None)
       if ui_state.bumpTarget <= 0 and ui_state.bumpLearningText:
         # A brief result strip, confined to the middle; retain all left-side status icons.
         text = ui_state.bumpLearningText
@@ -413,7 +418,7 @@ class HudRenderer(Widget):
       rl.draw_circle(mark_x, pos_y + 17, 4, rl.WHITE)
 
   # KYD UI: Use KYD cruise settings for the temporary set-speed overlay.
-  def _draw_set_speed(self, rect: rl.Rectangle) -> None:
+  def _draw_set_speed(self, rect: rl.Rectangle, has_notice: bool) -> None:
     """Draw the MAX speed indicator box."""
     alpha = self._set_speed_alpha_filter.update(0 < rl.get_time() - self._set_speed_changed_time < SET_SPEED_PERSISTENCE and
                                                 self._can_draw_top_icons and self._engaged)
@@ -475,11 +480,16 @@ class HudRenderer(Widget):
 
     # source text
     if ui_state.desiredSpeed <= self.set_speed:
+      source_x, source_y = x + 7, y + FONT_SIZES.set_speed
+      if has_notice:
+        # Keep the original font and leave the entire lower notice free.
+        source_x += measure_text_cached(self._font_semi_bold, max_text, FONT_SIZES.max_speed + 35).x + 8
+        source_y = y + 76
       source_color = rl.Color(255, 255, 0, int(255 * alpha))
       rl.draw_text_ex(
         self._font_semi_bold,
         ui_state.desiredSource,
-        rl.Vector2(x + 7, y + FONT_SIZES.set_speed),
+        rl.Vector2(source_x, source_y),
         FONT_SIZES.max_speed + 20,
         0,
         source_color,
@@ -523,23 +533,24 @@ class HudRenderer(Widget):
     sidebar = rl.Rectangle(rect.x+rect.width-SIDE_PANEL_WIDTH, rect.y, SIDE_PANEL_WIDTH, rect.height)
     LeadBrakePanel.draw_speed(sidebar, self.speed, s.is_metric, speed_color)
 
-  # KYD UI: Draw the larger camera or bump speed and distance in the lower-left notice.
-  def _draw_lower_left(self, rect: rl.Rectangle) -> None:
+  def _road_notice(self, rect: rl.Rectangle):
+    if self._show_wheel_critical or not self._can_draw_top_icons or lower_notice_box(rect.x, rect.y, rect.height)[3] < 48:
+      return None
     s = ui_state
     sm = s.sm
-    fresh = (sm.valid['kisaNavigation'] and sm.alive['kisaNavigation'] and
-             0 <= time.monotonic()-sm.recv_time['kisaNavigation'] < 1)
-    notice = select_road_notice(s.xSpdType, s.xSpdLimitOrg, s.xSpdLimit, s.xSpdDist,
-                                s.bumpTarget, s.bumpDistance) if fresh else None
-    # A critical steering instruction retains priority over advisory road notices.
-    if (notice is None or self._show_wheel_critical or not self._can_draw_top_icons or
-        self.setspeed_changed):
-      self._draw_steering_wheel(rect)
+    if (sm.valid['kisaNavigation'] and sm.alive['kisaNavigation'] and
+        0 <= time.monotonic()-sm.recv_time['kisaNavigation'] < 1):
+      return select_road_notice(s.xSpdType, s.xSpdLimitOrg, s.xSpdLimit, s.xSpdDist, s.bumpTarget, s.bumpDistance)
+    return None
+
+  def _draw_lower_left(self, rect: rl.Rectangle, notice) -> None:
+    if notice is None:
+      if self._show_wheel_critical or not self._can_draw_top_icons or self.setspeed_changed:
+        self._draw_steering_wheel(rect)
       return
+    s = ui_state
+    sm = s.sm
     x, y, w, h = lower_notice_box(rect.x, rect.y, rect.height)
-    if h < 48:
-      self._draw_steering_wheel(rect)
-      return
     scale = h/89
     cx = rect.x+LEFT_CENTER
     rl.draw_rectangle_rounded(rl.Rectangle(x,y,w,h), .12, 8, rl.Color(0,0,0,190))
@@ -593,26 +604,83 @@ class HudRenderer(Widget):
     text(f'{label} {preview}', center, 44, 22, rl.Color(95, 220, 255, 255), width-8, 25)
     text(reason, center, 72, 18, rl.WHITE, width-8, 21)
 
-  # KYD UI: Draw the left-side ego vehicle, TPMS, brake lamps and four gap slots.
-  def _draw_car_stat(self, rect: rl.Rectangle) -> None:
-    """Draw KisaPilot-style CAR Status."""
+  def _fresh_car_state(self):
+    sm = ui_state.sm
+    if (sm.valid.get("carState", False) and sm.alive["carState"] and
+        0 <= time.monotonic() - sm.recv_time["carState"] <= .3):
+      return sm["carState"]
+    return None
+
+  def _draw_tbt_indicator(self, rect):
+    cs = self._fresh_car_state()
+    if cs is None:
+      return
+    # KYD: distinguish a live TBT request from the vehicle's raw lamp phase.
+    status = active_status(time.monotonic())
+    action = status.get("action")
+    if status.get("tbt") is not True or action not in ("left", "right"):
+      return
+    left = action == "left"
+    if (not cs.canValid or cs.leftBlinkerStalk or cs.rightBlinkerStalk or
+        (cs.rightBlinkerLamp if left else cs.leftBlinkerLamp)):
+      return
+    lit = cs.leftBlinkerLamp if left else cs.rightBlinkerLamp
+    opacity = 205 if lit or not status.get("lamp_confirmed") else 65
+    ink = rl.Color(255, 179, 46, opacity)
+    if status.get("lamp_confirmed") is True:
+      ink = rl.Color(65, 255, 139, opacity)
+
+    # KYD: flank the torque bar midpoint in the visible camera area, including split map mode.
+    dx = -1 if left else 1
+    cx = rect.x + rect.width / 2 + 8
+    cy = rect.y + rect.height - 27
+    # KYD: use a single filled contour per layer so translucent strokes never overlap at the tip.
+    for border, color in ((2, rl.Color(4, 13, 21, opacity // 2)), (0, ink)):
+      tail, neck, tip = 12-border, 34-border, 52+border*1.5
+      shaft, head = 8+border, 18+border*2
+      outline = ((neck, 0), (tail, -shaft), (tail, shaft), (neck, shaft), (neck, head),
+                 (tip, 0), (neck, -head), (neck, -shaft), (tail, -shaft))
+      points = [rl.Vector2(cx+dx*x, cy+dx*y) for x, y in outline]
+      rl.draw_triangle_fan(points, len(points), color)
+
+  def _draw_car_stat(self, rect: rl.Rectangle, compact=False) -> None:
     s = ui_state
-
+    cs = self._fresh_car_state()
+    fresh = cs is not None
+    rotation = -cs.steeringAngleDeg if fresh else 0.
+    if not math.isfinite(rotation):
+      rotation = 0.
+    x, y, w, h = left_car_box(rect.x, rect.y, compact)
+    cx = rect.x + LEFT_CENTER
+    k = w / 56
     img = self.img_car
-    icon_x, icon_y, _, _ = left_car_box(rect.x, rect.y)
-    x_center = rect.x+LEFT_CENTER
-    y_center = icon_y+self.img_car_height/2
-    icon_rect = rl.Rectangle(icon_x, icon_y, self.img_car_width, self.img_car_height)
-    source_rect = rl.Rectangle(0, 0, img.width, img.height)
-    rl.draw_texture_pro(img, source_rect, icon_rect, rl.Vector2(0, 0), 0, rl.Color(255, 255, 255, 150))
+    rl.draw_rectangle_rounded(rl.Rectangle(rect.x, rect.y+69, 92, 78 if compact else 165), .14, 6, rl.Color(10, 22, 35, 185))
+    rl.draw_texture_pro(img, rl.Rectangle(0, 0, img.width, img.height), rl.Rectangle(x, y, w, h), rl.Vector2(0, 0), 0, rl.WHITE)
 
-    fl = s.tpmsPressureFl
-    fr = s.tpmsPressureFr
-    rl_p = s.tpmsPressureRl
-    rr = s.tpmsPressureRr
-    unit = s.tpmsUnit  # 0: psi, 1: kpa, 2: bar
+    # Display-only steering exaggeration. Rear tires stay parallel to the body.
+    cyan = rl.Color(101, 222, 255, 255)
+    dark = rl.Color(11, 23, 37, 255)
+    angle = math.radians(max(-25., min(25., rotation * .27)))
+    for offset, tilt, rim in ((18, angle, cyan), (75, 0., rl.Color(167, 189, 206, 255))):
+      dx, dy = math.sin(tilt)*10*k, math.cos(tilt)*10*k
+      ty = y+offset*k
+      for tx in (cx-26*k, cx+26*k):
+        a, b = rl.Vector2(tx+dx, ty-dy), rl.Vector2(tx-dx, ty+dy)
+        rl.draw_line_ex(a, b, 11*k, dark)
+        rl.draw_line_ex(a, b, 8*k, rim)
+        rl.draw_line_ex(rl.Vector2(tx+.86*dx, ty-.86*dy), rl.Vector2(tx-.86*dx, ty+.86*dy), 5*k, dark)
 
-    font_size = 22 if unit == 2 else (20 if unit != 0 else 24)
+    cy = y+43*k
+    self._turn_intent.render(rl.Rectangle(cx-46, cy-20, 92, 40))
+    rl.draw_circle(int(cx), int(cy), 19*k, dark)
+    wheel = self._txt_wheel
+    rl.draw_texture_pro(wheel, rl.Rectangle(0, 0, wheel.width, wheel.height), rl.Rectangle(cx, cy, 36*k, 36*k),
+                        rl.Vector2(18*k, 18*k), rotation, rl.WHITE)
+    rad = math.radians(rotation)
+    rl.draw_circle(round(cx+16*k*math.sin(rad)), round(cy-16*k*math.cos(rad)), 2*k, cyan)
+
+    unit = s.tpmsUnit
+    font_size = 22 if compact else 28
 
     def fmt_val(v):
       if v is None or v == 0 or v == 255:
@@ -631,59 +699,39 @@ class HudRenderer(Widget):
         else:
           col = rl.Color(0, 255, 0, 210)    # green
         text = fmt_val(value)
-      size = font_size * min(1., 29/max(1., measure_text_cached(self._font_bold, text, font_size).x))
+      size = font_size * min(1., (24 if compact else 40)/max(1., measure_text_cached(self._font_bold, text, font_size).x))
       tsz = measure_text_cached(self._font_bold, text, size).x
       rl.draw_text_ex(self._font_bold, text, rl.Vector2(offset_x-tsz/2, offset_y), size, 0, col)
 
-    x_offset = 28
-    y_offset_front = -img.height // 3.4  # front
-    y_offset_rear = img.height // 4.2    # rear
+    offset = 32 if compact else 25
+    front, rear = (74, 118) if compact else (72, 204)
+    for tx, f, r in ((cx-offset, s.tpmsPressureFl, s.tpmsPressureRl), (cx+offset, s.tpmsPressureFr, s.tpmsPressureRr)):
+      draw_value(tx, rect.y+front, f)
+      draw_value(tx, rect.y+rear, r)
 
-    # offset based on tire loc
-    front_text_adjust, rear_text_adjust = -21, -14
-
-    draw_value(x_center - x_offset, y_center + y_offset_front + front_text_adjust, fl)  # Front-left
-    draw_value(x_center + x_offset, y_center + y_offset_front + front_text_adjust, fr)  # Front-right
-    draw_value(x_center - x_offset, y_center + y_offset_rear + rear_text_adjust, rl_p)  # Rear-left
-    draw_value(x_center + x_offset, y_center + y_offset_rear + rear_text_adjust, rr)  # Rear-right
-
+    # Lamp coordinates are expressed in the original 40x70 artwork.
+    scale = w / 40
     if s.brakeLights:
-      brake_width = 8
-      brake_height = 6
-      brake_spacing = 14
-
-      brake_left = rl.Rectangle(
-        x_center - brake_spacing,
-        y_center + img.height // 2 - 7,
-        brake_width,
-        brake_height
-      )
-      rl.draw_rectangle_rounded(brake_left, 0.9, 8, rl.Color(255, 0, 0, 180))
-
-      brake_right = rl.Rectangle(
-        x_center + brake_spacing - brake_width,
-        y_center + img.height // 2 - 7,
-        brake_width,
-        brake_height
-      )
-      rl.draw_rectangle_rounded(brake_right, 0.9, 8, rl.Color(255, 0, 0, 180))
+      for pos in (6, 26):
+        rl.draw_rectangle_rounded(rl.Rectangle(x+pos*scale, y+63*scale, 8*scale, 4*scale), .2, 4, rl.Color(255, 38, 36, 255))
+    if fresh:
+      for active, pos in ((cs.leftBlinkerLamp, 3), (cs.rightBlinkerLamp, 29)):
+        if active:
+          for row in (4, 57):
+            for dx in (0, 4):
+              pixel = rl.Rectangle(x+(pos+dx)*scale, y+row*scale, 3.5*scale, 4*scale)
+              rl.draw_rectangle_rec(pixel, rl.Color(255, 219, 0, 255))
 
     if s.autoHold:
-      center_text = "H"
-      font = self._font_bold
-      font_size = 9
-      color = rl.Color(0, 255, 0, 230)
-      lines = center_text.split("\n")
-      for i, line in enumerate(lines):
-        tsz = measure_text_cached(font, line, font_size).x
-        rl.draw_text_ex(font, line, rl.Vector2(x_center-tsz/2, icon_y+60+i*10), font_size, 0, color)
+      size = 9 if compact else 12
+      half = measure_text_cached(self._font_bold, "H", size).x/2
+      rl.draw_text_ex(self._font_bold, "H", rl.Vector2(cx-half, y+60*scale), size, 0, rl.Color(0, 255, 0, 230))
 
     if s.cruise_gap:
       gap_count = max(1, min(4, int(s.cruise_gap)))
-      # KYD: one high-contrast gap display on the vehicle, clear of TPMS and brake lamps.
-      rl.draw_rectangle_rounded(rl.Rectangle(x_center-12, icon_y+17, 24, 30), .28, 6, rl.Color(5, 10, 16, 245))
+      rl.draw_rectangle_rounded(rl.Rectangle(cx-13*k, y+63*k, 26*k, 15*k), .28, 6, dark)
       color = {1: rl.Color(255, 84, 78, 255), 2: rl.Color(255, 211, 55, 255),
                3: rl.Color(65, 255, 139, 255), 4: rl.WHITE}[gap_count]
-      for i, box in enumerate(gap_bar_boxes(rect.x, rect.y)):
+      for i, box in enumerate(gap_bar_boxes(rect.x, rect.y, compact)):
         ink = color if i < gap_count else rl.Color(59, 68, 77, 255)
         rl.draw_rectangle_rounded(rl.Rectangle(*box), .25, 4, ink)

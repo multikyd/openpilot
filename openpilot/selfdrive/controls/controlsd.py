@@ -17,6 +17,7 @@ from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, get_lag_adjusted_curvature, smooth_value
 from openpilot.selfdrive.controls.lib.close_lead_mode import CloseLeadModelMode
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
+from openpilot.selfdrive.controls.lib.stop_approach_guard import StopApproachGuard
 from openpilot.selfdrive.controls.lib.model_lane_guard import LaneCurveExitGuard, ModelLaneGuard, LanePositionGuard, model_right_curve_exit
 from openpilot.selfdrive.controls.lib.model_narrow_road_guard import ModelNarrowRoadGuard
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
@@ -79,6 +80,7 @@ class Controls:
     self.curvature = 0.0
     self.desired_curvature = 0.0
     self.lane_curve_exit = LaneCurveExitGuard()
+    self.stop_approach_guard = StopApproachGuard()
     self.model_lane_guard = ModelLaneGuard()
     self.lane_position_guard = LanePositionGuard()
     self.model_narrow_road_guard = ModelNarrowRoadGuard()
@@ -303,6 +305,24 @@ class Controls:
       if not self.model_narrow_road_guard.active and not self.model_narrow_road_guard.single_lane.supported:
         position_guard_used = True
         guarded_curvature = position_curvature(model_v2.action.desiredCurvature, guarded_curvature)
+      # Keep lane and boundary corrections authoritative. Shape only the
+      # unmodified model request, before the existing smoothing and jerk limits.
+      lead = self.sm['radarState'].leadOne
+      tracking = (isinstance(self.LaC, LatControlAngle) and self.CP.brand == 'hyundai' and
+                  driving_gear and CS.latEnabled and CS.canValid and CS.vEgo < 5. and
+                  not (CS.leftBlinker or CS.rightBlinker or CS.gasPressed or CS.brakePressed or
+                       CS.steerFaultTemporary or CS.steerFaultPermanent) and
+                  self.sm.all_checks(['modelV2', 'carState']) and
+                  0. <= guard_now-self.sm.logMonoTime['carState']*1e-9 <= .1)
+      approach = (tracking and CC.longActive and not CS.steeringPressed and
+                  CS.vEgo < 2.1 and CS.aEgo < -.2 and (long_plan.shouldStop or long_plan.aTarget < -.25) and
+                  lead.present and 0. < lead.dRel < 10. and abs(lead.vLead) < .5 and
+                  guarded_curvature == model_v2.action.desiredCurvature and
+                  self.sm.all_checks(['radarState', 'longitudinalPlan']) and
+                  all(0. <= guard_now-self.sm.logMonoTime[key]*1e-9 <= .2 for key in ('radarState', 'longitudinalPlan')))
+      guarded_curvature = self.stop_approach_guard.update(
+        guarded_curvature, self.curvature, model_v2, self.sm.logMonoTime['modelV2']*1e-9, guard_now,
+        tracking=tracking, enabled=approach)
       # Reduce filter lag only once the model has started the requested maneuver.
       meta = model_v2.meta
       right_entry = (meta.laneChangeDirection == LaneChangeDirection.right and
@@ -328,6 +348,7 @@ class Controls:
       self.lane_position_guard.reset()
     if not model_lane_guard_used:
       self.model_lane_guard.reset()
+      self.stop_approach_guard.reset()
     if not self.narrow_guard_used:
       self.model_narrow_road_guard.reset(reset_reference=not CC.latActive)
 

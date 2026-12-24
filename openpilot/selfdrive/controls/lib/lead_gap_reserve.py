@@ -199,42 +199,89 @@ class NormalStopGap:
   def reset(self):
     self.identity = self.stamp = None
     self.distance = self.relative = self.confirm = 0.
-    self.armed = self.stopping = False
+    self.armed = self.stopping = self.gap_locked = False
+    self.queue_since = None
     self.target_gap = 2.5
     self.cap = None
 
-  def update(self, lead, speed, planned, stamp, now, enabled):
+  def _at_stop(self, lead, speed):
+    if self.gap_locked:
+      return speed < .3 and abs(lead.vLead) < .2 and lead.dRel <= self.target_gap + .2
+    return speed < .1 and lead.vLead < .2 and lead.dRel <= max(1.8, self.target_gap - .3)
+
+  def update(self, lead, speed, planned, stamp, now, enabled, other=None, *, steering_pressed=False):
     self.stopping = False
+    # Steering input inhibits the comfort command. Only retain observations
+    # of a stationary in-path queue while steering at low speed.
+    queue = (lead.present and lead.radar and lead.radarTrackId >= 0 and
+             lead.modelProb >= .95 and abs(lead.dPath) <= .8 and abs(lead.vLead) < .25 and
+             2.5 <= speed <= 3.5 and 6. < lead.dRel <= 12. and abs(lead.vRel+speed) < .5 and
+             (other is None or not other.present or (other.radar and other.radarTrackId == lead.radarTrackId and
+              abs(other.dRel-lead.dRel) < .5 and abs(other.vRel-lead.vRel) < .3)))
+    if steering_pressed and not queue:
+      self.reset()
+      return None
+    # On a large stationary vehicle a second return can briefly rank first.
+    # Keep the original track only when both current radar returns overlap.
+    if (self.gap_locked and other is not None and lead.radarTrackId != self.identity and
+        lead.present and lead.radar and lead.radarTrackId >= 0 and lead.modelProb >= .9 and
+        other.present and other.radar and other.radarTrackId == self.identity and
+        0. <= speed < 3. and 1. < lead.dRel < 8. and abs(lead.dPath) <= .7 and
+        abs(lead.vLead) < .5 and abs(other.vLead) < .5 and 0. <= lead.dRel-other.dRel <= .5 and
+        abs(lead.dPath-other.dPath) <= .35 and abs(lead.vRel-other.vRel) <= .4):
+      lead = other
+    # Allow confidence to fade near the bumper only on the already confirmed
+    # stationary radar track. A new target still needs full confirmation.
+    terminal = (self.gap_locked and lead.radarTrackId == self.identity and speed < 1.25 and
+                lead.dRel < 3.5 and abs(lead.dPath) < .5 and abs(lead.vLead) < .3)
     if (not enabled or not all(math.isfinite(x) for x in
         (speed,planned,stamp,now,lead.dRel,lead.vRel,lead.vLead,lead.modelProb,lead.dPath)) or
         not 0.<=now-stamp<=.2 or not lead.present or not lead.radar or lead.radarTrackId<0 or
-        lead.modelProb<.9 or abs(lead.dPath)>1. or not 0.<=speed<15. or
+        lead.modelProb < (.65 if terminal else .9) or abs(lead.dPath)>1. or not 0.<=speed<15. or
         not 1.<lead.dRel<80. or abs(lead.vLead-speed-lead.vRel)>1.5):
       self.reset()
       return None
+    if steering_pressed:
+      self.confirm = 0.
+      self.cap = None
+      self.armed = self.gap_locked = False
+      self.target_gap = 2.5
+      if self.stamp == stamp:
+        return None
     if self.stamp==stamp:
-      self.stopping=bool(self.armed and self.cap is not None and speed<.1 and lead.vLead<.2 and lead.dRel <= max(1.8, self.target_gap - .3))
+      self.stopping = self.armed and self.cap is not None and self._at_stop(lead, speed)
       return self.cap
     dt=stamp-self.stamp if self.stamp is not None else 0.
-    continuous=(self.identity==lead.radarTrackId and .01<=dt<=.2 and
-                abs(lead.dRel-self.distance-.5*(lead.vRel+self.relative)*dt)<1.)
+    residual = abs(lead.dRel-self.distance-.5*(lead.vRel+self.relative)*dt)
+    continuous = self.identity == lead.radarTrackId and .01 <= dt <= .2 and residual < 1.
     if not continuous:
       self.reset()
+      if lead.modelProb < .9:
+        return None
     self.stamp,self.identity=stamp,lead.radarTrackId
     self.distance,self.relative=lead.dRel,lead.vRel
-    if not continuous:
+    if not queue:
+      self.queue_since = None
+    elif self.queue_since is None or residual > .4:
+      self.queue_since = stamp
+    if not continuous or steering_pressed:
       return None
-    self.confirm+=dt
-    if self.confirm>=.5 and speed>=3. and lead.dRel>6.:
+    self.confirm += dt
+    queue_ready = self.queue_since is not None and stamp-self.queue_since >= .5
+    if (self.confirm >= .5 and speed >= 3. and lead.dRel > 6.) or queue_ready:
       self.armed=True
     if not self.armed or lead.vLead > .5:
       self.cap = None
       self.target_gap = 2.5
+      self.gap_locked = False
       return None
-    # Use the extra space only if gentle braking can still reach a shorter gap.
-    # Keep the chosen gap for this stop so slowing down cannot move the goal back.
-    available = lead.dRel - .25 * speed
-    if .25 < speed <= 2.5 and -2.5 <= planned < 0. and lead.vRel < -.15:
+    # Do not move the stop point closer while a comfortable stop at 2.5 m
+    # is still feasible. Allow the shorter fallback only for a late approach.
+    if (2.5 < speed <= 3.5 and self.target_gap == 2.5 and abs(lead.vLead) < .5 and planned < 0. and
+        lead.dRel - .30*speed - speed**2/(2.*1.5) >= self.target_gap):
+      self.gap_locked = True
+    available = lead.dRel - (.30 if self.gap_locked else .25) * speed
+    if not self.gap_locked and .25 < speed <= 2.5 and -2.5 <= planned < 0. and lead.vRel < -.15:
       # Do not demand extra braking solely to keep 2.5 m when the original
       # plan can stop within the allowed shorter gap. Bound this calculation;
       # genuinely stronger emergency braking still takes priority downstream.
@@ -244,14 +291,27 @@ class NormalStopGap:
         self.target_gap = 2.0 if comfortable_gap >= 2.0 else 1.8
     room = max(.3, available - self.target_gap)
     target = -min(2.5, speed * speed / (2. * room))
-    if speed < .1 and lead.dRel <= max(1.8, self.target_gap - .3) and lead.vLead < .2:
+    if self._at_stop(lead, speed):
       target=min(target,-.5)
       self.stopping=True
     if self.cap is None:
       self.cap=min(0.,planned)
+    # On a late approach to a stationary queue, the original 2.5 m/s²
+    # ceiling can unwind a stronger stop even while the gap is shrinking.
+    # Retain existing braking only, never build a new emergency request.
+    if (self.cap < -2.5 and planned <= -2. and 3. < speed <= 10. and
+        2.5 < lead.dRel <= 20. and -.5 < lead.vLead < .2 and lead.vRel < -2. and
+        lead.modelProb >= .95 and abs(lead.dPath) <= .5 and abs(lead.vLead-speed-lead.vRel) < .6 and
+        (other is None or not other.present or (other.radar and other.radarTrackId == self.identity and
+         abs(other.dRel-lead.dRel) < .5 and abs(other.vRel-lead.vRel) < .3))):
+      required = speed**2 / (2. * (lead.dRel-2.5))
+      target = min(target, max(self.cap, -3., -required))
     # Hand back unnecessary extra braking smoothly once the shorter target
     # fits the original plan; never weaken the original MPC command itself.
     release_rate = 1.5 if self.target_gap < 2.5 and target >= planned else .8
-    rate = .8 if target < self.cap else release_rate
+    # Recover lost braking time on a confirmed queue while there is still
+    # room to ramp in. Keep the normal release and the existing brake ceiling.
+    build_rate = 1.25 if queue_ready and self.gap_locked else .8
+    rate = build_rate if target < self.cap else release_rate
     self.cap+=max(-rate*dt,min(rate*dt,target-self.cap))
     return self.cap

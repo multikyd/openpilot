@@ -9,18 +9,21 @@ SPEED_HEADER_HEIGHT = 70
 NAV_STATUS_WIDTH = 148
 
 
-def left_car_box(x, y):
-  return (x+LEFT_CENTER-20, y+77, 40, 70)
+def left_car_box(x, y, compact=False):
+  if compact:
+    return (x+LEFT_CENTER-16, y+80, 32, 56)
+  return (x+LEFT_CENTER-28, y+104, 56, 98)
 
 
 def lower_notice_box(x, y, height):
-  # The car silhouette ends at y=147. Leave two pixels above and below the notice.
+  # Reserve the original camera/bump panel below the compact car.
   return (x+LEFT_CENTER-41, y+149, 82, min(89, max(0, height-151)))
 
 
-def gap_bar_boxes(x, y):
-  # Four fixed slots near the hood, inside the 40x70 car, never above its roof.
-  return tuple((x+LEFT_CENTER-10, y+96+i*7, 20, 5) for i in range(4))
+def gap_bar_boxes(x, y, compact=False):
+  _, top, width, _ = left_car_box(x, y, compact)
+  scale = width / 56
+  return tuple((x+LEFT_CENTER-10*scale, top+(65+i*3)*scale, 20*scale, 2*scale) for i in range(4))
 
 
 def signal_box(x, y, width):

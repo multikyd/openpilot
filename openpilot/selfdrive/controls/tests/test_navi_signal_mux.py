@@ -19,6 +19,22 @@ class TestNaviSignalMux(unittest.TestCase):
     packet.update(extra)
     self.mux.feed(key, packet)
 
+  def test_naver_lane_samples_reach_receiver_and_clear(self):
+    from openpilot.selfdrive.kisapilot.nav_diagnostics import debug_record
+
+    received = []
+    self.mux.received = lambda source, packet: received.append((source, packet["rgdata"]))
+    for status, count, rec, distance, expected in (
+        ("ok", 4, [1, 2], 83, "Lane: ok count 4 rec [1, 2] dist 83m"),
+        ("ok", 3, [], 0, "Lane: ok count 3 rec [] dist 0m"),
+        ("unavailable", 0, [], -1, "Lane: unavailable count 0 rec [] dist --")):
+      rg = dict(vpPosPointLat=37., vpPosPointLon=127., nLaneCount=count, recommendedLaneNumbers=rec,
+                nLaneDist=distance, laneStatus=status)
+      self.feed("n", rgdata=rg)
+      self.assertEqual(received[-1], ("naver-map", rg))
+      record = debug_record("rgdata", self.events[-1], 123, lambda: self.now, lambda info, raw: info, None, str)
+      self.assertIn(expected, record["lines"])
+
   def test_route_summary_preserves_vertices_and_reselection(self):
     rx = []
     self.mux.received = lambda source, packet: rx.append((source, packet)) if "rgdata" not in packet else None
