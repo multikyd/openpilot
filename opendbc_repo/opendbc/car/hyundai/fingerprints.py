@@ -550,9 +550,11 @@ FW_VERSIONS = {
   },
   CAR.GENESIS_G70_2024: {
     (Ecu.fwdCamera, 0x7c4, None): [
+      b'\xf1\x00IK  MFC  AT KOR LHD 1.00 1.04 99211-G9500 240104',
       b'\xf1\x00IK  MFC  AT USA LHD 1.00 1.02 99211-G9500 230712',
     ],
     (Ecu.fwdRadar, 0x7d0, None): [
+      b'\xf1\x00IKPE RDR -----      1.00 1.01 99110-G9500         ',    
       b'\xf1\x00IKPE RDR -----      1.00 1.00 99110-G9600         ',
     ],
   },
