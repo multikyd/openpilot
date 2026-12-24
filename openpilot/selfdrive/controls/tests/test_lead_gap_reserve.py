@@ -511,3 +511,53 @@ class TestNormalStopGap(unittest.TestCase):
         self.assertIsNone(self.h.update(self.lead, 3.2, -.5, t, t+.21, True))
       self.assertFalse(self.h.gap_locked)
       self.assertFalse(self.h.stopping)
+
+  def observe_queue(self, count, steering=True):
+    for _ in range(count):
+      self.lead.dRel -= .14
+      self.lead.vRel = -2.8
+      stamp = 0. if self.h.stamp is None else self.h.stamp+.05
+      cap = self.h.update(self.lead, 2.8, -.6, stamp, stamp, True, steering_pressed=steering)
+      if steering:
+        self.assertIsNone(cap)
+        self.assertFalse(self.h.armed or self.h.stopping)
+    return cap
+
+  def test_d8_queue_observation_survives_steering_without_commanding_brakes(self):
+    self.lead.dRel = 10.
+    self.observe_queue(13)
+    cap = self.observe_queue(1, steering=False)
+    self.assertTrue(self.h.gap_locked)
+    self.assertAlmostEqual(cap, -.6-1.25*.05)
+    self.observe_queue(4)
+    self.assertIsNotNone(self.observe_queue(1, steering=False))
+    self.assertEqual(self.h.target_gap, 2.5)
+
+  def test_queue_reconfirmation_after_invalid_observation(self):
+    for reason in ('moving', 'side', 'confidence', 'id', 'jump', 'other', 'disabled', 'stale'):
+      with self.subTest(reason=reason):
+        self.setUp()
+        self.lead.dRel = 10.
+        self.observe_queue(12)
+        sample = SimpleNamespace(**vars(self.lead))
+        other = None
+        if reason == 'moving': sample.vLead = .6
+        if reason == 'side': sample.dPath = .9
+        if reason == 'confidence': sample.modelProb = .9
+        if reason == 'id': sample.radarTrackId += 1
+        if reason == 'jump': sample.dRel += .6
+        if reason == 'other': other = SimpleNamespace(present=True, radar=True, radarTrackId=99)
+        stamp = self.h.stamp+.05
+        now = stamp + (.25 if reason == 'stale' else 0.)
+        self.assertIsNone(self.h.update(sample, 2.8, -.6, stamp, now, reason != 'disabled', other, steering_pressed=True))
+        self.assertIsNone(self.observe_queue(1, steering=False))
+
+  def test_queue_repeated_frames_do_not_arm_or_reuse_braking(self):
+    self.lead.dRel = 10.
+    self.observe_queue(1)
+    for _ in range(30):
+      self.assertIsNone(self.h.update(self.lead, 2.8, -.6, 0., 0., True, steering_pressed=True))
+    self.assertIsNone(self.observe_queue(1, steering=False))
+    self.observe_queue(12)
+    self.assertIsNotNone(self.observe_queue(1, steering=False))
+    self.assertIsNone(self.h.update(self.lead, 2.8, -.6, self.h.stamp, self.h.stamp, True, steering_pressed=True))

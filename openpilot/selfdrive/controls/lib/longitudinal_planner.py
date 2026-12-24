@@ -484,10 +484,10 @@ class LongitudinalPlanner:
     self.log_follow_assistance(now, sm['radarState'].leadOne, gap_cap, before_gap_a, output_a_target, regen_cap)
     stop_cap = self.normal_stop_gap.update(
       sm['radarState'].leadOne, cs.vEgo, output_a_target,
-      sm.logMonoTime['radarState']*1e-9, now, other=sm['radarState'].leadTwo,
+      sm.logMonoTime['radarState']*1e-9, now, other=sm['radarState'].leadTwo, steering_pressed=cs.steeringPressed,
       enabled=(self.CP.openpilotLongitudinalControl and not reset_state and self.mpc.mode == 'acc' and
                sm['selfdriveState'].enabled and fresh and
-               not (cs.gasPressed or cs.brakePressed or cs.leftBlinker or cs.rightBlinker or cs.steeringPressed) and
+               not (cs.gasPressed or cs.brakePressed or cs.leftBlinker or cs.rightBlinker) and
                abs(cs.steeringAngleDeg)<30. and driving_policy.desireState<=.1 and
                sm.all_checks(['carState','radarState','modelV2','controlsState','selfdriveState'])))
     output_a_target, output_v_target_now, output_j_target = apply_lead_gap_cap(

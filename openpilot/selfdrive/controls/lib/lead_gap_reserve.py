@@ -200,6 +200,7 @@ class NormalStopGap:
     self.identity = self.stamp = None
     self.distance = self.relative = self.confirm = 0.
     self.armed = self.stopping = self.gap_locked = False
+    self.queue_since = None
     self.target_gap = 2.5
     self.cap = None
 
@@ -208,8 +209,18 @@ class NormalStopGap:
       return speed < .3 and abs(lead.vLead) < .2 and lead.dRel <= self.target_gap + .2
     return speed < .1 and lead.vLead < .2 and lead.dRel <= max(1.8, self.target_gap - .3)
 
-  def update(self, lead, speed, planned, stamp, now, enabled, other=None):
+  def update(self, lead, speed, planned, stamp, now, enabled, other=None, *, steering_pressed=False):
     self.stopping = False
+    # Steering input inhibits the comfort command. Only retain observations
+    # of a stationary in-path queue while steering at low speed.
+    queue = (lead.present and lead.radar and lead.radarTrackId >= 0 and
+             lead.modelProb >= .95 and abs(lead.dPath) <= .8 and abs(lead.vLead) < .25 and
+             2.5 <= speed <= 3.5 and 6. < lead.dRel <= 12. and abs(lead.vRel+speed) < .5 and
+             (other is None or not other.present or (other.radar and other.radarTrackId == lead.radarTrackId and
+              abs(other.dRel-lead.dRel) < .5 and abs(other.vRel-lead.vRel) < .3)))
+    if steering_pressed and not queue:
+      self.reset()
+      return None
     # On a large stationary vehicle a second return can briefly rank first.
     # Keep the original track only when both current radar returns overlap.
     if (self.gap_locked and other is not None and lead.radarTrackId != self.identity and
@@ -230,22 +241,34 @@ class NormalStopGap:
         not 1.<lead.dRel<80. or abs(lead.vLead-speed-lead.vRel)>1.5):
       self.reset()
       return None
+    if steering_pressed:
+      self.confirm = 0.
+      self.cap = None
+      self.armed = self.gap_locked = False
+      self.target_gap = 2.5
+      if self.stamp == stamp:
+        return None
     if self.stamp==stamp:
       self.stopping = self.armed and self.cap is not None and self._at_stop(lead, speed)
       return self.cap
     dt=stamp-self.stamp if self.stamp is not None else 0.
-    continuous=(self.identity==lead.radarTrackId and .01<=dt<=.2 and
-                abs(lead.dRel-self.distance-.5*(lead.vRel+self.relative)*dt)<1.)
+    residual = abs(lead.dRel-self.distance-.5*(lead.vRel+self.relative)*dt)
+    continuous = self.identity == lead.radarTrackId and .01 <= dt <= .2 and residual < 1.
     if not continuous:
       self.reset()
       if lead.modelProb < .9:
         return None
     self.stamp,self.identity=stamp,lead.radarTrackId
     self.distance,self.relative=lead.dRel,lead.vRel
-    if not continuous:
+    if not queue:
+      self.queue_since = None
+    elif self.queue_since is None or residual > .4:
+      self.queue_since = stamp
+    if not continuous or steering_pressed:
       return None
-    self.confirm+=dt
-    if self.confirm>=.5 and speed>=3. and lead.dRel>6.:
+    self.confirm += dt
+    queue_ready = self.queue_since is not None and stamp-self.queue_since >= .5
+    if (self.confirm >= .5 and speed >= 3. and lead.dRel > 6.) or queue_ready:
       self.armed=True
     if not self.armed or lead.vLead > .5:
       self.cap = None
@@ -286,6 +309,9 @@ class NormalStopGap:
     # Hand back unnecessary extra braking smoothly once the shorter target
     # fits the original plan; never weaken the original MPC command itself.
     release_rate = 1.5 if self.target_gap < 2.5 and target >= planned else .8
-    rate = .8 if target < self.cap else release_rate
+    # Recover lost braking time on a confirmed queue while there is still
+    # room to ramp in. Keep the normal release and the existing brake ceiling.
+    build_rate = 1.25 if queue_ready and self.gap_locked else .8
+    rate = build_rate if target < self.cap else release_rate
     self.cap+=max(-rate*dt,min(rate*dt,target-self.cap))
     return self.cap
