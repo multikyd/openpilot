@@ -82,7 +82,7 @@ def limit_accel_in_turns(v_ego, curvature, a_target, a_lat_max, safety_ratio=0.7
 class LongitudinalPlanner:
   def __init__(self, CP, init_v=0.0, init_a=0.0, dt=DT_MDL):
     self.CP = CP
-    self.mpc = LongitudinalMpc(dt=dt)
+    self.mpc = LongitudinalMpc(dt=dt, regen_enabled=CP.openpilotLongitudinalControl and CP.carFingerprint == 'HYUNDAI_IONIQ_5_PE')
     self.cutin_anticipation = CutInAnticipation()
     self.lead_gap_reserve = LeadGapReserve()
     self.distant_approach = DistantLeadApproach()
@@ -415,6 +415,13 @@ class LongitudinalPlanner:
     use_preview = (self.CP.openpilotLongitudinalControl and fresh and sm.all_checks(['modelV2', 'radarState']) and
                    0 < sm['radarState'].mdMonoTime and abs(sm.logMonoTime['modelV2'] - sm['radarState'].mdMonoTime) <= 100_000_000)
     self.mpc.update(driving_policy, reset_state, sm['radarState'], v_cruise, x, v, a, j, personality=follow_profile,
+                    allow_regen=(fresh and prev_accel_constraint and sm['selfdriveState'].enabled and
+                                 sm['carControl'].longActive and not force_slow_decel and not self.fcw and
+                                 not self.output_should_stop and not self.overtake_active and self.reset_decel_timer == 0 and
+                                 cs.canValid and not (cs.gasPressed or cs.brakePressed or cs.steeringPressed or
+                                                      cs.leftBlinker or cs.rightBlinker) and
+                                 preview_valid and abs(curvature_future)*cs.vEgo**2 < 1. and abs(cs.steeringAngleDeg) < 25. and
+                                 sm.all_checks(['carState', 'radarState', 'modelV2', 'controlsState', 'selfdriveState', 'carControl'])),
                     model_leads=sm['modelV2'].leadsV3 if use_preview else (),
                     auto_gap=bool(self.auto_gap.level),
                     prev_accel_constraint=prev_accel_constraint, future_curvature=curvature_future,

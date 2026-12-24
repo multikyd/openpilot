@@ -5,6 +5,7 @@ import numpy as np
 from openpilot.cereal import log
 from opendbc.car.interfaces import ACCEL_MIN
 from openpilot.selfdrive.controls.lib.congestion_follow import CongestionFollow
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.regen_mpc import RegenMpc
 from openpilot.selfdrive.controls.lib.stop_approach import StopApproach, stop_approach_reference
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.swaglog import cloudlog
@@ -260,11 +261,13 @@ def gen_long_ocp():
 
 
 class LongitudinalMpc:
-  def __init__(self, mode='acc', dt=DT_MDL):
+  def __init__(self, mode='acc', dt=DT_MDL, *, regen_enabled=False):
     self.mode = mode
     self.dt = dt
     self.solver = AcadosOcpSolverCython(MODEL_NAME, ACADOS_SOLVER_TYPE, N)
 
+    # Keep the original solver and its warm start independent of the energy objective.
+    self.regen_mpc = RegenMpc(AcadosOcpSolverCython(MODEL_NAME, ACADOS_SOLVER_TYPE, N), T_IDXS) if regen_enabled else None
     self.a_change_cost = A_CHANGE_COST
     self.j_lead = 0.0
 
@@ -281,6 +284,9 @@ class LongitudinalMpc:
     self.enableSpeedTF = 0
 
   def reset(self):
+    self.regen_active = False
+    if self.regen_mpc is not None:
+      self.regen_mpc.reset()
     self.congestion_follow = CongestionFollow()
     self.stop_approach = StopApproach()
     self._stop_approach_active = False
@@ -359,6 +365,8 @@ class LongitudinalMpc:
       constraint_cost_weights = [LIMIT_COST, LIMIT_COST, LIMIT_COST, DANGER_ZONE_COST]
     else:
       raise NotImplementedError(f'Planner mode {self.mode} not recognized in planner cost set')
+    self.stage_weights = cost_weights
+    self.slack_weights = np.array(constraint_cost_weights)
     self.set_cost_weights(cost_weights, constraint_cost_weights)
 
   def set_cur_state(self, v, a):
@@ -640,7 +648,7 @@ class LongitudinalMpc:
   def update(self, driving_policy, reset_state, radarstate, v_cruise, x, v, a, j, personality=log.LongitudinalPersonality.standard,
              prev_accel_constraint=True, future_curvature=None, allow_turn_resume=False, allow_congestion=False, cutin_accel_limit=None,
              turn_exit_strength=0., allow_stop_approach=False, radar_stamp=0., observation_time=0., highway_queue=False,
-             highway_restart_opening=False, auto_gap=False, model_leads=()):
+             highway_restart_opening=False, auto_gap=False, model_leads=(), allow_regen=False):
     v_ego = self.x0[1]
     a_ego = self.x0[2]
     t_follow = driving_policy.get_T_FOLLOW(personality, v_ego, a_ego, auto_gap=auto_gap)
@@ -813,6 +821,20 @@ class LongitudinalMpc:
       self.crash_cnt += 1
     else:
       self.crash_cnt = 0
+
+    self.regen_active = False
+    if self.regen_mpc is not None:
+      eligible = (allow_regen and mode == self.mode == 'acc' and not reset_state and self.solution_status == 0 and
+                  self.crash_cnt == 0 and self.source in (LongitudinalPlanSource.lead0, LongitudinalPlanSource.cruise) and
+                  driving_policy.xState == XState.lead and driving_policy.desireState <= .1 and
+                  driving_policy.signal_follow.strength <= 0. and cutin_accel_limit is None and
+                  self.turn_loss_limit is None and not self._stop_approach_active and exit_strength == 0.)
+      if self.regen_mpc.ready(radarstate.leadOne, v_ego, radar_stamp, observation_time, eligible):
+        candidate = self.regen_mpc.refine(self, radarstate.leadOne)
+        if candidate is not None:
+          states, self.j_solution = candidate
+          self.v_solution, self.a_solution = states[:, 1], states[:, 2]
+          self.regen_active = True
 
     if self.mode == 'blended':
       if any((lead_0_obstacle - get_safe_obstacle_distance(self.x_sol[:,1], t_follow, comfort_brake, stop_distance))- self.x_sol[:,0] < 0.0):
