@@ -289,9 +289,30 @@ class TerminalStopRelease:
     settled_strong = (-2.8 < command <= -2. and speed <= .8 and self.confirm >= 1. and
                       abs(lead.vLead) < .3 and lead.aLeadK > -.8)
     if (self.confirm < .5 or not 0. <= speed <= 1.5 or abs(lead.vLead) >= .5 or
-        not 2.5 <= lead.dRel <= 4.5 or not (gentle or settled_strong)):
+        not 2. < lead.dRel <= 4.5 or not (gentle or settled_strong)):
       return command
     closing = max(speed, -lead.vRel, 0.)
+    # With the brakes already loaded, start tapering before the stopping
+    # handoff. Spend only the extra distance needed for a gentle stop,
+    # retaining 1.8 m plus measurement margin and actuator travel.
+    if (.15 < speed <= .8 and lead.dRel <= 3.2 and
+        0. <= now-stamp <= .1 and lead.radarTrackId >= 0 and .98 <= lead.modelProb <= 1. and
+        abs(lead.vLead) < .1 and abs(lead.aLeadK) < .5 and abs(lead.dPath) < .5 and
+        abs(lead.vLead-speed-lead.vRel) < .25 and -1.7 < command < -.6 and -1.7 < previous <= -.6 and
+        planned is not None and math.isfinite(planned) and last_plan is not None and
+        math.isfinite(last_plan) and last_plan <= planned <= -.5 and abs(planned-command) <= .09 and
+        acceleration is not None and math.isfinite(acceleration) and acceleration < -.65):
+      loaded = min(-previous, -acceleration, -command)
+      gentle_travel = 1.3*closing**2/(2.*.6)
+      reserve = max(1.85+.5*closing, min(2.5, lead.dRel-gentle_travel))
+      room = lead.dRel-reserve
+      needed = max(.6, 1.3*closing**2/(2.*max(.01, room)))
+      if room > 0. and loaded >= needed:
+        trim = min(.20, .6*(-acceleration-.65))
+        command = max(command, min(-needed, previous+1.5*dt, command+trim))
+    if lead.dRel < 2.5:
+      return command
+
     # In a confirmed crawl the speed PID can add brake even as the plan
     # eases. Trim only that excess. Reserve 1.8 m plus measurement margin,
     # crediting just 0.5 m/s² over the actuator delay with brakes loaded.

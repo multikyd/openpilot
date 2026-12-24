@@ -377,6 +377,27 @@ class TestTerminalStopRelease(unittest.TestCase):
   def arm(self):
     self.tick(15)
 
+  def test_loaded_brake_tapers_toward_normal_gap_first(self):
+    args = dict(planned=-1.2, acceleration=-1.3)
+    self.l.dRel = 2.7
+    self.assertEqual(self.tick(**args), -1.2)
+    self.assertAlmostEqual(self.tick(15, **args), -1.185)
+    # Allow taper even if holding exactly 2.5 m would mean braking hard.
+    self.l.dRel = 2.62
+    self.assertAlmostEqual(self.tick(**args), -1.185)
+    self.assertEqual(self.tick(planned=-1.25, acceleration=-1.3), -1.2)
+
+  def test_short_reserve_requires_loaded_brakes_and_delay_room(self):
+    args = dict(planned=-1.2, acceleration=-1.3)
+    self.l.dRel = 2.35
+    self.assertAlmostEqual(self.tick(15, **args), -1.185)
+    self.assertEqual(self.tick(planned=-1.2, acceleration=-.5), -1.2)
+    self.assertEqual(self.tick(other=lead(dRel=2., radarTrackId=60), **args), -1.2)
+    self.l.dRel = 2.2
+    self.assertEqual(self.tick(15, **args), -1.2)
+    self.l.dRel = 1.8
+    self.assertEqual(self.tick(15, **args), -1.2)
+
   def test_trim_pid_excess_only_while_plan_eases_with_room(self):
     self.l.dRel, self.l.vRel = 2.9, -.8
     args = dict(speed=.8, planned=-1., acceleration=-1.4)
