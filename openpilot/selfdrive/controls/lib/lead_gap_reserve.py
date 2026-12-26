@@ -263,6 +263,29 @@ class NormalStopGap:
     self.target_gap = 2.5
     self.cap = None
 
+  def rolling_brake(self, lead, other, speed, accel, planned, previous, dt, now):
+    # A crawling queue can stop before the stationary-lead logic arms.
+    # Spread a small part of that demand over the established approach.
+    if (not self.armed or self.confirm < 1. or self.stamp is None or
+        not lead.present or not lead.radar or lead.radarTrackId != self.identity or
+        not all(math.isfinite(x) for x in (speed, accel, planned, previous, dt, now, lead.dRel, lead.vRel,
+                                           lead.vLead, lead.modelProb, lead.aLeadK, lead.dPath)) or
+        not 0. <= now-self.stamp <= .1 or not 0. < dt <= .1 or
+        not .5 < lead.vLead < 1.5 or not -.8 <= lead.aLeadK <= .15 or lead.vRel >= -3. or
+        not .97 <= lead.modelProb <= 1. or abs(lead.dPath) > .5 or abs(lead.vLead-speed-lead.vRel) > .4 or
+        not 4. < speed < 12. or not 7. < lead.dRel < 32. or not -2.2 < planned < -1.3 or
+        not -2.2 < accel < -1. or
+        (other.present and not (other.radar and other.radarTrackId == self.identity and
+                                abs(other.dRel-lead.dRel) < .5 and abs(other.vRel-lead.vRel) < .3))):
+      return 0.
+    # Project a gradual lead stop at 0.8 m/s². Fade at the edges and
+    # never demand a step down from the last published acceleration.
+    room = lead.dRel - 2.5 + lead.vLead**2 / (2.*.8)
+    required = speed**2 / (2.*room)
+    weight = min(1., (lead.vLead-.5)/.3, (1.5-lead.vLead)/.3, (lead.dRel-7.)/3.,
+                 (32.-lead.dRel)/5., (12.-speed)/2., speed-4., (.15-lead.aLeadK)/.15)
+    return max(0., min(.18*weight, planned+required, planned+2.2, accel+2.2, planned-previous+.35*dt))
+
   def _at_stop(self, lead, speed):
     if self.gap_locked:
       return speed < .3 and abs(lead.vLead) < .2 and lead.dRel <= self.target_gap + .2

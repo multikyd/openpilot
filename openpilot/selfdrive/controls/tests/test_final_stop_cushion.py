@@ -61,6 +61,27 @@ class TestFinalStopCushion(unittest.TestCase):
     self.assertEqual(self.tick(stopping=True, previous=-.30, command=-.308, acceleration=-.3, planned=-.4), -.30)
     self.assertEqual(self.tick(20), -.308)
 
+  def test_loaded_handoff_eases_only_to_native_hold(self):
+    self.arm()
+    self.lead.dRel = 2.1
+    previous = -2.088
+    for _ in range(12):
+      result = self.tick(stopping=True, speed=.2, previous=previous, command=previous,
+                         acceleration=-1.6, planned=-1.86, hold_accel=-2.)
+      self.assertLessEqual(result, min(-2., previous+.012001))
+      previous = result
+    self.assertAlmostEqual(result, -2.)
+
+  def test_loaded_handoff_rejects_short_gap_and_stronger_plan(self):
+    for change in (dict(standstill=True), dict(acceleration=-.5), dict(planned=-2.2),
+                   dict(lead=lead(dRel=1.96)), dict(command=-2.2), dict(hold_accel=None)):
+      self.setUp()
+      self.arm()
+      args = dict(stopping=True, speed=.2, previous=-2.088, command=-2.088,
+                  acceleration=-1.6, planned=-1.86, hold_accel=-2.)
+      args.update(change)
+      self.assertEqual(self.tick(**args), args['command'])
+
   def test_only_final_moving_stopping_phase_gets_small_negative_release(self):
     self.arm()
     self.assertEqual(self.tick(),-.7)

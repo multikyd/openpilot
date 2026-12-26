@@ -433,6 +433,28 @@ class TestNormalStopGap(unittest.TestCase):
     t=0. if self.h.stamp is None else self.h.stamp+.05
     self.lead.vRel=self.lead.vLead-speed
     return self.h.update(self.lead,speed,-.5,t,t,enabled)
+  def test_rolling_queue_anticipates_stop_without_weakening_braking(self):
+    self.lead.vLead, self.lead.aLeadK = 1., 0.
+    self.lead.dRel = 21.
+    def extra(previous=-2.08, planned=-1.9, other=None, age=0.):
+      return self.h.rolling_brake(self.lead, other or self.lead, 7., -1.9, planned, previous, .05, self.h.stamp+age)
+    for i in range(25):
+      self.lead.dRel -= .3
+      self.tick(speed=7.)
+      if i < 20:
+        self.assertEqual(extra(), 0.)
+    self.assertAlmostEqual(extra(), .18)
+    self.assertAlmostEqual(extra(previous=-1.9), .0175)
+    self.assertEqual(extra(planned=-2.5), 0.)
+    self.assertEqual(extra(age=.12), 0.)
+    self.assertEqual(extra(other=SimpleNamespace(present=True, radar=True, radarTrackId=99)), 0.)
+    for key, value in (('aLeadK', .2), ('modelProb', .8), ('radarTrackId', 8), ('dRel', 28.),
+                       ('vLead', .5), ('dPath', .9), ('vRel', float('nan'))):
+      original = getattr(self.lead, key)
+      setattr(self.lead, key, value)
+      self.assertEqual(extra(), 0., key)
+      setattr(self.lead, key, original)
+
   def test_normal_approach_arms_and_requests_braking(self):
     for _ in range(20):self.lead.dRel-=.25;cap=self.tick()
     self.assertTrue(self.h.armed);self.assertLess(cap,-.5)

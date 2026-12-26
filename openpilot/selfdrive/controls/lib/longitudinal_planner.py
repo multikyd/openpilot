@@ -516,6 +516,16 @@ class LongitudinalPlanner:
     output_a_target, output_v_target_now, output_j_target = apply_lead_gap_cap(
       output_a_target, output_v_target_now, output_j_target, stop_cap,
       cs.vEgo, action_t, self.output_a_target, self.dt)
+    if (gap_ready and self.mpc.source == log.LongitudinalPlan.LongitudinalPlanSource.lead0 and not self.fcw and not force_slow_decel and
+        not (cs.steeringPressed or cs.leftBlinker or cs.rightBlinker) and abs(cs.steeringAngleDeg) < 20.):
+      extra = self.normal_stop_gap.rolling_brake(
+        sm['radarState'].leadOne, sm['radarState'].leadTwo, cs.vEgo, cs.aEgo,
+        output_a_target, self.output_a_target, self.dt, now)
+      if extra > 0.:
+        # Adjust only the added brake, preserving the existing speed reference.
+        output_a_target -= extra
+        output_v_target_now = max(0., output_v_target_now - action_t*extra)
+        output_j_target = min(output_j_target, (output_a_target-self.output_a_target)/self.dt)
     self.output_should_stop = self.output_should_stop or self.normal_stop_gap.stopping
     if (sm.valid.get('leadBrakeObservation', False) and self.CP.openpilotLongitudinalControl and
         self.mpc.mode == 'acc' and not reset_state and not self.output_should_stop and fresh and
