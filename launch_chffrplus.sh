@@ -112,6 +112,7 @@ function launch {
   # hardware specific init
   if [ -f /AGNOS ]; then
     agnos_init
+    timeout 10s bash "$DIR/scripts/xcan/load.sh" </dev/null &
   fi
 
   # Prepare optional brake perception once from bundled wheels, including prebuilt boots.
