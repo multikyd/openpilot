@@ -32,3 +32,23 @@ sha256sum peak_usb.ko out/.config
 ```
 
 Revalidate the binary and configuration hashes before replacing the module.
+
+## Recording in Cabana
+
+Only loggerd reads the external interfaces, while regular driving logs are
+enabled. It never configures a link or publishes external frames on the live
+can/sendcan services. With no adapter, no active link, or no LISTEN-ONLY flag,
+there is no external recording. Configure each channel separately only after
+confirming its bus type and bitrates. Verify with `ip -details link show type can`.
+
+| XCAN channel | Linux interface | rlog CAN source |
+| --- | --- | --- |
+| 0 | can0 | 4 |
+| 1 | can1 | 5 |
+
+Open the full rlog in Cabana and select source 4 or 5. External frames are
+not included in qlog. Standard and extended identifiers are stored as numeric
+addresses, with payloads up to 64 bytes. Frames within 1 ms may share an event
+timestamp. Recording is best effort under load. Links are checked every two
+seconds. After a disconnect the driver must be available and the device must
+be back in UP and LISTEN-ONLY mode before recording resumes.
