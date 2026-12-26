@@ -455,6 +455,61 @@ class TestNormalStopGap(unittest.TestCase):
       self.assertEqual(extra(), 0., key)
       setattr(self.lead, key, original)
 
+  def test_settling_lead_holds_only_surplus_gap_braking(self):
+    from copy import deepcopy
+    self.lead.vLead = 1.
+    self.lead.dRel = 7.85
+    for _ in range(25):
+      self.lead.dRel -= .1
+      self.tick(speed=3.)
+    self.lead.vLead, self.lead.vRel = 0., -2.8
+    self.h.cap = -1.4
+    def step(distance=5.2, accel=-1.3, planned=-1.15, other=None, age=0.):
+      h = deepcopy(self.h)
+      self.lead.dRel = distance
+      t = h.stamp + .05
+      return h.update(self.lead, 2.8, planned, t, t+age, True, other, acceleration=accel)
+    self.assertAlmostEqual(step(), -1.4)
+    self.lead.vRel = -3.
+    self.assertAlmostEqual(step(), -1.44)
+    self.lead.vRel = -2.8
+    self.assertAlmostEqual(step(distance=4.75), -1.44)
+    self.assertAlmostEqual(step(accel=-.9), -1.44)
+    self.assertAlmostEqual(step(planned=-1.6), -1.44)
+    self.assertAlmostEqual(step(age=.15), -1.44)
+    self.assertAlmostEqual(step(other=SimpleNamespace(present=True, radar=False)), -1.44)
+    self.lead.modelProb = .91
+    self.assertAlmostEqual(step(), -1.44)
+
+  def test_close_slowdown_uses_confirmed_radar_and_matching_light_only(self):
+    self.lead.vLead, self.lead.aLeadK = 3., -1.
+    self.lead.dRel = 8.2
+    for i in range(25):
+      self.lead.dRel -= .05
+      self.tick(speed=4.)
+    now = self.h.stamp
+    light = SimpleNamespace(braking=True, radarTrackId=7, frameMonoTime=round(now*1e9), distance=6.95)
+    def extra(obs=None, previous=-.8, planned=-.6, age=0.):
+      return self.h.rolling_brake(self.lead, self.lead, 4., -.5, planned, previous, .05, now+age, observation=obs)
+    self.assertAlmostEqual(extra(), .12)
+    self.assertAlmostEqual(extra(light), .15)
+    self.assertAlmostEqual(extra(light, previous=-.6), .0325)
+    self.assertEqual(extra(light, planned=-1.7), 0.)
+    self.assertEqual(extra(light, planned=.1), 0.)
+    self.assertEqual(extra(light, age=.2), 0.)
+    for field, value in (('radarTrackId', 8), ('frameMonoTime', 0), ('braking', False), ('distance', 10.)):
+      observation = SimpleNamespace(**{**vars(light), field: value})
+      self.assertAlmostEqual(extra(observation), .12)
+    for field, value in (('present', False), ('radar', False), ('vRel', 0.), ('aLeadK', 0.),
+                         ('aLeadK', -.5), ('dRel', 10.), ('modelProb', .7), ('dPath', .75),
+                         ('dRel', 3.), ('vLead', float('nan'))):
+      original = getattr(self.lead, field)
+      setattr(self.lead, field, value)
+      self.assertEqual(extra(light), 0., field)
+      setattr(self.lead, field, original)
+    self.h.reset()
+    self.assertEqual(extra(light), 0.)
+
   def test_normal_approach_arms_and_requests_braking(self):
     for _ in range(20):self.lead.dRel-=.25;cap=self.tick()
     self.assertTrue(self.h.armed);self.assertLess(cap,-.5)

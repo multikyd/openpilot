@@ -520,7 +520,9 @@ class LongitudinalPlanner:
         not (cs.steeringPressed or cs.leftBlinker or cs.rightBlinker) and abs(cs.steeringAngleDeg) < 20.):
       extra = self.normal_stop_gap.rolling_brake(
         sm['radarState'].leadOne, sm['radarState'].leadTwo, cs.vEgo, cs.aEgo,
-        output_a_target, self.output_a_target, self.dt, now)
+        output_a_target, self.output_a_target, self.dt, now,
+        observation=(sm['leadBrakeObservation'] if sm.valid.get('leadBrakeObservation', False) and
+                     sm.all_checks(['carControl']) and sm['carControl'].longActive else None))
       if extra > 0.:
         # Adjust only the added brake, preserving the existing speed reference.
         output_a_target -= extra
