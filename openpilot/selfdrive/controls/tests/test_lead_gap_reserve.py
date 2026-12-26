@@ -433,6 +433,28 @@ class TestNormalStopGap(unittest.TestCase):
     t=0. if self.h.stamp is None else self.h.stamp+.05
     self.lead.vRel=self.lead.vLead-speed
     return self.h.update(self.lead,speed,-.5,t,t,enabled)
+  def test_rolling_queue_anticipates_stop_without_weakening_braking(self):
+    self.lead.vLead, self.lead.aLeadK = 1., 0.
+    self.lead.dRel = 21.
+    def extra(previous=-2.08, planned=-1.9, other=None, age=0.):
+      return self.h.rolling_brake(self.lead, other or self.lead, 7., -1.9, planned, previous, .05, self.h.stamp+age)
+    for i in range(25):
+      self.lead.dRel -= .3
+      self.tick(speed=7.)
+      if i < 20:
+        self.assertEqual(extra(), 0.)
+    self.assertAlmostEqual(extra(), .18)
+    self.assertAlmostEqual(extra(previous=-1.9), .0175)
+    self.assertEqual(extra(planned=-2.5), 0.)
+    self.assertEqual(extra(age=.12), 0.)
+    self.assertEqual(extra(other=SimpleNamespace(present=True, radar=True, radarTrackId=99)), 0.)
+    for key, value in (('aLeadK', .2), ('modelProb', .8), ('radarTrackId', 8), ('dRel', 28.),
+                       ('vLead', .5), ('dPath', .9), ('vRel', float('nan'))):
+      original = getattr(self.lead, key)
+      setattr(self.lead, key, value)
+      self.assertEqual(extra(), 0., key)
+      setattr(self.lead, key, original)
+
   def test_normal_approach_arms_and_requests_braking(self):
     for _ in range(20):self.lead.dRel-=.25;cap=self.tick()
     self.assertTrue(self.h.armed);self.assertLess(cap,-.5)
@@ -525,6 +547,48 @@ class TestNormalStopGap(unittest.TestCase):
       self.lead.dRel -= .16
       self.tick(speed=3.2)
     self.assertTrue(self.h.gap_locked)
+
+  def test_late_queue_unwinds_only_extra_brake_with_confirmed_room(self):
+    # A rolling lead settles after the normal gap-lock window has passed.
+    self.lead.vLead = .9
+    for _ in range(24):
+      self.lead.dRel -= .25
+      self.tick()
+    self.assertTrue(self.h.armed)
+    self.lead.dRel, self.lead.vLead, self.lead.aLeadK = 2.55, -.07, -.77
+    self.lead.vRel = -1.24
+    self.h.distance, self.h.relative, self.h.cap = 2.612, -1.24, -1.886
+    stamp = self.h.stamp + .05
+    cap = self.h.update(self.lead, 1.024, -.985, stamp, stamp, True, acceleration=-1.78)
+    self.assertGreater(cap, -1.886+.075)
+    self.assertLessEqual(cap, -1.886+.090001)
+    self.assertEqual(self.h.update(self.lead, 1.024, -.985, stamp, stamp, True, acceleration=-1.78), cap)
+    self.assertFalse(self.h.stopping)
+
+  def test_late_queue_rejects_uncertain_or_insufficient_room(self):
+    for case in ('closing', 'weak', 'braking', 'other', 'stale', 'no_accel', 'strong_plan'):
+      with self.subTest(case=case):
+        self.setUp()
+        self.lead.dRel, self.lead.vLead, self.lead.aLeadK = 2.55, -.07, -.77
+        self.lead.vRel = -1.24
+        self.h.identity, self.h.confirm, self.h.stamp = 7, 1.5, 10.
+        self.h.armed = True
+        self.h.distance, self.h.relative, self.h.cap = 2.612, -1.24, -1.886
+        if case == 'closing':
+          self.lead.dRel = 2.35
+        if case == 'weak':
+          self.lead.modelProb = .94
+        if case == 'braking':
+          self.lead.aLeadK = -1.2
+        other = SimpleNamespace(present=True, radar=True, radarTrackId=8) if case == 'other' else None
+        cap = self.h.update(self.lead, 1.024, -2. if case == 'strong_plan' else -.985,
+                            10.05, 10.18 if case == 'stale' else 10.05, True, other,
+                            acceleration=None if case == 'no_accel' else -1.78)
+        if case == 'strong_plan':
+          self.assertAlmostEqual(cap, -1.886+.075)  # original short-gap release
+          self.assertEqual(apply_lead_gap_cap(-2., 1., 0., cap, 1.024, .2, -1.886, .05)[0], -2.)
+        else:
+          self.assertLessEqual(cap, -1.886+.040001)
 
   def test_loaded_queue_tapers_only_extra_braking(self):
     self.arm_stationary_approach()

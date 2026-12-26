@@ -11,6 +11,24 @@ def vehicle():
            gasPressed=False, doorOpen=False, seatbeltUnlatched=False, leftBlinker=False,rightBlinker=False)
 def control(): return NS(enabled=False,latActive=False,longActive=False)
 
+class SpasPollClockTest(unittest.TestCase):
+  def test_late_tick_does_not_permanently_shift_phase(self):
+    clock = m.SpasPollClock()
+    ticks = [0, 10, 23, 30, 41, 50, 60, 70, 80]
+    self.assertEqual([t for t in ticks if clock.poll(t * 1_000_000)], [0, 23, 41, 60, 80])
+
+  def test_no_catchup_after_stall_or_clock_reset(self):
+    clock = m.SpasPollClock()
+    ticks = [0, 20, 118, 118, 120, 130, 138, 0, 1, 17, 20]
+    self.assertEqual([t for t in ticks if clock.poll(t * 1_000_000)], [0, 20, 118, 138, 0, 20])
+
+  def test_minimum_spacing_and_no_rate_drift(self):
+    clock = m.SpasPollClock()
+    ticks = [t for t in range(1001) if clock.poll(t * 1_000_000)]
+    self.assertEqual(len(ticks), 51)
+    self.assertTrue(all(b - a >= 18 for a, b in zip(ticks, ticks[1:])))
+
+
 class SenderTest(unittest.TestCase):
  def setUp(self):
   self.tmp=tempfile.TemporaryDirectory()

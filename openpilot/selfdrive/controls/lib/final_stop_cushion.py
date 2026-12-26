@@ -16,7 +16,7 @@ class FinalStopCushion:
     self.stop_started = None
 
   def update(self, lead, other, speed, standstill, command, previous, stamp, now,
-             enabled, stopping, dt, *, acceleration=None, planned=None):
+             enabled, stopping, dt, *, acceleration=None, planned=None, hold_accel=None):
     values = (speed, command, previous, stamp, now, dt, lead.dRel, lead.vRel,
               lead.vLead, lead.modelProb, lead.dPath, lead.aLeadK)
     if (not enabled or not all(math.isfinite(v) for v in values) or
@@ -80,6 +80,19 @@ class FinalStopCushion:
       floor = -max(.6, 1.3*required)
       if acceleration <= floor and previous <= floor and required <= .9:
         return max(command, min(floor, previous+1.5*dt, command+.1))
+    # A heavy PID brake can be latched below the native hold command.
+    # Only unwind its excess while moving and the plan is already easing.
+    if (stopping and not standstill and not self.finished and not self.faded and self.confirm >= .5 and
+        now-stamp <= .1 and .08 < speed <= .3 and lead.modelProb >= .98 and abs(lead.dPath) < .5 and
+        abs(lead.vLead) < .2 and abs(lead.aLeadK) < .5 and abs(lead.vLead-speed-lead.vRel) < .3 and
+        hold_accel is not None and -2.5 <= hold_accel <= -1.8 and
+        -2.6 < previous == command < hold_accel and planned is not None and hold_accel <= planned < 0. and
+        acceleration is not None and math.isfinite(acceleration) and acceleration <= -1.):
+      closing = max(speed, -lead.vRel)
+      room = lead.dRel-1.85-.5*closing
+      if room > 0. and 1.3*closing**2 <= 2.*room*min(-hold_accel, -acceleration):
+        self.used = True
+        return min(hold_accel, previous+1.2*dt)
     # Avoid rebuilding brake just because PID handed off to stopping.
     # Only limit the buildup while measured braking is sufficient. Never
     # unwind an existing command or extend this treatment into standstill.
