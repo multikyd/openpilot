@@ -1,4 +1,5 @@
 """Shape bump braking and compensate for the remaining approach distance."""
+from collections import deque
 import math
 
 
@@ -12,9 +13,51 @@ class BumpBrakeEntry:
     self.seen = self.running = self.done = self.blocked = False
     self.output = 0.
     self.last_time = self.last_distance = None
+    self.requests = deque()
+    self.trim = 0.
+    self.releasing = False
+    self.shortfall = 0.
+    self.crossing_speed = None
+
+  def _feedback(self, now, dt, delay, previous, measured):
+    # Match measured acceleration to the request before actuator lag. Comparing
+    # with the current request would mistake brake ramp-up for a downhill.
+    if self.last_time is not None:
+      self.requests.append((self.last_time, previous))
+    while len(self.requests) > 1 and self.requests[1][0] <= now - delay:
+      self.requests.popleft()
+    if not self.requests or not 0. <= now - delay - self.requests[0][0] <= .15:
+      self.shortfall = 0.
+      return
+    reference = self.requests[0][1]
+    error = measured - reference if reference <= 0. else 0.
+    self.shortfall += dt / (.35 + dt) * (max(-.5, min(.5, error)) - self.shortfall)
+
+  def _crossing(self, now, distance, speed, desired, measured, delay, pitch):
+    # Predict the crossing with the base request only, including changes in
+    # braking already queued during actuator lag. aEgo includes gravity.
+    pending = 0.
+    eta = distance / max(speed, 1.)
+    horizon = min(delay, eta)
+    start = now - delay
+    for i, (stamp, request) in enumerate(self.requests):
+      end = self.requests[i+1][0] if i+1 < len(self.requests) else now
+      span = max(0., min(end, start + horizon) - max(start, stamp))
+      pending += span * (request - self.requests[0][1])
+    v = max(0., speed + measured * horizon + max(-.5, min(.5, pending)))
+    remaining = max(0., distance - .5 * (speed + v) * horizon)
+    # Persist more of a measured error when pitch corroborates its sign.
+    # Never add a gravity term on top of the measured shortfall.
+    confidence = .5
+    if pitch is not None and math.isfinite(pitch) and abs(pitch) <= .2:
+      alignment = -math.sin(pitch) * self.shortfall
+      confidence += max(-.5, min(.5, alignment / .024))
+    expected = desired + confidence * self.shortfall
+    return math.sqrt(max(0., v*v + 2.*expected*remaining)), eta
 
   def update(self, now, distance, target, speed, desired, previous, measured, *, active, enabled,
-             max_decel=2., response_delay=0., brake_only=False):
+             max_decel=2., response_delay=0., brake_only=False, pitch=None):
+    self.crossing_speed = None
     if not active:
       self.reset()
       return desired
@@ -28,6 +71,9 @@ class BumpBrakeEntry:
       dt = .05
     if not .001 <= dt <= .25:
       self.done = self.blocked = True
+    prior_trim, self.trim = self.trim, 0.
+    if enabled and not self.blocked and 0. < response_delay <= 1.:
+      self._feedback(now, dt, response_delay, previous, measured)
     self.last_time, self.last_distance = now, distance
     if not self.seen:
       self.seen = True
@@ -65,10 +111,32 @@ class BumpBrakeEntry:
         weight = max(proximity, urgency)
         if weight > 0.:
           self.done = True
-          # Bound only the extra braking, leaving a stronger planner request intact.
-          requested = desired + weight * (required - desired)
-          extra = max(requested, -min(2., max_decel), previous - self.JERK * dt)
-          return min(desired, extra)
+          # Keep the original onset gate. Only trim predicted overspeed.
+          self.crossing_speed, available = self._crossing(now, distance, speed, desired, measured, response_delay, pitch)
+          excess = self.crossing_speed - target
+          if excess <= 0.:
+            return desired
+          # Fade only the supplement over the last part of the usable
+          # approach. The base planner and any stronger brake request win.
+          release_time = min(.45, max(.15, response_delay))
+          # Start releasing before the actuator delay if only a small error remains.
+          headroom = max(0., 1. - excess / .5)
+          lead = response_delay * headroom
+          fraction = max(0., min(1., (available - lead) / release_time))
+          fade = fraction * fraction * (3. - 2. * fraction)
+          limit = min(2., max_decel)
+          correction = min(max(0., desired + limit), weight * (desired - required), excess / .2,
+                           (speed - target - .3) / .2)
+          if available <= release_time + lead:
+            self.releasing = True
+          if self.releasing:
+            # Scale down the previous supplement, never a lead's braking.
+            prior = min(1., (max(0., available - lead) + dt) / release_time)
+            prior_fade = prior * prior * (3. - 2. * prior)
+            correction = min(correction, prior_trim * fade / prior_fade, max(0., desired - previous))
+          applied = min(desired, max(desired - correction, -limit, previous - self.JERK * dt))
+          self.trim = desired - applied
+          return applied
     if self.done:
       return desired
     if not self.running:

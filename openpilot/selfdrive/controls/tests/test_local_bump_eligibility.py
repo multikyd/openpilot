@@ -38,13 +38,21 @@ class TestLocalBumpEligibility(unittest.TestCase):
     m=self.make();before=m.export();m.tick(100.,30.)
     self.assertEqual(m.export(),before)
 
-  def test_live_smooth_bump_progresses_to_45_and_keeps_learned_target(self):
+  def test_live_smooth_bump_progresses_to_40_and_keeps_learned_target(self):
     m=self.make();r=m.records[0]
     for i in range(9):
       m.finish_pass(r,1.,0,100,r['target'],False,True,200.+i*100.,front=dict(sharp=False, smooth=True))
       applied=m.tick(100.,30.,nav_distance=40.)
       self.assertEqual(applied['target'],r['target'])
-      self.assertEqual(r['target'],min(45,30+5*((i+1)//2)))
+      self.assertEqual(r['target'],min(40,30+5*((i+1)//2)))
+
+  def test_lower_road_limit_caps_recalled_target_without_erasing_it(self):
+    m = self.make(passes=4)
+    m.records[0]['target'] = 40
+    for limit in (30, 35, 50):
+      applied = m.tick(100., 30., nav_distance=40., road_limit=limit)
+      self.assertEqual(applied['target'], min(40, limit))
+      self.assertEqual(m.records[0]['target'], 40)
 
   def test_manual_cap_and_rough_pass_still_reduce_target(self):
     m=self.make(cap=20);r=m.records[0];r['target']=20
@@ -58,10 +66,10 @@ class TestLocalBumpEligibility(unittest.TestCase):
     for i in range(6):m.finish_pass(r,0.,0,5,30.,False,True,200.+i*100.)
     self.assertEqual(r['target'],30)
 
-  def test_legacy_target_above_45_is_bounded(self):
+  def test_legacy_target_above_40_is_bounded(self):
     m=self.make();m.records[0]['target']=50.
     restored=BumpMemory(m.export())
-    self.assertEqual(restored.records[0]['target'],45.)
+    self.assertEqual(restored.records[0]['target'],40.)
 
 
 class TestBumpTargetRange(unittest.TestCase):
@@ -102,7 +110,7 @@ class TestBumpTargetRange(unittest.TestCase):
     self.assertEqual((restored['target'], restored['manual_cap']), (15, 15))
 
   def test_smooth_passes_respect_configured_increase_and_absolute_limit(self):
-    for increase, expected in ((0, 30), (10, 40), (15, 45)):
+    for increase, expected in ((0, 30), (10, 40), (15, 40)):
       m = BumpMemory()
       m.raise_limit = increase
       r = m._record(37., 127., 0., True)

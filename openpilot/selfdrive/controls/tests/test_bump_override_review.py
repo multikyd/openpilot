@@ -33,6 +33,12 @@ class TestBumpOverrideReview(unittest.TestCase):
     self.assertIn('적용', self.memory.notice)
     self.assertEqual(self.memory.override_events[-1]['passes'], 2)
 
+  def test_repeated_faster_passes_are_capped_at_40(self):
+    self.passage(1000., speed=45., road_limit=50.)
+    self.assertEqual(self.record['target'], 30)
+    self.passage(1400., speed=45., road_limit=50.)
+    self.assertEqual(self.record['target'], 40)
+
   def test_repeated_40_passes_propose_40(self):
     for stamp in (1000., 1400.):
       self.passage(stamp, speed=40.)

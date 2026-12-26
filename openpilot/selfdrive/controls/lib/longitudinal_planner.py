@@ -662,9 +662,16 @@ class LongitudinalPlanner:
     # Navigation can arrive after the latest sensor stamp but before planning.
     # Check freshness at consumption, project distance only to the sensor time.
     nav_time = sm.logMonoTime['kisaNavigation'] * 1e-9
-    observation_age = time.monotonic() - nav_time
+    wall_time = time.monotonic()
+    observation_age = wall_time - nav_time
     if 0. <= observation_age <= .3:
       distance -= cs.vEgo * max(0., now - nav_time)
+    # Calibrated vehicle pitch is a proxy for grade. Ignore missing or stale poses.
+    pitch = None
+    if bump_active and 0. <= wall_time - sm.logMonoTime.get('carControl', 0)*1e-9 < .2:
+      orientation = sm['carControl'].orientationNED
+      if len(orientation) == 3:
+        pitch = float(orientation[1])
     output_a_target = self.bump_brake_entry.update(
       now, distance, target,
       cs.vEgo, output_a_target, self.output_a_target, cs.aEgo,
@@ -676,7 +683,7 @@ class LongitudinalPlanner:
                sm.all_checks(['carState', 'radarState', 'modelV2', 'kisaNavigation', 'carControl']) and
                sm['carControl'].longActive and 0. <= observation_age <= .3 and
                nav.bumpControlTarget <= nav.bumpSpeedCap),
-      brake_only=following or lead_present, max_decel=-braking_limit,
+      brake_only=following or lead_present, max_decel=-braking_limit, pitch=pitch,
       response_delay=max(.15, min(max(action_t, self.CP.longitudinalActuatorDelay), 1.)))
     output_j_target = self.j_desired_trajectory[0]
     if output_a_target > before_bump_entry+1e-6:
@@ -691,7 +698,8 @@ class LongitudinalPlanner:
     if bump_entry_limited != self._bump_entry_limited:
       cloudlog.event('bump_brake_entry', active=bump_entry_limited, distance=float(distance),
                      speed=float(cs.vEgo), requested_accel=float(before_bump_entry),
-                     applied_accel=float(output_a_target))
+                     applied_accel=float(output_a_target), measured_accel=float(cs.aEgo),
+                     shortfall=float(self.bump_brake_entry.shortfall), predicted_crossing_mps=self.bump_brake_entry.crossing_speed)
       self._bump_entry_limited = bump_entry_limited
     return output_a_target, output_v_target_now, output_j_target
 
