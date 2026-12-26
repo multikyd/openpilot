@@ -391,6 +391,27 @@ class NormalStopGap:
       if spare > 0. and min(-acceleration, -self.cap) >= required:
         target = max(target, min(-.6, -required, planned))
         taper = True
+    # A rolling lead may settle too late to lock a normal gap. Its extra
+    # brake can keep building even while the underlying plan is easing.
+    late_release = 0.
+    if (not self.gap_locked and self.cap is not None and -2.5 <= self.cap <= -1.3 and
+        self.cap + .3 < planned < 0. and self.confirm >= 1. and .25 < speed <= 1.2 and
+        2.2 <= lead.dRel <= 3. and now-stamp <= .1 and .98 <= lead.modelProb <= 1. and
+        abs(lead.dPath) < .5 and abs(lead.vLead) < .15 and abs(getattr(lead, 'aLeadK', math.inf)) < .8 and
+        abs(lead.vLead-speed-lead.vRel) < .3 and
+        acceleration is not None and math.isfinite(acceleration) and acceleration <= -1.4 and
+        (other is None or not other.present or (other.radar and other.radarTrackId == self.identity and
+         abs(other.dRel-lead.dRel) < .3 and abs(other.vRel-lead.vRel) < .3))):
+      closing = max(speed, -lead.vRel)
+      # Credit only braking already measured and commanded. Keep 1.8 m
+      # plus sensor margin after half a second of actuator travel.
+      decel = min(1.1, .8*min(-acceleration, -self.cap))
+      delay = min(.5, closing/decel)
+      spare = lead.dRel - 1.85 - closing*delay + .5*decel*delay**2
+      required = 1.3*(closing-decel*delay)**2/(2.*max(.01, spare))
+      if spare > 0. and min(-acceleration, -self.cap) >= required and target <= -required:
+        target = max(target, min(planned, -required, -decel))
+        late_release = 1.5 + min(.3, max(0., -acceleration-1.4), max(0., -self.cap-required))
     if self._at_stop(lead, speed):
       target=min(target,-.5)
       self.stopping=True
@@ -409,6 +430,7 @@ class NormalStopGap:
     # Hand back unnecessary extra braking smoothly once the shorter target
     # fits the original plan; never weaken the original MPC command itself.
     release_rate = 1.5 if taper or (self.target_gap < 2.5 and target >= planned) else .8
+    release_rate = max(release_rate, late_release)
     # Recover lost braking time on a confirmed queue while there is still
     # room to ramp in. Keep the normal release and the existing brake ceiling.
     build_rate = 1.25 if queue_ready and self.gap_locked else .8
