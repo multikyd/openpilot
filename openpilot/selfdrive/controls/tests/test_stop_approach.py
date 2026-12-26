@@ -377,6 +377,32 @@ class TestTerminalStopRelease(unittest.TestCase):
   def arm(self):
     self.tick(15)
 
+  def test_phase_in_positive_pid_after_gap_brake(self):
+    self.l.dRel, self.l.vRel, self.l.vLead = 4.2, -2.2, -.16
+    args = dict(speed=2., command=-1.08, acceleration=-1.7)
+    self.tick(24, planned=-1.24, **args)
+    previous = -1.32
+    for i in range(8):
+      value = self.tick(previous=previous, planned=-1.19, **args)
+      self.assertGreaterEqual(value, -1.19)
+      self.assertLessEqual(value, max(-1.19, previous+.020001))
+      previous = value
+    self.assertAlmostEqual(previous, -1.08)
+    self.assertEqual(self.tick(previous=-1.2, planned=-1.3, **args), -1.08)
+
+  def test_crawl_taper_with_positive_pid_needs_confirmed_room(self):
+    self.l.dRel, self.l.vRel = 3.1, -.9
+    args = dict(speed=.9, command=-.75, previous=-.75, acceleration=-1.25, planned=-.95)
+    self.assertEqual(self.tick(**args), -.75)
+    self.assertAlmostEqual(self.tick(24, **args), -.735)
+    for change in (dict(acceleration=-.8), dict(planned=-1.1), dict(enabled=False)):
+      self.assertEqual(self.tick(**dict(args, **change)), -.75)
+    self.l.dRel = 2.55
+    self.assertEqual(self.tick(25, **args), -.75)
+    self.l.dRel = 3.1
+    self.l.aLeadK = -.6
+    self.assertEqual(self.tick(25, **args), -.75)
+
   def test_loaded_brake_tapers_toward_normal_gap_first(self):
     args = dict(planned=-1.2, acceleration=-1.3)
     self.l.dRel = 2.7

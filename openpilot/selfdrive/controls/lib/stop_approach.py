@@ -285,6 +285,17 @@ class TerminalStopRelease:
     # deceleration. Relax it only in the final crawl after longer confirmation;
     # the same stopping-room calculation below still has to pass.
     last_plan, self.last_plan = self.last_plan, planned
+    # On handback from the stop-gap cap the velocity target can jump
+    # above ego speed in one frame. Phase in only the positive PID term,
+    # never adding more braking than feedforward or delaying a stronger plan.
+    if (self.confirm >= 1. and 1.5 <= speed <= 2.5 and 3.5 <= lead.dRel <= 5. and
+        now-stamp <= .1 and .98 <= lead.modelProb <= 1. and abs(lead.vLead) < .25 and
+        abs(lead.aLeadK) < .5 and abs(lead.dPath) < .5 and abs(lead.vLead-speed-lead.vRel) < .3 and
+        acceleration is not None and math.isfinite(acceleration) and acceleration < -1.4 and
+        planned is not None and last_plan is not None and math.isfinite(last_plan) and
+        -1.6 <= last_plan <= planned <= -1. and 0. < command-planned <= .2 and
+        previous < command):
+      return min(command, max(planned, previous+2.*dt))
     gentle = -2. < command < -.5
     settled_strong = (-2.8 < command <= -2. and speed <= .8 and self.confirm >= 1. and
                       abs(lead.vLead) < .3 and lead.aLeadK > -.8)
@@ -292,6 +303,23 @@ class TerminalStopRelease:
         not 2. < lead.dRel <= 4.5 or not (gentle or settled_strong)):
       return command
     closing = max(speed, -lead.vRel, 0.)
+    # The speed loop may already be easing a loaded brake, leaving the
+    # command above feedforward. Keep the taper continuous in that case.
+    if (self.confirm >= 1. and .35 < speed <= 1.2 and 2.5 <= lead.dRel <= 3.5 and
+        now-stamp <= .1 and .98 <= lead.modelProb <= 1. and abs(lead.dPath) < .5 and
+        abs(lead.vLead) < .1 and abs(lead.aLeadK) < .2 and abs(lead.vLead-speed-lead.vRel) < .25 and
+        planned is not None and last_plan is not None and math.isfinite(last_plan) and
+        last_plan <= planned <= -.5 and .09 < command-planned <= .25 and
+        -.95 <= command < -.5 and -.95 <= previous <= -.5 and
+        acceleration is not None and math.isfinite(acceleration) and acceleration <= -1.):
+      # Credit just 0.5 m/s² for the actuator delay. Retain 1.8 m plus
+      # sensor margin and 130% of the remaining stopping requirement.
+      delay, decel = .5, .5
+      spare = lead.dRel - 1.85 - (delay*closing - .5*decel*delay**2)
+      needed = 1.3*(closing-decel*delay)**2/(2.*max(.01, spare))
+      if spare > 0. and needed <= min(-previous, -command):
+        trim = min(.10, .5*(-acceleration-1.), command-planned-.09, -.5*(command+.5))
+        return max(command, min(-max(.5, needed), previous+1.5*dt, command+trim))
     # With the brakes already loaded, start tapering before the stopping
     # handoff. Spend only the extra distance needed for a gentle stop,
     # retaining 1.8 m plus measurement margin and actuator travel.

@@ -92,6 +92,7 @@ class LanePlanner:
     self.lane_confidence_misses = 0
     self.d_prob_count = 0
     self.lane_path_weight = 0.0
+    self.right_tap_remaining = self.right_clear_time = 0.
     self.second = 0.0
 
     self.camera_offset = CAMERA_OFFSET
@@ -564,7 +565,28 @@ class LanePlanner:
       self._road_bias_filter.update(np.interp(self.d_prob, (0, .3), (0, shift)))
     self.d_prob *= np.interp(speed * 3.6, (5., 10.), (0.0, 1.0))
 
+  def _manual_right_change(self, cs):
+    # A brief stalk tap may end while BSD still blocks the request. Yield
+    # some lane centering only to a driver already steering, never to a lamp.
+    if not (self.lane_position_ready and self.narrow_right_ready and self.lanefull_mode and
+            self.lane_change_multiplier > .5 and getattr(cs, 'blinkerStalkSupported', False) and
+            cs.blinkerStalkValid and cs.canValid and not (cs.leftBlinker or cs.leftBlinkerStalk) and
+            cs.vEgo >= 30./3.6 and (cs.rightBlinker or cs.rightBlinkerStalk)):
+      self.right_tap_remaining = self.right_clear_time = 0.
+      return False
+    if cs.rightBlinkerStalk and cs.rightBlindspot:
+      self.right_tap_remaining = 2.
+    else:
+      self.right_tap_remaining = max(0., self.right_tap_remaining-DT_MDL)
+    self.right_clear_time = 0. if cs.rightBlindspot else min(1., self.right_clear_time+DT_MDL)
+    if cs.steeringPressed and cs.steeringTorque > 0.:
+      self.right_tap_remaining = 0.
+    return (self.right_tap_remaining > 0. and self.right_clear_time >= .5 and
+            not cs.rightBlinkerStalk and cs.rightBlinker and cs.steeringPressed and cs.steeringTorque < 0. and
+            10 <= cs.rightLaneLine < 20 and self.lane_width_right > 2.5 and self.r_prob >= .75)
+
   def _blend_lane_reference(self, CS, path_t, path_x, lateral, centerline):
+    manual_right = self._manual_right_change(CS)
     # KYD: blend the lane path only after confirmation and retain a bounded release from it.
     original_model_y = lateral.copy()
     laneline_active = False
@@ -588,6 +610,13 @@ class LanePlanner:
         # After the existing confirmation, acquire the lane path over 0.5 s.
         # Loss of confidence or leaving lane mode still releases it immediately.
         next_lane_weight = min(self.d_prob, self.lane_path_weight + DT_MDL / 0.5)
+        if manual_right:
+          # Only reduce an opposing correction. Keep the normal acquisition
+          # ramp for recovery and the existing boundary guards downstream.
+          delta = np.interp(10., path_x, lateral-aligned_center)
+          if 0. < delta < .6:
+            limit = max(.5, 1. - .15/delta)
+            next_lane_weight = min(next_lane_weight, max(limit, self.lane_path_weight-.1))
         lateral[:] = next_lane_weight * aligned_center + (1.0 - next_lane_weight) * lateral
     release_allowed = (self.lane_position_ready and self.narrow_right_ready and
                        self.lane_change_multiplier>.5 and not CS.leftBlinker and
