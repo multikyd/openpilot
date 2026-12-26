@@ -109,6 +109,102 @@ class TestBumpBrakeEntry(unittest.TestCase):
     self.assertGreaterEqual(near, far-self.h.JERK*.05-1e-9)
     self.assertEqual(self.tick(100.15, distance=9., **dict(common, speed=30./3.6)), -.15)
 
+  def test_no_grade_advance_before_original_gate(self):
+    def onset(speed, pitch, measured):
+      h = BumpBrakeEntry()
+      for i in range(100):
+        distance = 60. - i*.05*speed/3.6
+        a = h.update(100.+i*.05, distance, 30./3.6, speed/3.6, -.4, -.4, measured,
+                     active=True, enabled=True, response_delay=.5, pitch=pitch)
+        if a < -.40001:
+          return distance
+      self.fail("no braking correction")
+
+    self.assertGreater(onset(40, -.05, -.1), onset(35, -.05, -.1))
+    for pitch in (-.05, 0., .05, float('nan'), float('inf'), .4):
+      self.assertEqual(onset(38, pitch, -.1), onset(38, None, -.1))
+    self.assertAlmostEqual(onset(38, -.05, -.1), 60. - 52*.05*38/3.6)
+
+  def test_no_extra_braking_if_base_request_reaches_target(self):
+    # The four-metre reserve would call for extra braking, but the predicted
+    # crossing is already below the target.
+    self.assertEqual(self.tick(distance=18., speed=10., desired=-.9, previous=-.9,
+                               measured=-.9, response_delay=.5), -.9)
+    self.assertLess(self.h.crossing_speed, 30./3.6)
+
+  def test_final_taper_only_releases_supplement(self):
+    previous = self.tick(99.95, distance=5., speed=10., desired=-.5, previous=-1.425, measured=-.5, response_delay=.5)
+    values = []
+    for i in range(10):
+      a = self.tick(100.+i*.05, distance=4.5-.5*i, speed=10., desired=-.5,
+                    previous=previous, measured=-.5, response_delay=.5)
+      self.assertGreaterEqual(a, previous-1e-9)
+      self.assertLessEqual(a, -.5)
+      previous = a
+      values.append(a)
+    self.assertGreater(len(set(values)), 4)
+    self.assertEqual(values[-1], -.5)
+
+  def test_small_error_releases_before_actuator_delay_and_does_not_rearm(self):
+    args = dict(speed=9., desired=-.3, measured=-.9, response_delay=.5)
+    prev = self.tick(100., distance=8., previous=-.6, **args)
+    self.assertLess(prev, -.3)
+    a = self.tick(100.05, distance=5.4, previous=prev, **args)
+    self.assertTrue(self.h.releasing)
+    self.assertGreater(a, prev)
+    self.assertLessEqual(a, -.3)
+    # A position jump within the same approach must not rebuild the trim.
+    b = self.tick(100.1, distance=9., previous=a, **dict(args, measured=0.))
+    self.assertGreaterEqual(b, a)
+
+  def test_no_new_trim_during_final_release(self):
+    self.assertEqual(self.tick(distance=2., speed=11., desired=-.4, previous=-.4,
+                               measured=-.4, response_delay=.5), -.4)
+    self.assertEqual(self.tick(100.05, distance=1.5, speed=11., desired=-2.6, previous=-.4,
+                               measured=-.4, response_delay=.5), -2.6)
+
+  def test_delayed_response_is_not_a_persistent_deficit(self):
+    for i in range(35):
+      self.tick(100.+i*.05, desired=-.8, previous=-.8 if i > 10 else 0.,
+                measured=-.8 if i >= 20 else 0., response_delay=.5, pitch=-.05)
+      self.assertEqual(self.h.shortfall, 0.)
+
+  def test_shortfall_resets_and_respects_braking_limits(self):
+    for i in range(40):
+      self.tick(100.+i*.05, distance=50., speed=11., previous=-.5, measured=-.1,
+                desired=-.5, pitch=-.05, response_delay=.5)
+    self.assertGreater(self.h.shortfall, .3)
+    self.assertLessEqual(self.h.shortfall, .5)
+    args = dict(distance=15., speed=11., previous=-.5, measured=-.1, desired=-.5,
+                pitch=-.05, response_delay=.5, max_decel=.55)
+    self.assertAlmostEqual(self.tick(102., **args), -.55)
+    self.assertEqual(self.tick(102.05, **dict(args, desired=-2.5)), -2.5)
+    self.assertEqual(self.tick(102.10, enabled=False, **args), -.5)
+    self.assertEqual(self.tick(102.15, **args), -.5)
+    self.tick(102.20, active=False, **args)
+    self.assertEqual(self.h.shortfall, 0.)
+    self.assertFalse(self.h.requests)
+
+  def test_downhill_with_lag_and_existing_brake_request(self):
+    v, distance = 37.26/3.6, 30.
+    queue = [-.5]*10
+    previous = -.5
+    for i in range(120):
+      measured = queue.pop(0) + .3
+      desired = -.5 if v > 30./3.6 else 0.
+      a = self.tick(100.+i*.05, distance=distance, speed=v, previous=previous, measured=measured,
+                    desired=desired, pitch=-.04, response_delay=.5, brake_only=True)
+      self.assertLessEqual(a, desired)
+      self.assertGreaterEqual(a, -2.)
+      previous = a
+      queue.append(a)
+      distance -= v*.05 + .5*measured*.05**2
+      v += measured*.05
+      if distance <= 0.:
+        break
+    self.assertLessEqual(distance, 0.)
+    self.assertAlmostEqual(v*3.6, 30., delta=.5)
+
   def test_extra_braking_respects_planner_floor_and_disengagement(self):
     common = dict(distance=20., speed=50./3.6, desired=-.5, previous=-.8,
                   measured=-.5, response_delay=.5, max_decel=.8)

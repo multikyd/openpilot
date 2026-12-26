@@ -1454,8 +1454,8 @@
     "step": 5,
     "decimal_places": 0,
     "description": {
-      "ko": "기본 방지턱 속도보다 학습으로 높일 수 있는 최대 증가량(km/h)입니다. 0이면 기본 속도를 초과하지 않습니다. 자동으로 2회 연속 부드럽게 통과하거나 통과 전 가속 조건을 2회 충족하면 목표를 높입니다. 브레이크로 낮춘 상한은 가속 학습으로만 다시 높이며 학습 목표 범위는 15~45km/h입니다.",
-      "en": "Maximum learned increase above the base bump speed in km/h. Zero prevents increases above the base. Two consecutive smooth automatic crossings or two qualifying accelerator approaches can raise the target. Only accelerator feedback can raise a brake-set cap. Learned targets range from 15 to 45 km/h."
+      "ko": "기본 방지턱 속도보다 학습으로 높일 수 있는 최대 증가량(km/h)입니다. 0이면 기본 속도를 초과하지 않습니다. 자동으로 2회 연속 부드럽게 통과하거나 통과 전 가속 조건을 2회 충족하면 목표를 높입니다. 브레이크로 낮춘 상한은 가속 학습으로만 다시 높이며 학습 목표 범위는 15~40km/h입니다.",
+      "en": "Maximum learned increase above the base bump speed in km/h. Zero prevents increases above the base. Two consecutive smooth automatic crossings or two qualifying accelerator approaches can raise the target. Only accelerator feedback can raise a brake-set cap. Learned targets range from 15 to 40 km/h."
     }
   },
   {

@@ -9,7 +9,8 @@ SMOOTH_PEAK = 1.5  # m/s^2, gravity-projected, high-pass acceleration
 ROUGH_PEAK = 3.0
 UNKNOWN_PEAK = 3.5
 MIN_LEARNED_SPEED = 15
-MAX_LEARNED_SPEED = 45  # km/h; only repeated eligible smooth passes raise a target
+MAX_BUMP_SPEED = 45  # existing manual setting and passage detection range
+MAX_LEARNED_SPEED = 40  # km/h; only repeated eligible smooth passes raise a target
 
 
 def offset(lat, lon, heading, meters):
@@ -417,6 +418,9 @@ class BumpMemory:
       # a bump that navigation still reports. Otherwise smooth passes reset its
       # applied target to base and can never progress from 35 to 40 km/h.
       target = min(nearest['target'], self.base + self.raise_limit, nearest['manual_cap'], MAX_LEARNED_SPEED)
+      # A saved higher target must not override a lower limit on a later visit.
+      if target > self.base and road_limit is not None and math.isfinite(road_limit) and road_limit > 0:
+        target = min(target, road_limit)
       notify = nearest.get('impact_learned', False) or abs(target - self.base) >= 0.5
       if notify and 0 < nearest_d < 120 and now-self.sound_last >= 15 and getattr(self, '_announced', None) != id(nearest):
         self.sound_seq += 1
@@ -470,7 +474,7 @@ class BumpPassage:
   def update(self, now, speed, distance, position, samples, sensor_last, enabled=True, pitch=None, map_distance=None):
     self.event = None
     self.release_event = None
-    valid = (enabled and math.isfinite(now) and math.isfinite(speed) and 8. <= speed <= MAX_LEARNED_SPEED and
+    valid = (enabled and math.isfinite(now) and math.isfinite(speed) and 8. <= speed <= MAX_BUMP_SPEED and
              position is not None and 0 <= now-position[0] <= 1. and
              sensor_last is not None and 0 <= now-sensor_last < .2)
     dt = now-self.last_time if self.last_time is not None else .1
