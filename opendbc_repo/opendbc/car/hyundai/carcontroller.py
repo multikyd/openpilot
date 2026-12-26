@@ -9,12 +9,9 @@ from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.values import HyundaiFlags, Buttons, CarControllerParams, CAR, CAN_GEARS
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.hyundai.steering_diagnostics import SteeringDiagnostics
-from opendbc.car.hyundai.blinker_test import BlinkerTestSender, MOVING_ROAD_SAFETY_FLAG, OVERTAKE_TEST_REQUEST, SAFETY_FLAG, TBT_REQUEST, TBT_SAFETY_FLAG
+from opendbc.car.hyundai.blinker_test import BlinkerTestSender, SpasPollClock, MOVING_ROAD_SAFETY_FLAG, OVERTAKE_TEST_REQUEST, SAFETY_FLAG, TBT_REQUEST, TBT_SAFETY_FLAG
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
-
-SPAS_PERIOD_NS = 20_000_000
-SPAS_JITTER_NS = 2_000_000
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
@@ -102,8 +99,7 @@ class CarController(CarControllerBase):
     self.spas_sender = self.blinker_test
 
     self.stock_spas2_rx_nanos = 0
-    self.last_spas_poll_nanos = -SPAS_PERIOD_NS
-    self.next_spas_poll_nanos = 0
+    self.spas_clock = SpasPollClock()
     self.accel_last = 0
     self.apply_torque_last = 0
     self.car_fingerprint = CP.carFingerprint
@@ -452,17 +448,8 @@ class CarController(CarControllerBase):
     if self.blinker_test is None:
       return []
 
-    # A slightly early control tick should not cost another full loop interval.
-    elapsed = now_nanos - self.last_spas_poll_nanos
-    offset = now_nanos - self.next_spas_poll_nanos
-    if 0 <= elapsed and (elapsed < SPAS_PERIOD_NS - SPAS_JITTER_NS or offset < -SPAS_JITTER_NS):
+    if not self.spas_clock.poll(now_nanos):
       return []
-
-    # Keep the 50 Hz phase across small jitter. Drop missed slots after a stall.
-    if elapsed < 0 or offset > SPAS_JITTER_NS:
-      self.next_spas_poll_nanos = now_nanos
-    self.next_spas_poll_nanos += SPAS_PERIOD_NS
-    self.last_spas_poll_nanos = now_nanos
     now = now_nanos / 1e9
     test_supported = (any(int(c.safetyParam) & SAFETY_FLAG for c in self.CP.safetyConfigs) and
                       not (self.CP.flags & HyundaiFlags.CANFD_ENABLE_BLINKERS) and
