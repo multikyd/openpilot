@@ -513,6 +513,39 @@ class TestLaneCenterOffset(unittest.TestCase):
     xyz = np.column_stack([self.lp.ll_x, np.zeros(n), np.zeros(n)])
     return self.lp.get_d_path(self.cs, 20., self.lp.ll_t, xyz, 200.)
 
+  def test_blocked_right_tap_needs_driver_and_clear_adjacent_lane(self):
+    self.lp.lane_position_ready = self.lp.narrow_right_ready = self.lp.lanefull_mode = True
+    self.lp.lane_change_multiplier = self.lp.r_prob = 1.
+    self.lp.lane_width_right = 3.1
+    cs = self.cs
+    cs.blinkerStalkSupported = cs.blinkerStalkValid = cs.canValid = True
+    cs.rightBlinker, cs.rightLaneLine, cs.steeringTorque = True, 10, -300.
+    cs.leftBlinkerStalk = cs.rightBlinkerStalk = cs.rightBlindspot = False
+    cs.steeringPressed = True
+    manual = self.lp._manual_right_change
+    for _ in range(15):
+      self.assertFalse(manual(cs))  # lamp alone cannot arm the reduction
+    cs.rightBlinkerStalk = cs.rightBlindspot = True
+    self.assertFalse(manual(cs))
+    cs.rightBlinkerStalk = cs.rightBlindspot = False
+    for _ in range(9):
+      self.assertFalse(manual(cs))
+    cs.steeringPressed = False
+    for _ in range(4):
+      self.assertFalse(manual(cs))
+    cs.steeringPressed = True
+    self.assertTrue(manual(cs))
+    cs.rightLaneLine = 21
+    self.assertFalse(manual(cs))
+    cs.rightLaneLine = 10
+    cs.rightBlindspot = True
+    self.assertFalse(manual(cs))
+    cs.canValid = False
+    self.assertFalse(manual(cs))
+    cs.canValid, cs.rightBlindspot = True, False
+    for _ in range(45):
+      self.assertFalse(manual(cs))
+
   def test_reentry_waits_for_confirmation_then_ramps_lane_path(self):
     self.prepare_transition()
     self.lp.d_prob_count = 0
