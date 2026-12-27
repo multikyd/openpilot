@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import math
 
+from opendbc.car.hyundai.blinker_test import MOVING_ROAD_SAFETY_FLAG, SAFETY_FLAG, TBT_SAFETY_FLAG, overtake_signal_enabled
 from opendbc.car.structs import car
 from openpilot.common.constants import CV
 from openpilot.common.params import Params
@@ -213,7 +214,8 @@ def main():
   last_overtake_plan_log = -1.
   signal_test = OvertakeSignalTest()
   announced_owner = -1
-  signal_test_supported = observe_overtake and any(int(c.safetyParam) & 7168 == 7168 for c in CP.safetyConfigs)
+  required_flags = SAFETY_FLAG | TBT_SAFETY_FLAG | MOVING_ROAD_SAFETY_FLAG
+  signal_test_supported = observe_overtake and any(int(c.safetyParam) & required_flags == required_flags for c in CP.safetyConfigs)
   signal_test_enabled = False
   signal_test_param_time = -math.inf
 
@@ -224,7 +226,7 @@ def main():
       lateral_planner.publish(sm, pm)
       signal_now = sm.logMonoTime['modelV2']*1e-9
       if signal_now-signal_test_param_time >= .5:
-        signal_test_enabled = params.get_bool('AutomaticOvertakeEnabled')
+        signal_test_enabled = overtake_signal_enabled(params)
         signal_test_param_time = signal_now
       if observe_overtake:
         # Use the last completed MPC cycle, including speed-dependent and E2E AUTO gap selection.

@@ -922,7 +922,9 @@ def vehicle_test_preflight():
                 (int(p.safetyParam) & moving_flags) == moving_flags for p in sm["pandaStates"])
             result["moving_configured_in_car_params"] = moving_configured
             result["moving_configured_in_panda"] = bool(panda_moving_configured)
-            result["moving_test_enabled"] = bool(result["supported"] and moving_configured and panda_moving_configured)
+            # Overtake-only setup shares Panda checks but must not enable the moving app button.
+            result["moving_test_enabled"] = bool(result["supported"] and moving_configured and panda_moving_configured and
+                                                 params is not None and params.get_bool("NavTurnSignalExperiment"))
             result["moving_road_test_enabled"] = bool(result["moving_test_enabled"] and moving_road_configured and
                 params is not None and params.get_bool("MovingBlinkerRoadTest") and
                 any(int(p.safetyParam) & MOVING_ROAD_SAFETY_FLAG for p in sm["pandaStates"]))

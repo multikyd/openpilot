@@ -697,7 +697,7 @@ NORMAL 모드에서 상황에 따른 SAFE 성향 자동 조절을 허용합니�
 
 범위: 켜기/끄기 / 코드 기본값: `0`
 
-아이오닉 5 PE에서 내비 TBT 좌·우회전 정보로 SPAS 방향지시등 자동 점등을 시험합니다. 차선변경·추월 자동 조향 설정과는 별도입니다. 처음 활성화한 뒤 C4를 재시작해야 차량 송신 구성이 반영되며, 끄기는 실행 중에도 반영됩니다.
+내비 좌·우회전 안내에 맞춰 방향지시등을 켭니다. 자동 추월 시험과 독립적으로 설정할 수 있습니다. 처음 켠 뒤 C4를 재시작하세요.
 
 사용처: [interface.py](../../../opendbc_repo/opendbc/car/hyundai/interface.py), [nav_guidance.py](../../../openpilot/selfdrive/kisapilot/nav_guidance.py)
 
@@ -705,17 +705,17 @@ NORMAL 모드에서 상황에 따른 SAFE 성향 자동 조절을 허용합니�
 
 범위: 켜기/끄기 / 코드 기본값: `0`
 
-지원 차량의 이동 중 기사에이전트 버튼 시험과 추월 후보 점등 시험의 송신을 허용합니다. TBT 자동 방향지시등 실험과 함께 켜고 처음에는 C4를 재시작해야 합니다. 이 설정 자체가 자동 차선변경을 실행하지는 않습니다.
+추월 방향지시등을 사용하려면 이 설정과 자동 추월 시험을 켜세요. 내비 TBT는 꺼도 됩니다. 기사에이전트 주행 중 버튼 시험에는 기존처럼 TBT 설정이 필요합니다. 처음 켠 뒤 C4를 재시작하세요.
 
 사용처: [interface.py](../../../opendbc_repo/opendbc/car/hyundai/interface.py), [kisa_agent.py](../../../openpilot/selfdrive/kisapilot/kisa_agent.py)
 
-### 추월 후보 깜빡이 시험 · `AutomaticOvertakeEnabled`
+### 자동 추월 시험 · `AutomaticOvertakeEnabled`
 
 범위: 켜기/끄기 / 코드 기본값: `0`
 
-현재 KYD의 추월 후보 점등 시험입니다. 후보 조건을 확인하면 왼쪽 깜빡이를 최대 10회 또는 10초까지 켜며 자동 조향·추월 가속은 하지 않습니다. 점등 확인 시 BLINKER TEST를 표시합니다. 자동 추월 차선변경이 시작될 때만 음성으로 안내합니다. TBT·이동 중 시험 설정 및 최초 재시작이 필요하며, 이 스위치는 약 0.5초마다 확인합니다. 운전자 개입 시 중단하고 같은 앞차에는 반복하지 않습니다.
+주행 중 방향지시등 시험이 켜져 있고 추월 조건을 충족하면 TBT 설정과 관계없이 왼쪽 방향지시등을 최대 10회 또는 10초까지 켭니다. 처음 켠 뒤 C4를 재시작하세요.
 
-사용처: [plannerd.py](../../../openpilot/selfdrive/controls/plannerd.py)
+사용처: [plannerd.py](../../../openpilot/selfdrive/controls/plannerd.py), [carcontroller.py](../../../opendbc_repo/opendbc/car/hyundai/carcontroller.py)
 
 ### 자동 회전 제어 모드 · `NavTurnAssistMode`
 
