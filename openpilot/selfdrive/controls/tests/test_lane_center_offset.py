@@ -443,6 +443,57 @@ class TestLaneCenterOffset(unittest.TestCase):
     self.step_transition()
     self.assertEqual(self.lp.left_tracking_gain, 0.)
 
+  def test_persistent_right_drift_uses_only_remaining_straight_preference(self):
+    for kind, expected in (('left', -.10), ('middle', -.078)):
+      with self.subTest(kind=kind):
+        self.setUp()
+        self.prepare_left_position(kind)
+        self.lp.path_offset2 = 0.
+        self.lp.lane_center_offset = -.10
+        self.cs.vEgo = 18.8
+        for _ in range(150):
+          self.step_transition()
+        self.assertEqual(self.lp.straight_left_shift, 0.)
+        self.lp.lll_y -= .08
+        self.lp.rll_y -= .08
+        for line in self.lp.narrow_road_model.laneLines:
+          line.y -= .08
+        self.lp.lane_position_geometry = (*self.lp.lane_position_geometry[:-2], -1.83, 1.67)
+        values = [self.step_transition()[0][0,1]+.08 for _ in range(70)]
+        self.assertAlmostEqual(values[0], values[8])
+        self.assertLessEqual(max(abs(np.diff(values))), .03*lane_module.DT_MDL+1e-8)
+        self.assertAlmostEqual(values[-1], expected, places=6)
+        self.lp.lane_position_geometry = (0., 0., .9, .9, -5., 5., -1.83, 1.67)
+        before = self.lp.straight_left_shift
+        self.step_transition()
+        self.assertEqual(self.lp.lane_position_candidate, 'unknown')
+        self.assertAlmostEqual(before-self.lp.straight_left_shift, .03*lane_module.DT_MDL)
+        self.cs.leftBlindspot = True
+        self.step_transition()
+        self.assertEqual(self.lp.straight_left_shift, 0.)
+
+  def test_straight_recovery_respects_existing_shift_and_forward_room(self):
+    self.prepare_left_tracking()
+    self.lp.lane_position_geometry = (*self.lp.lane_position_geometry[:-2], -1.87, 1.63)
+    self.lp.applied_lane_center_offset = -.1
+    self.lp.lane_center_offset = -.1
+    self.lp.applied_near_left_offset = .1
+    path = np.array([[0., -.16], [10., -.16]])
+    def correction(room=.25, existing=0.):
+      return self.lp._straight_left_recovery(self.cs, path, (path[:,0], np.array([.25,room])), existing)
+    for _ in range(60):
+      correction()
+    self.assertAlmostEqual(correction(), -.04)
+    self.assertAlmostEqual(correction(existing=-.03), -.01)
+    self.assertAlmostEqual(correction(existing=-.05), 0.)
+    self.assertAlmostEqual(correction(.14), -.01)
+    self.assertEqual(correction(.12), 0.)
+    for key, value in (('lane_position_class', 'right'), ('lane_center_curvature', .003), ('narrow_right_shift', .02)):
+      previous = getattr(self.lp, key)
+      setattr(self.lp, key, value)
+      self.assertTrue(all(correction()==0. for _ in range(40)))
+      setattr(self.lp, key, previous)
+
   def test_straight_targets_include_camera_and_configured_left_offset(self):
     for setting, middle in ((0., 0.), (-.04, -.024), (-.05, -.03), (-.06, -.036), (-.08, -.038)):
       expected = {'middle': middle, 'left_open': middle, 'left': middle-.03, 'right': .05}
