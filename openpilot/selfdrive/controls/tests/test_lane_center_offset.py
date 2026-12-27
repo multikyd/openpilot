@@ -423,6 +423,44 @@ class TestLaneCenterOffset(unittest.TestCase):
         self.assertEqual(self.lp.left_tracking_gain, 0.)
         self.assertIsNone(self.lp.confirmed_left_preference)
 
+  def test_sustained_drift_smooths_path_weight_without_moving_reference(self):
+    self.prepare_left_tracking()
+    path = np.array([[0., -.16], [8., -.16], [12., -.16]])
+    original = path.copy()
+    corridor = (path[:, 0], np.full(3, .3))
+    def tick():
+      self.lp._update_left_tracking(self.cs, path, corridor, 0.)
+      return self.lp.left_tracking_gain
+
+    self.lp.straight_left_time = .45
+    self.assertLessEqual(max(tick() for _ in range(60)), .4)
+    self.lp.straight_left_time = .55
+    gains = [tick() for _ in range(60)]
+    self.assertGreater(gains[-1], .6)
+    self.assertLessEqual(max(gains), .7)
+    self.assertLessEqual(max(np.diff(gains)), .4*lane_module.DT_MDL+1e-9)
+    np.testing.assert_array_equal(path, original)
+
+    self.lp.lane_position_candidate = 'unknown'
+    falling = [gains[-1]] + [tick() for _ in range(8)]
+    self.assertTrue(np.all(np.diff(falling) < 0.))
+    self.assertGreaterEqual(min(np.diff(falling)), -.6*lane_module.DT_MDL-1e-9)
+    self.lp.lane_position_candidate = self.lp.lane_position_class
+    path[1,1] = -.03
+    self.assertLess(tick(), falling[-1])
+    path[1,1] = .01
+    self.assertEqual(tick(), 0.)
+
+  def test_tracking_exits_on_conflict_or_lost_clearance(self):
+    self.prepare_left_tracking()
+    path = np.array([[0., -.16], [8., -.16]])
+    for candidate, room in (('right', .3), ('single', .3), ('left_open', .07)):
+      self.lp.lane_position_candidate = candidate
+      self.lp.left_tracking_gain = .5
+      self.lp.straight_left_time = 1.
+      self.lp._update_left_tracking(self.cs, path, (path[:,0], np.array([.3, room])), 0.)
+      self.assertEqual(self.lp.left_tracking_gain, 0.)
+
   def test_tracking_gain_respects_target_and_driver(self):
     model = self.prepare_left_tracking()
     self.assertLessEqual(self.lp.left_tracking_gain, .4)

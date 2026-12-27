@@ -269,7 +269,7 @@ class LanePlanner:
     # KYD: Increase path tracking only while the car is right of a verified straight target.
     # The reference, steering limits and the user's stored MPC weights stay unchanged.
     if (corridor is None or not self._left_tracking_allowed(CS) or self.applied_lane_center_offset >= -.005 or
-        self.lane_position_candidate != self.lane_position_class or self.boundary_shift or self.narrow_right_shift or
+        self.lane_position_candidate in ('single', 'right') or self.boundary_shift or self.narrow_right_shift or
         min(self.l_prob, self.r_prob) < .8 or not 5. < CS.vEgo < 80./3.6):
       self.left_tracking_gain = 0.
       return
@@ -283,10 +283,19 @@ class LanePlanner:
     if error <= 0.:
       self.left_tracking_gain = 0.
       return
+    # Only build extra tracking after confirmed right drift. Use the
+    # smaller near/preview error so the boost fades as the car converges.
+    confirmed = self.lane_position_candidate == self.lane_position_class
     target = .4 * np.interp(error, [.04, .16], [0., 1.])
+    if confirmed and self.straight_left_time >= .5:
+      target += .3 * np.interp(error, [.06, .15], [0., 1.])
+    elif not confirmed:
+      target = 0.
     target *= np.interp(abs(self.lane_center_curvature), [.001, .002], [1., 0.])
     target *= np.interp(CS.vEgo * 3.6, [65., 80.], [1., 0.])
-    self.left_tracking_gain += float(np.clip(target-self.left_tracking_gain, -DT_MDL, .5*DT_MDL))
+    # Smooth small fluctuations and bound the change in either direction.
+    delta = (target-self.left_tracking_gain) * DT_MDL / (.35+DT_MDL)
+    self.left_tracking_gain += float(np.clip(delta, -.6*DT_MDL, .4*DT_MDL))
 
   def _lane_preference_limits(self, CS, path_xyz, offset, *, rightmost=False):
     model = self.narrow_road_model
