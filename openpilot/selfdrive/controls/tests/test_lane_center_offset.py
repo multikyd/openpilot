@@ -368,7 +368,8 @@ class TestLaneCenterOffset(unittest.TestCase):
     model.timestampEof += 50_000_000
     path, _ = self.step_transition()
     self.assertAlmostEqual(path[4, 1], -1.4 + 1.25 + .4 * .1)
-    self.assertAlmostEqual(self.lp.applied_lane_center_offset, -.014, places=5)
+    self.assertEqual(self.lp.applied_lane_center_offset, 0.)
+    self.assertAlmostEqual(self.lp.lane_position_offset, -.03, places=5)
     model.roadEdges[0].y[4] = -1.35
     model.timestampEof += 50_000_000
     self.step_transition()
@@ -482,14 +483,14 @@ class TestLaneCenterOffset(unittest.TestCase):
     self.assertEqual(self.lp.left_tracking_gain, 0.)
 
   def test_persistent_right_drift_uses_only_remaining_straight_preference(self):
-    for kind, expected in (('left', -.10), ('middle', -.078)):
+    for kind, expected in (('left', -.13), ('middle', -.10)):
       with self.subTest(kind=kind):
         self.setUp()
         self.prepare_left_position(kind)
         self.lp.path_offset2 = 0.
         self.lp.lane_center_offset = -.10
         self.cs.vEgo = 18.8
-        for _ in range(150):
+        for _ in range(240):
           self.step_transition()
         self.assertEqual(self.lp.straight_left_shift, 0.)
         self.lp.lll_y -= .08
@@ -505,7 +506,7 @@ class TestLaneCenterOffset(unittest.TestCase):
         before = self.lp.straight_left_shift
         self.step_transition()
         self.assertEqual(self.lp.lane_position_candidate, 'unknown')
-        self.assertAlmostEqual(before-self.lp.straight_left_shift, .03*lane_module.DT_MDL)
+        self.assertAlmostEqual(self.lp.straight_left_shift, max(0., before-.03*lane_module.DT_MDL))
         self.cs.leftBlindspot = True
         self.step_transition()
         self.assertEqual(self.lp.straight_left_shift, 0.)
@@ -516,6 +517,7 @@ class TestLaneCenterOffset(unittest.TestCase):
     self.lp.applied_lane_center_offset = -.1
     self.lp.lane_center_offset = -.1
     self.lp.applied_near_left_offset = .1
+    self.lp.straight_manual_weight = 0.  # Existing partial preference at bend entry.
     path = np.array([[0., -.16], [10., -.16]])
     def correction(room=.25, existing=0.):
       return self.lp._straight_left_recovery(self.cs, path, (path[:,0], np.array([.25,room])), existing)
@@ -533,8 +535,8 @@ class TestLaneCenterOffset(unittest.TestCase):
       setattr(self.lp, key, previous)
 
   def test_straight_targets_include_camera_and_configured_left_offset(self):
-    for setting, middle in ((0., 0.), (-.04, -.024), (-.05, -.03), (-.06, -.036), (-.08, -.038)):
-      expected = {'middle': middle, 'left_open': middle, 'left': middle-.03, 'right': .05}
+    for setting in (0., -.04, -.05, -.06, -.07, -.08, -.1):
+      expected = {'middle': setting, 'left_open': setting, 'left': setting-.03, 'right': .05}
       for kind, target in expected.items():
         with self.subTest(kind=kind, setting=setting):
           self.setUp()
@@ -550,17 +552,57 @@ class TestLaneCenterOffset(unittest.TestCase):
           self.assertEqual(self.lp.lane_position_class, kind)
           self.assertAlmostEqual(path[0, 1], target, places=7)
 
+  def test_live_straight_preference_is_proportional_and_rate_limited(self):
+    for kind, bonus in (('middle', 0.), ('left_open', 0.), ('left', -.03)):
+      with self.subTest(kind=kind):
+        self.setUp()
+        self.prepare_left_position(kind)
+        self.lp.path_offset2 = 0.
+        self.lp.lane_center_offset = -.07
+        for _ in range(250):
+          path, _ = self.step_transition()
+        previous = path[0, 1]
+        self.assertAlmostEqual(previous, -.07+bonus, places=6)
+        for setting in (-.10, -.07, -.05, 0., .05, .10, -.10):
+          self.lp.lane_center_offset = setting
+          samples = [previous] + [self.step_transition()[0][0,1] for _ in range(360)]
+          changes = np.diff(samples)
+          self.assertLessEqual(max(abs(changes)), .03*lane_module.DT_MDL+1e-8)
+          self.assertTrue(np.all(changes*np.sign(setting+bonus-previous) >= -1e-8))
+          self.assertAlmostEqual(samples[-1], setting+bonus, places=6)
+          previous = samples[-1]
+
+  def test_straight_setting_does_not_move_curve_or_right_edge_target(self):
+    for kind, curvature in (('right', 0.), ('right', .004), ('right', -.004),
+                            ('middle', .004), ('middle', -.004), ('left', .004), ('left', -.004)):
+      with self.subTest(kind=kind, curvature=curvature):
+        self.setUp()
+        if kind == 'right':
+          self.prepare_rightmost()
+        else:
+          self.prepare_left_position(kind)
+        self.lp.curvature = curvature
+        self.lp.lane_center_curvature = abs(curvature)
+        targets = []
+        for setting in (-.07, -.10):
+          self.lp.lane_center_offset = setting
+          for _ in range(230):
+            path, _ = self.step_transition()
+          targets.append(path[0,1])
+        self.assertAlmostEqual(*targets, places=6)
+
   def test_leftmost_straight_edge_bonus_checks_the_forward_clearance(self):
     self.prepare_left_position('left')
     self.lp.lane_center_offset = -.05
     for _ in range(240):
       path, _ = self.step_transition()
-    self.assertAlmostEqual(path[0, 1], -.06, places=7)
+    self.assertAlmostEqual(path[0, 1], -.08, places=7)
     # A physical edge that narrows ahead consumes the extra room.
     self.lp.narrow_road_model.roadEdges[0].y[5] = -1.35
     for _ in range(100):
       path, _ = self.step_transition()
-    self.assertAlmostEqual(path[0, 1], -.04, places=7)
+    self.assertAlmostEqual(path[0, 1], -.06, places=7)
+    self.assertGreaterEqual(path[5, 1], -1.35+1.25+.4*.15-1e-9)
 
   def test_leftmost_curves_favor_the_left_edge_with_camera_and_lane_offsets(self):
     self.prepare_left_position('left')

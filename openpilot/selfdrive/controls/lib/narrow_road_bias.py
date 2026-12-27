@@ -187,7 +187,7 @@ class LaneCenterRecovery:
     return (np.all((left_space >= 2.65) & (left_space <= 4.2)) and np.ptp(left_space) < .45 and
             np.all((right_space >= 2.2) & (right_space <= 4.2)) and np.ptp(right_space) < .45)
 
-  def update(self, model, cs, path, curvature, preference, *, enabled, middle_lane=False, yellow_left=False, dt=.05):
+  def update(self, model, cs, path, curvature, preference, *, enabled, middle_lane=False, yellow_left=False, left_scale=1., dt=.05):
     def reset():
       self.shift = self.confirm = self.direction = self.wide_divider_time = 0.
       return 0.
@@ -250,6 +250,10 @@ class LaneCenterRecovery:
         # Build a modest extra return toward centre within the existing yellow-line bounds.
         limit += .04
       target=-direction*min(limit,max(0.,recovery_error))*fade
+      # Blend before rate limiting so changing curvature cannot expose
+      # a stored correction already covered by the straight preference.
+      if target < 0.:
+        target *= left_scale
     # The complete existing desired path, including all offsets, must have room.
     left_bound = left[1]+1.25+.3*model.laneLineStds[1]
     if yellow_left:
