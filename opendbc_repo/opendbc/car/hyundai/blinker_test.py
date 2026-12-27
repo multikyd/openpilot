@@ -6,7 +6,7 @@ import random
 from pathlib import Path
 
 SAFETY_FLAG = 1024
-TBT_SAFETY_FLAG = 2048
+TBT_SAFETY_FLAG = 2048  # Panda ABI: shared moving/stalk checks, not permission for navigation.
 MOVING_ROAD_SAFETY_FLAG = 4096
 TBT_REQUEST = Path("/dev/shm/kisa_tbt_blinker_request.json")
 TBT_MAX_SECONDS = 10.0
@@ -108,6 +108,35 @@ def read_json(path):
     return {}
 
 
+def overtake_signal_enabled(params):
+  return params.get_bool("AutomaticOvertakeEnabled") and params.get_bool("MovingBlinkerRoadTest")
+
+
+def moving_signal_requested(params, *, stalk_present, overtake_supported):
+  return stalk_present and (params.get_bool("NavTurnSignalExperiment") or
+                            (overtake_supported and overtake_signal_enabled(params)))
+
+
+def select_signal(params, now, stationary, current, app, passing, navigation):
+  # Finish neutral release before switching owners. Disabled requests cannot claim priority.
+  if current.clear_frames:
+    sender = current
+  elif app.has_request(now) and (stationary or params.get_bool("NavTurnSignalExperiment")):
+    sender = app
+  elif passing is not None and passing.has_request(now) and overtake_signal_enabled(params):
+    sender = passing
+  else:
+    sender = navigation if navigation is not None else app
+
+  if sender is passing:
+    enabled = overtake_signal_enabled(params)
+  elif sender is navigation or not stationary:
+    enabled = params.get_bool("NavTurnSignalExperiment")
+  else:
+    enabled = True
+  return sender, enabled
+
+
 def moving_speed_ok(cs):
   return not cs.standstill and abs(cs.vEgo) <= 40 / 3.6
 
@@ -172,7 +201,8 @@ class BlinkerTestSender:
     return (request.get("action") in ("left", "right") and
             type(expires) in (int, float) and 0 < expires - now <= LEASE_SECONDS + .05)
 
-  def update(self, now, cs, cc, supported, stock_spas_active=False, *, overtake_lamp=None, lamp_fresh=True, raw_lamps=None):
+  def update(self, now, cs, cc, supported, stock_spas_active=False, *,
+             source_enabled=True, overtake_lamp=None, lamp_fresh=True, raw_lamps=None):
     """Called at 50Hz. Return 0/3/4 to pack, or None for no test message."""
     req = read_json(self.request_path)
     identity = req.get("id")
@@ -193,6 +223,8 @@ class BlinkerTestSender:
       reason = "stock_spas_active_or_unknown"
     elif not isinstance(identity, str) or not identity or len(identity) > 100:
       reason = "no_request"
+    elif not source_enabled:
+      reason = "source_disabled"
     elif identity == self.blocked_id or read_json(self.cancel_path).get("id") == identity:
       reason = (self.reason if identity == self.blocked_id and self.reason in ("flashes_complete", "lamp_feedback_stale")
                 else "request_cancelled")

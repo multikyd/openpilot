@@ -9,7 +9,10 @@ from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.values import HyundaiFlags, Buttons, CarControllerParams, CAR, CAN_GEARS
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.hyundai.steering_diagnostics import SteeringDiagnostics
-from opendbc.car.hyundai.blinker_test import BlinkerTestSender, SpasPollClock, MOVING_ROAD_SAFETY_FLAG, OVERTAKE_TEST_REQUEST, SAFETY_FLAG, TBT_REQUEST, TBT_SAFETY_FLAG
+from opendbc.car.hyundai.blinker_test import (
+  BlinkerTestSender, SpasPollClock, MOVING_ROAD_SAFETY_FLAG, OVERTAKE_TEST_REQUEST, SAFETY_FLAG,
+  TBT_REQUEST, TBT_SAFETY_FLAG, select_signal,
+)
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 
@@ -89,13 +92,14 @@ class CarController(CarControllerBase):
     self.packer = CANPacker(dbc_names[Bus.pt])
     self.angle_limit_counter = 0
     self.steering_diagnostics = SteeringDiagnostics()
-    tbt_blinker = any(int(c.safetyParam) & TBT_SAFETY_FLAG for c in CP.safetyConfigs)
+    self.signal_params = Params()
+    moving_checks = any(int(c.safetyParam) & TBT_SAFETY_FLAG for c in CP.safetyConfigs)
     stationary_blinker = any(int(c.safetyParam) & SAFETY_FLAG for c in CP.safetyConfigs)
     moving_road_test = any(int(c.safetyParam) & MOVING_ROAD_SAFETY_FLAG for c in CP.safetyConfigs)
-    self.blinker_test = BlinkerTestSender(allow_moving=tbt_blinker, moving_road_test=moving_road_test) if stationary_blinker else None
-    self.tbt_blinker = BlinkerTestSender(request=TBT_REQUEST, tbt=True) if tbt_blinker and stationary_blinker else None
+    self.blinker_test = BlinkerTestSender(allow_moving=moving_checks, moving_road_test=moving_road_test) if stationary_blinker else None
+    self.tbt_blinker = BlinkerTestSender(request=TBT_REQUEST, tbt=True) if moving_checks and stationary_blinker else None
     self.overtake_signal_test = (BlinkerTestSender(request=OVERTAKE_TEST_REQUEST, allow_moving=True, moving_road_test=True)
-                                 if moving_road_test and tbt_blinker and stationary_blinker else None)
+                                 if moving_road_test and moving_checks and stationary_blinker else None)
     self.spas_sender = self.blinker_test
 
     self.stock_spas2_rx_nanos = 0
@@ -456,23 +460,16 @@ class CarController(CarControllerBase):
                       self.CAN.ECAN % 4 == (1 if lka_steering and not camera_scc else 0))
     stock_fresh = 0 <= now - getattr(CS, "stock_spas_time", 0) < .25
     stock_active = not stock_fresh or getattr(CS, "stock_spas_mode", 7) not in (0, 3)
-    # Keep one owner until its neutral release frames finish. Give an
-    # eligible app request priority when choosing the next owner.
-    if not self.spas_sender.clear_frames:
-      sender = self.blinker_test
-      if not sender.has_request(now):
-        if self.overtake_signal_test is not None and self.overtake_signal_test.has_request(now):
-          sender = self.overtake_signal_test
-        elif self.tbt_blinker is not None:
-          sender = self.tbt_blinker
-      if sender is not self.spas_sender:
-        sender.last_status = -1.0
-        self.spas_sender = sender
+    sender, source_enabled = select_signal(self.signal_params, now, CS.out.standstill, self.spas_sender,
+                                           self.blinker_test, self.overtake_signal_test, self.tbt_blinker)
+    if sender is not self.spas_sender:
+      sender.last_status = -1.0
+      self.spas_sender = sender
     raw_left = getattr(CS, "left_lamp_raw", None) if self.spas_sender is self.overtake_signal_test else None
     lamp_stamp = getattr(CS, "lamp_feedback_ns", 0)
     lamp_fresh = lamp_stamp > 0 and 0 <= now_nanos - lamp_stamp < 250_000_000
     raw_lamps = (getattr(CS, "left_lamp_raw", False), getattr(CS, "right_lamp_raw", False))
-    test_command = self.spas_sender.update(now, CS.out, CC, test_supported, stock_active,
+    test_command = self.spas_sender.update(now, CS.out, CC, test_supported, stock_active, source_enabled=source_enabled,
                                            overtake_lamp=raw_left, lamp_fresh=lamp_fresh, raw_lamps=raw_lamps)
     if test_command is None or not test_supported:
       return []

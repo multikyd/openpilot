@@ -11,6 +11,70 @@ def vehicle():
            gasPressed=False, doorOpen=False, seatbeltUnlatched=False, leftBlinker=False,rightBlinker=False)
 def control(): return NS(enabled=False,latActive=False,longActive=False)
 
+class SignalSelectionTest(unittest.TestCase):
+  def setUp(self):
+    self.flags = dict(NavTurnSignalExperiment=False, AutomaticOvertakeEnabled=False, MovingBlinkerRoadTest=False)
+    self.params = NS(get_bool=self.flags.__getitem__)
+    self.app = NS(clear_frames=0, has_request=lambda now: False)
+    self.passing = NS(clear_frames=0, has_request=lambda now: True)
+    self.nav = NS(clear_frames=0)
+
+  def select(self, current=None, stationary=False):
+    return m.select_signal(self.params, 100., stationary, current or self.app, self.app, self.passing, self.nav)
+
+  def test_independent_sources(self):
+    for tbt in (False, True):
+      for auto in (False, True):
+        for road in (False, True):
+          self.flags.update(NavTurnSignalExperiment=tbt, AutomaticOvertakeEnabled=auto, MovingBlinkerRoadTest=road)
+          with self.subTest(tbt=tbt, auto=auto, road=road):
+            for stalk in (False, True):
+              for supported in (False, True):
+                self.assertEqual(m.moving_signal_requested(self.params, stalk_present=stalk, overtake_supported=supported),
+                                 stalk and (tbt or (supported and auto and road)))
+            sender, enabled = self.select()
+            self.assertIs(sender, self.passing if auto and road else self.nav)
+            self.assertEqual(enabled, tbt or (auto and road))
+            self.passing.has_request = lambda now: False
+            self.assertEqual(self.select(), (self.nav, tbt))
+            self.passing.has_request = lambda now: True
+
+  def test_overtake_only_does_not_enable_moving_button(self):
+    self.flags.update(AutomaticOvertakeEnabled=True, MovingBlinkerRoadTest=True)
+    self.app.has_request = lambda now: True
+    self.assertIs(self.select()[0], self.passing)
+    self.assertIs(self.select(stationary=True)[0], self.app)
+    self.flags['NavTurnSignalExperiment'] = True
+    self.assertIs(self.select()[0], self.app)
+
+  def test_disabled_owner_releases_before_handover(self):
+    self.flags.update(AutomaticOvertakeEnabled=True, MovingBlinkerRoadTest=True)
+    self.nav.clear_frames = 1
+    self.assertEqual(self.select(self.nav), (self.nav, False))
+    self.nav.clear_frames = 0
+    self.assertEqual(self.select(self.nav), (self.passing, True))
+    self.passing.clear_frames = 1
+    self.flags.update(AutomaticOvertakeEnabled=False, NavTurnSignalExperiment=True)
+    self.assertEqual(self.select(self.passing), (self.passing, False))
+    self.passing.clear_frames = 0
+    self.assertEqual(self.select(self.passing), (self.nav, True))
+
+  def test_disable_cancels_lease_with_neutral_only(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      base = Path(tmp)
+      sender = m.BlinkerTestSender(base/'request', base/'status', base/'cancel', allow_moving=True, moving_road_test=True)
+      cs = vehicle()
+      cs.standstill, cs.vEgo = False, 25.
+      cs.blinkerStalkSupported = cs.blinkerStalkValid = True
+      cs.leftBlinkerStalk = cs.rightBlinkerStalk = False
+      m.write_json(base/'request', dict(action='left', id='one', start=100., deadline=110., expires=100.6))
+      self.assertEqual(sender.update(100., cs, control(), True), 0)
+      self.assertEqual(sender.update(100.02, cs, control(), True), 3)
+      for tick in range(10):
+        self.assertEqual(sender.update(100.04 + tick * .02, cs, control(), True, source_enabled=False), 0)
+      self.assertIsNone(sender.update(100.26, cs, control(), True))
+
+
 class SpasPollClockTest(unittest.TestCase):
   def test_late_tick_does_not_permanently_shift_phase(self):
     clock = m.SpasPollClock()

@@ -1,6 +1,7 @@
 from opendbc.car import Bus, get_safety_config, structs
 from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.hyundaicanfd import CanBus
+from opendbc.car.hyundai.blinker_test import moving_signal_requested
 from opendbc.car.hyundai.blinker_stalk import BlinkerStalk, STALK_ADDR
 from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, HyundaiSafetyFlags, HyundaiExtFlags
 from opendbc.car.hyundai.radar_interface import (
@@ -89,12 +90,13 @@ class CarInterface(CarInterfaceBase):
       if CAN.ECAN >= 4:
         cfgs.insert(0, get_safety_config(structs.CarParams.SafetyModel.noOutput))
       ret.safetyConfigs = cfgs
-      # SPAS2-only stationary experiment, restricted to the verified PE platform.
+      # SPAS2: keep the existing Panda stalk checks for either moving signal source.
       if (0x16A in fingerprint[CAN.ECAN] and not (ret.flags & HyundaiFlags.CANFD_ENABLE_BLINKERS)):
         ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.STATIONARY_BLINKER_TEST.value
-        if fingerprint[CAN.ECAN].get(STALK_ADDR) == 8 and Params().get_bool("NavTurnSignalExperiment"):
+        if moving_signal_requested(params, stalk_present=fingerprint[CAN.ECAN].get(STALK_ADDR) == 8,
+                                   overtake_supported=candidate == CAR.HYUNDAI_IONIQ_5_PE):
           ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.TBT_BLINKER_TEST.value
-        if Params().get_bool("MovingBlinkerRoadTest"):
+        if params.get_bool("MovingBlinkerRoadTest"):
           ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.MOVING_BLINKER_ROAD_TEST.value
 
       if ret.flags & HyundaiFlags.CANFD_LKA_STEER_MSG:
