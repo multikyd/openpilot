@@ -1,0 +1,290 @@
+"""Read-only C4 driving UI preview. No control publishers or video storage."""
+import hashlib
+import io
+import json
+import logging
+import struct
+import math
+import os
+from pathlib import Path
+import secrets
+import threading
+import time
+from collections import deque
+
+PAIR = Path("/dev/shm/kyd-monitor-pair")
+PAIRED = Path("/data/.kyd-drive-monitor")
+PERIOD = 0.1
+MAX_AGE = 0.25
+
+
+def new_code():
+  code = f"{secrets.randbelow(1000000):06d}"
+  tmp = PAIR.with_name(PAIR.name + secrets.token_hex(8))
+  with tmp.open("x") as f:
+    os.fchmod(f.fileno(), 0o600)
+    json.dump([time.monotonic(), hashlib.sha256(code.encode()).hexdigest()], f)
+  tmp.replace(PAIR)
+  PAIRED.unlink(missing_ok=True)
+  return code
+
+
+class Access:
+  def __init__(self):
+    self.attempts = 0
+    self.generation = None
+    self.lock = threading.Lock()
+
+  def check(self, token, pin=None):
+    with self.lock:
+      try:
+        if pin is None:
+          if not token or not token.isascii() or len(token) > 64 or PAIR.exists():
+            return None
+          return token if secrets.compare_digest(hashlib.sha256(token.encode()).hexdigest(), PAIRED.read_text()) else None
+        stamp, digest = json.loads(PAIR.read_text())
+        if self.generation != stamp:
+          self.generation, self.attempts = stamp, 0
+        if self.attempts >= 5 or not 0 <= time.monotonic() - stamp < 120:
+          return None
+        self.attempts += 1
+        if len(pin) != 6 or not secrets.compare_digest(hashlib.sha256(pin.encode()).hexdigest(), digest):
+          return None
+        token = secrets.token_urlsafe(32)
+        tmp = PAIRED.with_name(PAIRED.name + secrets.token_hex(8))
+        with tmp.open("x") as f:
+          os.fchmod(f.fileno(), 0o600)
+          f.write(hashlib.sha256(token.encode()).hexdigest())
+        tmp.replace(PAIRED)
+        PAIR.unlink()
+        return token
+      except (OSError, ValueError, TypeError):
+        return None
+
+
+class Braking:
+  def __init__(self):
+    self.samples = deque(maxlen=5)
+
+  def update(self, stamp, v, a, eligible):
+    if not eligible or not (0.8 < v < 45 and -8 < a < -0.35):
+      self.samples.clear()
+      return None
+    if self.samples and not 0 < stamp - self.samples[-1][0] <= .22:
+      self.samples.clear()
+    self.samples.append((stamp, a))
+    if len(self.samples) < 3 or stamp - self.samples[0][0] < .16:
+      return None
+    values = sorted(x[1] for x in self.samples)
+    if values[-1] - values[0] > .65:
+      return None
+    # Conditional estimate, not a physical stop line or a forecast of future brake commands.
+    distance = v * v / (-2 * values[len(values) // 2])
+    return round(distance, 1) if 0 < distance <= 120 else None
+
+
+def project(sm, distance, width, height, transform, camera_width):
+  import numpy as np
+  cal = sm['extrinsicsCalibration']
+  if transform is None or str(cal.calStatus) != 'calibrated':
+    return None
+  if len(cal.rpyCalib) != 3 or not cal.height or not .5 < cal.height[0] < 3:
+    return None
+  model = sm['modelV2'].position
+  if not (len(model.x) == len(model.y) == len(model.z) >= 3):
+    return None
+  path = np.array([list(model.x), list(model.y), list(model.z)])
+  if not np.isfinite(path).all():
+    return None
+  x, y, z = path
+  end = int(np.argmax(x)) + 1
+  if not (x[0] < distance <= x[end - 1]) or np.any(np.diff(x[:end]) <= 0):
+    return None
+  right = np.interp(distance, x[:end], y[:end])
+  down = np.interp(distance, x[:end], z[:end]) + cal.height[0]
+  points = np.array([[distance, distance], [right - 1., right + 1.], [down, down]])
+  uv = transform @ points
+  if not np.isfinite(uv).all() or min(uv[2]) <= 0:
+    return None
+  xy = (uv[:2] / uv[2]).T / [width, height]
+  return xy.tolist() if np.all((xy >= 0) & (xy <= [camera_width / width, 1])) else None
+
+
+def telemetry(sm, stamp, braking, width, height, transform, camera_width):
+  def fresh(name, window=.15):
+    return sm.valid[name] and abs(sm.logMonoTime[name] * 1e-9 - stamp) <= window
+
+  cs, plan = sm['carState'], sm['longitudinalPlan']
+  result = {'state': 'waiting'}
+  if not fresh('carState') or not cs.canValid or not math.isfinite(cs.vEgo) or not math.isfinite(cs.aEgo):
+    braking.samples.clear()
+    return result
+  v, a = cs.vEgo, cs.aEgo
+  result.update(speed=round(v * 3.6), accel=round(a, 2))
+  if not all(fresh(k) for k in ('longitudinalPlan', 'modelV2', 'radarState', 'carControl')):
+    braking.samples.clear()
+    return result
+  radar = sm['radarState']
+  lead = plan.hasLead or radar.leadOne.present or radar.leadTwo.present
+  active = sm['carControl'].longActive and not cs.gasPressed and not cs.brakePressed and not plan.fcw
+  # TrafficState.red and XState.e2eStop/e2eStopped are serialized as integers.
+  red = plan.trafficState == 1 and plan.xState in (3, 5)
+  signal = sm['kisaNavigation'].signalDisplay
+  if fresh('kisaNavigation', .3) and signal.source in ('TMAP', 'VISION'):
+    red = signal.operatingMode == 'NORMAL' and signal.movement in ('straight', 'observed') and signal.straightState == 1
+  stopping = active and red and not lead and (plan.xState in (3, 5) or plan.shouldStop)
+  result['state'] = 'stopped' if cs.standstill else 'braking' if stopping else 'driving'
+  result['e2e'] = bool(plan.e2eLongActive)
+  distance = braking.update(stamp, v, a, stopping and not cs.standstill and not (cs.leftBlinker or cs.rightBlinker)
+                            and abs(cs.steeringAngleDeg) <= 20)
+  if distance is not None:
+    result['distance'] = distance
+    if abs(plan.modelMonoTime * 1e-9 - stamp) <= .15 and fresh('extrinsicsCalibration', 1.):
+      result['line'] = project(sm, distance, width, height, transform, camera_width)
+  return result
+
+
+# A single outstanding request in RAM. The UI never waits on the reader or encodes images.
+SLOT = Path('/dev/shm/kyd-road-screen')
+HEADER = struct.Struct('<dI')
+SIZE = (536, 240)
+
+
+class ScreenCapture:
+  def __init__(self):
+    self.due = 0.
+    self.braking = Braking()
+    self.telemetry_retry = 0.
+
+  def capture(self, view, rect, sm, screen, alert):
+    now = time.monotonic()
+    if now < self.due or rect.x or rect.y or (rect.width, rect.height) != SIZE:
+      return
+    self.due = now + .04
+    try:
+      import fcntl
+      with open(os.open(SLOT, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK), 'r+b', buffering=0) as f:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        request = f.read(HEADER.size)
+        if len(request) != HEADER.size:
+          return
+        started, length = HEADER.unpack(request)
+        if length or not 0 <= now - started < .22 or view.frame is None or view.client is None:
+          return
+        stamp = view.client.timestamp_eof * 1e-9
+        if not 0 <= now - stamp < MAX_AGE:
+          return
+        rgba = screen()
+        w, h = SIZE
+        if rgba.shape != (h, w, 4) or rgba.itemsize != 1:
+          return
+        info = {'state': 'waiting'}
+        if now >= self.telemetry_retry:
+          try:
+            transform = view._model_renderer._car_space_transform
+            info = telemetry(sm, stamp, self.braking, w, h, transform, view._content_rect.width)
+            if alert:
+              info.pop('line', None)
+          except Exception:
+            self.braking.samples.clear()
+            self.telemetry_retry = now + 5.
+            logging.exception('Monitor telemetry unavailable')
+        meta = json.dumps(info, allow_nan=False).encode()
+        if f.write(meta) == len(meta) and f.write(memoryview(rgba).cast('B')) == w*h*4:
+          os.pwrite(f.fileno(), HEADER.pack(stamp, len(meta)), 0)
+          self.due = now + PERIOD - .012
+    except (FileNotFoundError, BlockingIOError):
+      self.due = now + .09
+    except Exception:
+      self.due = now + 2.
+      logging.exception('Skipping monitor capture')
+
+
+def encode(raw):
+  # Raylib CPU rows are bottom-up. Preserve the native HUD resolution.
+  try:
+    from PIL import Image
+  except ImportError:
+    # Devices without Pillow use two bytes per pixel instead of uncompressed RGBA.
+    import numpy as np
+    pixels = np.frombuffer(raw, dtype='<u4')
+    rgb = ((pixels & 0xf8) << 8) | ((pixels >> 5) & 0x7e0) | ((pixels >> 19) & 31)
+    return 'rgb565', rgb.astype('<u2').tobytes()
+  out = io.BytesIO()
+  Image.frombytes('RGB', SIZE, raw, 'raw', 'RGBX', 0, -1).save(out, 'JPEG', quality=86, subsampling=0)
+  return 'jpeg', out.getvalue()
+
+
+class Preview:
+  def __init__(self):
+    self.lock = threading.Lock()
+
+  def get(self, after):
+    import fcntl
+    if not self.lock.acquire(False):
+      return None
+    try:
+      start = time.monotonic()
+      with open(os.open(SLOT, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600), 'r+b', buffering=0) as f:
+        try:
+          f.truncate(0)
+          f.write(HEADER.pack(start, 0))
+          while time.monotonic() - start < .23:
+            time.sleep(.006)
+            stamp, length = HEADER.unpack(os.pread(f.fileno(), HEADER.size, 0))
+            if not length:
+              continue
+            fcntl.flock(f, fcntl.LOCK_SH)
+            if not after < stamp or length > 4096:
+              return None
+            info = json.loads(f.read(length))
+            w, h = SIZE
+            raw = f.read(w*h*4)
+            if len(raw) != w*h*4:
+              return None
+            kind, body = encode(raw)
+            info.update(kind=kind, w=w, h=h, stamp=stamp)
+            return stamp, info, body
+        finally:
+          SLOT.unlink(missing_ok=True)
+    except (OSError, ValueError, struct.error):
+      logging.exception('Road preview unavailable')
+    finally:
+      self.lock.release()
+    return None
+
+
+def register(app):
+  from flask import Response, request, send_file
+  access, preview = Access(), Preview()
+
+  @app.get('/monitor/')
+  def monitor():
+    response = send_file(str(Path(__file__).resolve().with_name('drive_monitor.html')), conditional=False)
+    response.headers['Cache-Control'] = 'no-store'
+    response.headers['Content-Security-Policy'] = ("default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; "
+                                                  "style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+    return response
+
+  @app.post('/monitor/pair')
+  def pair():
+    token = access.check('', request.headers.get('X-Monitor-Code', ''))
+    return Response(token or '', status=200 if token else 403, headers={'Cache-Control': 'no-store'})
+
+  @app.get('/monitor/frame')
+  def frame():
+    if not access.check(request.headers.get('X-Monitor-Token', '')):
+      return '', 403
+    after = request.args.get('after', 0., type=float)
+    start = time.monotonic()
+    item = preview.get(after)
+    waited = time.monotonic() - start
+    if not item:
+      return '', 204
+    stamp, info, data = item
+    age = time.monotonic() - stamp
+    if not 0 <= age < MAX_AGE:
+      return '', 204
+    meta = json.dumps(dict(info, age=math.ceil(age*1000), wait=math.floor(waited*1000)), allow_nan=False)
+    return Response(data, mimetype='application/octet-stream',
+                    headers={'Cache-Control': 'no-store', 'X-Monitor-Meta': meta})

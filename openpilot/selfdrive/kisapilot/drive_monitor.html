@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>KYD 주행 모니터</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#f0f6fc;background:#080f17;font:500 16px system-ui,sans-serif;overflow:hidden}
+main{height:100vh;display:grid;grid-template-rows:auto minmax(0,1fr) auto;grid-template-columns:minmax(0,1fr)}
+section{position:relative;display:grid;place-items:center;overflow:hidden;background:#02060b}
+#camera{position:absolute;width:100%;height:100%;object-fit:contain}
+header{display:flex;align-items:center;justify-content:space-between;padding:.45em 2vw;gap:8px;font-size:clamp(11px,1.5vw,20px)}
+#wait{color:#bed0e4;font-size:clamp(16px,3vh,32px)}
+#live{color:#79deff}#note{color:#ffda77}
+aside{display:flex;align-items:center;padding:1.6vh 3vw;background:linear-gradient(115deg,#172737,#0a121c);justify-content:space-between}
+small{font-size:clamp(12px,min(2.6vw,3.6vh),26px);color:#c4d6e3}
+strong{font-size:min(7vw,10vh);letter-spacing:-.05em;line-height:1;font-variant-numeric:tabular-nums}
+#distance{color:#ffda77;font-size:min(12vw,17vh)}
+#estimate{display:grid;grid-template-columns:auto auto;column-gap:2vw;align-items:center}
+#estimate .reading{grid-column:2;grid-row:1/3;color:#ffda77}
+.reading{display:flex;align-items:baseline;gap:.35em;font-size:clamp(11px,1.8vw,20px)}
+#accel{font-size:min(6vw,9vh)}#message{max-width:22vw;font-size:clamp(11px,1.8vw,20px);color:#c6d5e5}
+#pair{position:fixed;inset:0;background:#091522;display:grid;place-items:center;padding:18px;overflow:auto}
+[hidden]{display:none!important}
+form{max-width:470px;width:100%;text-align:center}
+h1{margin:0 0 .45em;font-size:clamp(22px,5vh,40px)}
+p{color:#b8cddd;line-height:1.6}
+input,button{border:0;border-radius:12px;font:600 22px system-ui;padding:12px}
+input{background:#213649;color:white;width:60%;letter-spacing:.18em;text-align:center}button{background:#7adeff;margin-left:8px;color:#071823}
+#error{color:#ffcb73;min-height:1.4em}
+@media(max-aspect-ratio:6/5){#estimate{display:flex;flex-direction:column}#message{max-width:40vw;text-align:center}aside{padding:3vh 2vw}#note{display:none}#estimate small{font-size:3.4vw}}
+@media(min-aspect-ratio:5/2){main{grid-template-columns:minmax(0,1fr) 24vw;grid-template-rows:auto minmax(0,1fr)}aside{grid-column:2;grid-row:1/3;flex-direction:column;padding:3vh 1vw}#estimate{display:flex;flex-direction:column}#message{text-align:center}}
+</style>
+<main>
+<header><span id="live">연결 대기</span><span id="note">참고용 · 실제 정지선을 직접 확인하세요</span><span id="delay">지연 확인 중</span></header>
+<section>
+<canvas id="camera" hidden></canvas><div id="wait">C4 주행 화면 연결 중…</div>
+</section>
+<aside>
+<div><small>현재 속도</small><div class="reading"><strong id="speed">—</strong> km/h</div></div>
+<div id="estimate"><small>예상 정차 거리</small><div class="reading"><strong id="distance">—</strong> m</div><div id="message">신호 정차 대기</div></div>
+<div><small>현재 가속도</small><div class="reading"><strong id="accel">—</strong> m/s²</div></div>
+</aside>
+</main>
+<div id="pair" hidden><form id="register">
+<h1>주행 모니터 연결</h1>
+<p>주차 후 C4 설정 → 기기 → 주행 모니터에서<br>발급한 6자리 번호를 입력하세요.</p>
+<input id="pin" type="text" inputmode="numeric" autocomplete="off" maxlength="6" pattern="[0-9]{6}" required aria-label="연결 번호"><button>연결</button>
+<p id="error"></p><small>같은 기기와 C4 주소에서는 자동 연결됩니다.</small>
+</form></div>
+<script>
+const el=id=>document.getElementById(id), camera=el('camera'), ctx=camera.getContext('2d',{alpha:false});
+let token=localStorage.getItem('kydPreview'), after=0, active=false, generation=0, expire=0, pending;
+function hide(reason){
+  clearTimeout(expire);
+  camera.hidden=true;el('wait').hidden=false;el('wait').textContent=reason;
+  el('live').textContent='연결 대기';el('delay').textContent='—';
+  for(const id of ['speed','accel','distance']) el(id).textContent='—';
+  el('message').textContent='예측 표시 중지';
+}
+async function decode(meta,buffer){
+  if(meta.kind==='jpeg')return createImageBitmap(new Blob([buffer],{type:'image/jpeg'}));
+  if(meta.kind!=='rgb565'||buffer.byteLength!==meta.w*meta.h*2)throw Error();
+  const data=new Uint16Array(buffer),img=ctx.createImageData(meta.w,meta.h);
+  for(let y=0,j=0;y<meta.h;y++){
+    let i=(meta.h-y-1)*meta.w;
+    for(let x=0;x<meta.w;x++){
+      const color=data[i++];
+      img.data[j++]=(color>>8)&248;
+      img.data[j++]=(color>>3)&252;
+      img.data[j++]=(color&31)<<3;
+      img.data[j++]=255;
+    }
+  }
+  return img;
+}
+function show(meta,img,age){
+  const w=meta.w,h=meta.h;
+  if(camera.width!==w||camera.height!==h){camera.width=w;camera.height=h}
+  if(meta.kind==='jpeg')ctx.drawImage(img,0,0);else ctx.putImageData(img,0,0);
+  if(meta.line&&meta.distance!=null){
+    const [a,b]=meta.line;
+    ctx.beginPath();ctx.moveTo(a[0]*w,a[1]*h);ctx.lineTo(b[0]*w,b[1]*h);
+    ctx.lineCap='round';ctx.strokeStyle='#0b1016';ctx.lineWidth=9;ctx.stroke();
+    ctx.strokeStyle='#ffda77';ctx.lineWidth=5;ctx.stroke();
+  }
+  camera.hidden=false;el('wait').hidden=true;
+  el('live').textContent=meta.e2e?'●  C4  E2E':'●  C4 주행 화면';
+  el('delay').textContent='지연 추정  '+Math.ceil(age)+' ms';
+  el('speed').textContent=meta.speed??'—';
+  el('accel').textContent=meta.accel==null?'—':meta.accel.toFixed(1);
+  el('distance').textContent=meta.distance==null?'—':Math.round(meta.distance);
+  el('message').textContent=meta.distance!=null?(meta.line?'노란 선 · 현재 감속 유지 시':'현재 감속 유지 시 · 위치 표시 불가'):
+    ({driving:'신호 정차 대기',braking:'감속 변화 확인 중',waiting:'차량 정보 대기',stopped:'정차 중'}[meta.state]);
+  clearTimeout(expire);
+  expire=setTimeout(()=>hide('영상 지연 · 재연결 중'),Math.max(0,250-age));
+}
+async function run(){
+  if(active||document.hidden)return;
+  el('pair').hidden=!!token;
+  if(!token)return;
+  active=true;
+  const id=++generation;
+  while(generation===id){
+    const begin=performance.now(), controller=new AbortController();
+    pending=controller;
+    const timeout=setTimeout(()=>controller.abort(),1500);
+    let pause=0;
+    try{
+      const reply=await fetch('frame?after='+after,{cache:'no-store',headers:{'X-Monitor-Token':token},signal:controller.signal});
+      if(generation!==id)return;
+      if(reply.status===403){
+        localStorage.removeItem('kydPreview');token=null;active=false;hide('연결 승인 필요');el('pair').hidden=false;return;
+      }
+      if(reply.status===204){hide('C4 주행 화면 대기 중');after=0;pause=350}
+      else{
+        if(!reply.ok)throw Error();
+        const meta=JSON.parse(reply.headers.get('X-Monitor-Meta'));
+        const img=await decode(meta,await reply.arrayBuffer());
+        try{
+          if(generation!==id)return;
+          after=meta.stamp;
+          const age=meta.age+Math.max(0,performance.now()-begin-meta.wait);
+          if(Number.isFinite(age)&&age>=0&&age<250)show(meta,img,age);
+          else hide('영상 지연 · 예측 표시 중지');
+        }finally{if(img.close)img.close()}
+      }
+    }catch(e){
+      if(generation!==id)return;
+      hide('C4 연결 복구 중…');after=0;pause=900;
+    }finally{clearTimeout(timeout)}
+    if(pause)await new Promise(resolve=>setTimeout(resolve,pause));
+  }
+}
+el('register').onsubmit=async e=>{
+  e.preventDefault();el('error').textContent='';
+  try{
+    const reply=await fetch('pair',{method:'POST',headers:{'X-Monitor-Code':el('pin').value}});
+    if(!reply.ok)throw Error();
+    token=await reply.text();localStorage.setItem('kydPreview',token);el('pin').value='';run();
+  }catch{el('error').textContent='연결 실패 · C4에서 번호를 다시 확인하세요'}
+};
+function stop(){generation++;active=false;if(pending)pending.abort();after=0;hide('주행 화면 일시 중지')}
+addEventListener('pagehide',stop);addEventListener('pageshow',run);
+document.addEventListener('visibilitychange',()=>document.hidden?stop():run());
+run();
+</script></html>

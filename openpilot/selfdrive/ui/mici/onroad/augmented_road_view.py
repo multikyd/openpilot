@@ -7,6 +7,7 @@ from opendbc.car.hyundai.blinker_test import cancel_active  # KYD UI
 from openpilot.cereal.visionipc import VisionStreamType
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.selfdrive.ui.mici.onroad import SIDE_PANEL_WIDTH
+from openpilot.selfdrive.kisapilot.drive_monitor import ScreenCapture
 from openpilot.selfdrive.ui.mici.onroad.alert_renderer import AlertRenderer
 from openpilot.selfdrive.ui.mici.onroad.driver_state import DriverStateRenderer
 from openpilot.selfdrive.ui.mici.onroad.hud_renderer import HudRenderer
@@ -180,6 +181,7 @@ class AugmentedRoadView(CameraView):
 
     self._navigation = NavigationPanel()
     self._model_renderer = ModelRenderer()
+    self._monitor = ScreenCapture()
     # KYD UI: re-use the displayed camera and calibration for the tracked lead outline.
     self._brake_light_overlay = BrakeLightOverlay()
     self._hud_renderer = HudRenderer()
@@ -344,6 +346,7 @@ class AugmentedRoadView(CameraView):
     if external is not None and not panel_width:
       self._navigation.render_compact(rect, external)
     self._bookmark_icon.render(rect)
+    self._monitor.capture(self, rect, ui_state.sm, lambda: rl.cpu.screen(), alert_to_render is not None or animating_out)
 
   # KYD UI: use the projection of whichever road camera is on screen.
   def _render_lead_outline(self, rect: rl.Rectangle):
