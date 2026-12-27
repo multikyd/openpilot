@@ -52,12 +52,18 @@ CLIENT_TIMEOUT = 5.0   # 초
 PARAM_SCHEMA_PATH = "/data/openpilot/openpilot/selfdrive/kisapilot/param_schema.json"
 CMD_SCHEMA_PATH = "/data/openpilot/openpilot/selfdrive/kisapilot/cmd_schema.json"
 
+from openpilot.selfdrive.kisapilot.drive_monitor import register as register_drive_monitor
+
 app = Flask(__name__)
+register_drive_monitor(app)
 bookmark_server = None
 
 
 def protected_key_path(path, ancestors=False):
     from openpilot.selfdrive.kisapilot.bookmark_upload_api import private_path
+    from openpilot.selfdrive.kisapilot.drive_monitor import PAIR, PAIRED, SLOT
+    if path and os.path.realpath(path) in (str(PAIR), str(PAIRED), str(SLOT)):
+        return True
     return private_path(path, ancestors)
 
 client_connected = False
