@@ -81,6 +81,7 @@ class LanePlanner:
     self.center_recovery = LaneCenterRecovery()
     self.yellow_neighbor_time = 0.
     self.right_neighbor_hold = 0.
+    self.right_neighbor_age = float('inf')
     self.boundary_shift = 0.
     self.lane_release_delta = np.zeros(TRAJECTORY_SIZE)
     self.lane_release_remaining = 0.
@@ -385,6 +386,11 @@ class LanePlanner:
   def _edge_curve_preference(self, CS, path_xyz, side, *, reference_offset=0.):
     toward_edge = side*self.curvature > 0.
     preference = LEFT_EDGE_CURVE_PREFERENCE if side < 0 else RIGHT_EDGE_PREFERENCE
+    if (side < 0 and toward_edge and 20 <= getattr(CS, 'leftLaneLine', 0) < 30 and
+        self.lane_center_offset is not None and self.lane_center_offset < 0. and reference_offset == 0.):
+      # Retain up to the normal leftmost straight preference in the bend.
+      preference = max(preference, min(-self.lane_center_offset*LEFT_STRAIGHT_PREFERENCE_SCALE,
+                                       LEFT_STRAIGHT_PREFERENCE_LIMIT)+LEFT_STRAIGHT_EDGE_EXTRA)
     if not toward_edge:
       preference -= OPPOSITE_EDGE_CURVE_REDUCTION
     model = self.narrow_road_model
@@ -458,6 +464,14 @@ class LanePlanner:
           ((left_yellow and outer_right < .2) or
            (left_close and self.lane_width_left < 1.8 and max(outer_left, outer_right) < .2))):
         candidate = 'single'
+      # While rounding a divider the far right paint can disappear. Only
+      # bridge a recently confirmed left lane with current edge evidence.
+      elif (left_close and left_yellow and self.lane_position_class == 'left' and
+            self.right_neighbor_age <= 2.5 and self.curvature < -.0015 and
+            min(self.l_prob, self.r_prob) >= .8 and 0. < self.lane_width_left < 1.8 and
+            self.lane_width_right >= 2.8 and outer_left < .3 and .1 <= outer_right <= .3 and
+            edge_right-lane_right >= 2.8 and not right_close):
+        candidate = 'left'
       elif left_close and right_neighbor:
         # A reliable nearby road edge supports the bounded leftmost profile.
         # Road edges are a proxy for a physical boundary, not a barrier detector.
@@ -470,6 +484,13 @@ class LanePlanner:
         candidate = 'right'
       elif left_neighbor and right_neighbor and left_white:
         candidate = 'middle'
+
+    if not observing or not geometry_valid or candidate not in ('left', 'unknown'):
+      self.right_neighbor_age = float('inf')
+    elif candidate == 'left' and right_neighbor:
+      self.right_neighbor_age = 0.
+    else:
+      self.right_neighbor_age += DT_MDL
 
     if candidate != self.lane_position_candidate:
       self.lane_position_candidate = candidate

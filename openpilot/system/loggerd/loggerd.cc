@@ -9,6 +9,7 @@
 #include "common/params.h"
 #include "system/loggerd/encoder/encoder.h"
 #include "system/loggerd/loggerd.h"
+#include "system/loggerd/xcan.h"
 #include "system/loggerd/video_writer.h"
 
 ExitHandler do_exit;
@@ -253,6 +254,9 @@ void loggerd_thread() {
   }
 
   LoggerdState s;
+#ifdef __linux__
+  xcan::Recorder xcan_recorder;
+#endif
   // init logger
   logger_rotate(&s);
   Params().put("CurrentRoute", s.logger.routeName());
@@ -275,6 +279,9 @@ void loggerd_thread() {
   uint64_t msg_count = 0, bytes_count = 0;
   double start_ts = millis_since_boot();
   while (!do_exit) {
+#ifdef __linux__
+    xcan_recorder.poll(s.logger);
+#endif
     // poll for new messages on all sockets
     for (auto sock : poller->poll(1000)) {
       if (do_exit) break;

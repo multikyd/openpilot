@@ -149,6 +149,44 @@ class TestLaneCameraProfile(unittest.TestCase):
       self.assertFalse(visible(self.cs, True))
       self.cs.leftBlinker = self.cs.leftBlindspot = self.cs.steeringPressed = False
 
+  def test_left_bend_bridges_only_recently_confirmed_divider(self):
+    self.geometry('left')
+    self.cs.leftLaneLine = 21
+    self.p.curvature = -.005
+    strong = self.p.lane_position_geometry
+    weak = (.1, .16, .45, .9, -2.7, 6., -1.45, 1.45)
+    self.p.lane_position_geometry = weak
+    self.settle(40)
+    self.assertEqual(self.p.lane_position_class, 'unknown')
+    self.p.lane_position_geometry = strong
+    self.settle(40)
+    self.p.lane_position_geometry = weak
+    self.settle(42)
+    self.assertEqual(self.p.lane_position_candidate, 'left')
+    self.settle(50)
+    self.assertEqual(self.p.lane_position_class, 'unknown')
+
+  def test_divider_bridge_needs_live_edge_and_right_lane(self):
+    for case in ('white', 'edge', 'right', 'weak', 'opposite', 'blinker'):
+      with self.subTest(case=case):
+        self.setUp()
+        self.geometry('left')
+        self.cs.leftLaneLine = 21
+        self.p.curvature = -.005
+        self.settle(40)
+        self.p.lane_position_geometry = (.1, .16, .7 if case == 'edge' else .45, .9, -2.7, 6., -1.45, 1.45)
+        if case == 'white':
+          self.cs.leftLaneLine = 11
+        if case == 'right':
+          self.p.lane_width_right = 1.
+        if case == 'weak':
+          self.p.l_prob = .6
+        if case == 'opposite':
+          self.p.curvature = .005
+        self.cs.leftBlinker = case == 'blinker'
+        self.settle(1)
+        self.assertNotEqual(self.p.lane_position_candidate, 'left')
+
   def test_yellow_left_with_same_direction_lane_on_right_is_leftmost(self):
     self.geometry('middle')
     self.cs.leftLaneLine = 21

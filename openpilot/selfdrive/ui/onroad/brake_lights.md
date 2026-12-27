@@ -5,6 +5,8 @@
 - The 160-pixel model uses a tighter square crop for distant leads. It supplies vehicle geometry only. A shifted crop is rejected before publication.
 - The C4 overlay publishes confirmed optical transitions through `leadBrakeObservation`. Model-only display hints are excluded. The planner can limit positive acceleration for a matching radar lead at 1 m/s to 30 km/h and 3–14 m, subject to freshness and driver overrides. A lamp observation alone cannot request negative acceleration.
 
+- During an established low-speed braking approach, a fresh matching lamp observation can raise the radar-based extra braking limit from 0.12 to 0.15 m/s². This requires a slowing lead, closing distance and ongoing ego braking. The radar checks still apply when the lamp is absent.
+
 Earlier notes below describe previous versions.
 
 ## 2026-10-28 test6 보완

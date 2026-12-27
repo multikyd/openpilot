@@ -263,7 +263,7 @@ class NormalStopGap:
     self.target_gap = 2.5
     self.cap = None
 
-  def rolling_brake(self, lead, other, speed, accel, planned, previous, dt, now):
+  def rolling_brake(self, lead, other, speed, accel, planned, previous, dt, now, *, observation=None):
     # A crawling queue can stop before the stationary-lead logic arms.
     # Spread a small part of that demand over the established approach.
     if (not self.armed or self.confirm < 1. or self.stamp is None or
@@ -271,12 +271,26 @@ class NormalStopGap:
         not all(math.isfinite(x) for x in (speed, accel, planned, previous, dt, now, lead.dRel, lead.vRel,
                                            lead.vLead, lead.modelProb, lead.aLeadK, lead.dPath)) or
         not 0. <= now-self.stamp <= .1 or not 0. < dt <= .1 or
-        not .5 < lead.vLead < 1.5 or not -.8 <= lead.aLeadK <= .15 or lead.vRel >= -3. or
         not .97 <= lead.modelProb <= 1. or abs(lead.dPath) > .5 or abs(lead.vLead-speed-lead.vRel) > .4 or
-        not 4. < speed < 12. or not 7. < lead.dRel < 32. or not -2.2 < planned < -1.3 or
-        not -2.2 < accel < -1. or
         (other.present and not (other.radar and other.radarTrackId == self.identity and
                                 abs(other.dRel-lead.dRel) < .5 and abs(other.vRel-lead.vRel) < .3))):
+      return 0.
+    # A close moving lead may brake again while we are already slowing.
+    # Advance only a small part of the projected stopping demand. A lamp
+    # can corroborate radar braking but cannot initiate it.
+    if (1.5 < lead.vLead < 4.5 and 3. < speed < 7. and 4.5 < lead.dRel < 9. and
+        -1.5 < planned < -.2 and -1.5 < accel < 0. and lead.aLeadK < -.6 and lead.vRel < -.35):
+      room = lead.dRel - 2.5 + lead.vLead**2 / (2.*min(1.5, -lead.aLeadK))
+      required = speed**2 / (2.*room)
+      weight = min(1., (-lead.aLeadK-.6)/.25, (-lead.vRel-.35)/.5, (lead.vLead-1.5)/.7,
+                   4.5-lead.vLead, speed-3., 7.-speed, lead.dRel-4.5, 9.-lead.dRel)
+      lit = (observation is not None and
+             brake_light_accel_cap(observation, lead, speed, now, previous, dt) is not None)
+      limit = .15 if lit else .12
+      return max(0., min(limit*weight, planned+required, planned+1.5, accel+1.5, planned-previous+.65*dt))
+    if (not .5 < lead.vLead < 1.5 or not -.8 <= lead.aLeadK <= .15 or lead.vRel >= -3. or
+        not 4. < speed < 12. or not 7. < lead.dRel < 32. or not -2.2 < planned < -1.3 or
+        not -2.2 < accel < -1.):
       return 0.
     # Project a gradual lead stop at 0.8 m/s². Fade at the edges and
     # never demand a step down from the last published acceleration.
@@ -373,6 +387,23 @@ class NormalStopGap:
         self.target_gap = 2.0 if comfortable_gap >= 2.0 else 1.8
     room = max(.3, available - self.target_gap)
     target = -min(2.5, speed * speed / (2. * room))
+    # While the lead settles, the speed gate for the shorter gap can
+    # leave the 2.5 m overlay building on top of already measured braking.
+    # Hold (never release) this overlay only if the existing command covers
+    # the closing speed after half a second of conservative actuator travel.
+    if (not self.gap_locked and self.target_gap == 2.5 and self.confirm >= 1. and
+        self.cap is not None and -1.8 <= self.cap <= -1.25 and self.cap < planned < -.9 and
+        target < self.cap and 2.25 < speed < 3.25 and 4.5 < lead.dRel < 6. and
+        acceleration is not None and math.isfinite(acceleration) and acceleration <= -1.2 and
+        now-stamp <= .1 and .98 <= lead.modelProb <= 1. and abs(lead.dPath) < .5 and
+        abs(lead.vLead) < .35 and abs(lead.vLead-speed-lead.vRel) < .4 and
+        (other is None or not other.present or (other.radar and other.radarTrackId == self.identity and
+         abs(other.dRel-lead.dRel) < .3 and abs(other.vRel-lead.vRel) < .3))):
+      closing = max(speed, -lead.vRel)
+      decel = min(1.1, .8*min(-acceleration, -self.cap))
+      spare = lead.dRel - 1.85 - .5*closing + .125*decel
+      if spare > 0. and 1.1*(closing-.5*decel)**2 <= -2.*self.cap*spare:
+        target = self.cap
     # Taper only the extra gap brake on an established stationary track.
     # Reserve 1.8 m plus 5 cm and half a second of actuator travel.
     taper = False
