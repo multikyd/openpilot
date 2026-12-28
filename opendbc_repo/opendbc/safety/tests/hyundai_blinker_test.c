@@ -81,7 +81,7 @@ int main(void) {
     p=command(bus,0); CHECK(safety_tx_hook(&p)); // release always possible
     reset(f|1024U); feed(bus,0,true,false,3); set_controls_allowed(false);
     p=command(bus,3); CHECK(safety_tx_hook(&p));
-    set_timer(4200000U); feed(bus,0,true,false,3); set_controls_allowed(false);
+    set_timer(11200000U); feed(bus,0,true,false,3); set_controls_allowed(false);
     p=command(bus,3); CHECK(!safety_tx_hook(&p)); // hard duration cutoff
     p=command(bus,0); CHECK(safety_tx_hook(&p)); // idle > 1 sec resets test
     p=command(bus,3); CHECK(safety_tx_hook(&p));
@@ -148,12 +148,34 @@ int main(void) {
   CHECK(safety_tx_hook(&tbt));
   set_timer(timer_cnt + 20000U);
   feed(0U, 1281U, false, false, 0U);
+  CHECK(!safety_tx_hook(&tbt)); // shared moving checks alone still stop at 40 km/h
+
+  reset(1024U | 2048U | 8192U);
+  stalk = pkt(0x3c1U, 0U, 8U);
+  stalk_crc(&stalk);
+  safety_rx_hook(&stalk);
+  feed(0U, 1281U, false, false, 0U);
+  CHECK(safety_tx_hook(&tbt));
+  set_timer(timer_cnt + 20000U);
+  feed(0U, 1600U, false, false, 0U);
+  CHECK(safety_tx_hook(&tbt));
+  set_timer(timer_cnt + 20000U);
+  feed(0U, 1601U, false, false, 0U);
   CHECK(!safety_tx_hook(&tbt));
   set_timer(timer_cnt + 350000U);
   feed(0U, 500U, false, false, 0U);
   CHECK(!safety_tx_hook(&tbt));
   CANPacket_t release = command(0U, 0U);
   CHECK(safety_tx_hook(&release));
+  // 15 s navigation request plus the existing 200 ms firmware margin.
+  for (unsigned elapsed=15000000U; elapsed<=15200000U; elapsed+=200000U) {
+    set_timer(1000000U + elapsed);
+    stalk = pkt(0x3c1U, 0U, 8U);
+    stalk_crc(&stalk);
+    safety_rx_hook(&stalk);
+    feed(0U, 1600U, false, false, 0U);
+    CHECK(safety_tx_hook(&tbt) == (elapsed < 15200000U));
+  }
   // Separate high-speed button test flag, with a neutral physical stalk.
   reset(1024U | 2048U | 4096U);
   set_timer(1000000U);
@@ -164,7 +186,7 @@ int main(void) {
   tbt = command(0U, 3U);
   set_controls_allowed(true);
   CHECK(safety_tx_hook(&tbt)); // 80 km/h, assistance active
-  set_timer(4200000U);
+  set_timer(11200000U);
   stalk = pkt(0x3c1U, 0U, 8U);
   stalk_crc(&stalk);
   safety_rx_hook(&stalk);

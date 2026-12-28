@@ -78,6 +78,7 @@ class HyundaiSafetyFlags(IntFlag):
   STATIONARY_BLINKER_TEST = 1024
   TBT_BLINKER_TEST = 2048
   MOVING_BLINKER_ROAD_TEST = 4096
+  NAV_TURN_SIGNAL = 8192
 
 
 class HyundaiFlags(IntFlag):

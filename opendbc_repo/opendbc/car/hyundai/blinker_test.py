@@ -9,7 +9,8 @@ SAFETY_FLAG = 1024
 TBT_SAFETY_FLAG = 2048  # Panda ABI: shared moving/stalk checks, not permission for navigation.
 MOVING_ROAD_SAFETY_FLAG = 4096
 TBT_REQUEST = Path("/dev/shm/kisa_tbt_blinker_request.json")
-TBT_MAX_SECONDS = 10.0
+TBT_MAX_KPH = 50.0
+TBT_MAX_SECONDS = 15.0
 TBT_WAIT_MAX_SECONDS = 120.0
 REQUEST = Path("/dev/shm/kisa_blinker_request.json")
 OVERTAKE_TEST_REQUEST = Path("/dev/shm/kisa_overtake_signal_test.json")
@@ -119,11 +120,14 @@ def select_signal(params, now, stationary, current, app, passing, navigation):
 
 
 def moving_speed_ok(cs):
-  return not cs.standstill and abs(cs.vEgo) <= 40 / 3.6
+  return not cs.standstill and abs(cs.vEgo) <= TBT_MAX_KPH / 3.6
 
 
 def conditions(cs, *, allow_moving=False, moving_road_test=False):
   if allow_moving and not cs.standstill:
+    # Keep the non-navigation button at its previous Panda limit unless road testing is enabled.
+    if not math.isfinite(cs.vEgo) or (not moving_road_test and abs(cs.vEgo) > 40 / 3.6):
+      return "speed"
     checks = {"can_valid": cs.canValid, "gear": str(cs.gearShifter) == "drive",
               "doors_closed": not cs.doorOpen,
               "stalk_unavailable": cs.blinkerStalkSupported and cs.blinkerStalkValid,
@@ -187,9 +191,15 @@ class BlinkerTestSender:
     """Called at 50Hz. Return 0/3/4 to pack, or None for no test message."""
     req = read_json(self.request_path)
     identity = req.get("id")
+    awaiting_stop_update = False
     if self.tbt:
-      waiting = (req.get("stationary") is True and cs.standstill and abs(cs.vEgo) < .05 and
-                 not cs.gasPressed)
+      waiting = cs.standstill and abs(cs.vEgo) < .05 and not cs.gasPressed
+      # The 50 Hz sender can see standstill before the 10 Hz navigation request.
+      # Never send on a mismatch. Keep an active request only until its existing lease expires.
+      awaiting_stop_update = (waiting and req.get("stationary") is False and
+                              self.active_id is not None and identity == self.active_id and
+                              req.get("action") == self.active_action)
+      waiting = waiting and (req.get("stationary") is True or awaiting_stop_update)
       moving = moving_speed_ok(cs)
       permitted = (cs.canValid and cs.blinkerStalkSupported and cs.blinkerStalkValid and
                    str(cs.gearShifter) == "drive" and not cs.doorOpen and not cs.seatbeltUnlatched and
@@ -226,6 +236,8 @@ class BlinkerTestSender:
       reason = "opposite_blinker_or_hazards"
     if reason == "ok" and (getattr(cs, "leftBlinkerStalk", False) or getattr(cs, "rightBlinkerStalk", False)):
       reason = "driver_stalk"
+    if reason == "ok" and awaiting_stop_update:
+      return None
     lamp_on = bool(cs.leftBlinker if action == "left" else cs.rightBlinker)
     # Count complete ON -> OFF pulses only after the first active request.
     if reason == "ok" and overtake_lamp is not None and action == "left":

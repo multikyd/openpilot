@@ -98,10 +98,13 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
     if ((msg->addr == 0xa0U) && (GET_LEN(msg) == 24U)) {
       blinker->stopped = true;
       blinker->moving = true;
+      // Wheel speed resolution is 1/32 km/h. Only navigation-enabled configurations
+      // use the 50 km/h limit. Other configurations retain their 40 km/h boundary.
+      const unsigned moving_limit = safety_setup.hyundai_canfd_nav_turn_signal ? 1600U : 1280U;
       for (int i = 8; i < 16; i += 2) {
         const unsigned wheel_speed = GET_BYTES_LE(msg, i, 2) & 0x3FFFU;
         blinker->stopped &= wheel_speed <= HYUNDAI_STANDSTILL_THRSLD;
-        blinker->moving &= wheel_speed <= 1280U;
+        blinker->moving &= wheel_speed <= moving_limit;
       }
       blinker->moving &= !blinker->stopped;
       blinker->wheel_ts = now;
@@ -225,7 +228,7 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
     const bool moving_road = safety_setup.hyundai_canfd_moving_road_test &&
                            !blinker->moving && !blinker->stopped;
     const uint32_t max_duration = moving_road ? 10200000U :
-                                 (blinker->wait_seen ? 120200000U : (safety_setup.hyundai_canfd_tbt_blinker ? 10200000U : 10200000U));
+                                 (blinker->wait_seen ? 120200000U : (safety_setup.hyundai_canfd_nav_turn_signal ? 15200000U : 10200000U));
     if (blinker->burst && (safety_get_ts_elapsed(now, blinker->start) >= max_duration)) {
       blinker->timeout = true;
     }
@@ -420,6 +423,7 @@ static safety_config hyundai_canfd_init(uint16_t param) {
     !(safety_setup.hyundai_canfd_lka_steer_msg && safety_setup.hyundai_camera_scc && !safety_setup.hyundai_longitudinal);
   safety_setup.hyundai_canfd_tbt_blinker = safety_setup.hyundai_canfd_blinker_test && GET_FLAG(param, 2048U);
   safety_setup.hyundai_canfd_moving_road_test = safety_setup.hyundai_canfd_tbt_blinker && GET_FLAG(param, 4096U);
+  safety_setup.hyundai_canfd_nav_turn_signal = safety_setup.hyundai_canfd_tbt_blinker && GET_FLAG(param, 8192U);
 
   safety_setup.hyundai_canfd_alt_buttons = GET_FLAG(param, HYUNDAI_PARAM_CANFD_ALT_BUTTONS);
   safety_setup.hyundai_canfd_lka_steer_msg_alt = GET_FLAG(param, HYUNDAI_PARAM_CANFD_LKA_STEER_MSG_ALT);

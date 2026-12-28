@@ -398,6 +398,7 @@ typedef struct {
   // KYD: Hyundai CAN FD turn-signal test, navigation, and road-test configuration flags.
   bool hyundai_canfd_blinker_test;
   bool hyundai_canfd_tbt_blinker;
+  bool hyundai_canfd_nav_turn_signal;
   bool hyundai_canfd_moving_road_test;
 
   bool nissan_alt_eps;
