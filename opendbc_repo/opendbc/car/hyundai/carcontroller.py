@@ -103,6 +103,8 @@ class CarController(CarControllerBase):
     self.spas_sender = self.blinker_test
 
     self.stock_spas2_rx_nanos = 0
+    self.last_spas2_rx = None
+    self.last_spas2_tx_counter = None
     self.spas_clock = SpasPollClock()
     self.accel_last = 0
     self.apply_torque_last = 0
@@ -184,7 +186,7 @@ class CarController(CarControllerBase):
 
   def update(self, CC, CS, now_nanos):
     # Last accepted ECAN receive timestamp for diagnostics, zero until first reception.
-    self.stock_spas2_rx_nanos = getattr(CS, "stock_spas2_rx_nanos", 0)
+    self.stock_spas2_rx_nanos = CS.stock_spas2[0] if CS.stock_spas2 is not None else 0
 
     if self.frame % 300 == 0:
       self._reload_vehicle_tuning()
@@ -452,14 +454,19 @@ class CarController(CarControllerBase):
     if self.blinker_test is None:
       return []
 
-    if not self.spas_clock.poll(now_nanos):
+    if not self.spas_clock.due(now_nanos):
       return []
     now = now_nanos / 1e9
     test_supported = (any(int(c.safetyParam) & SAFETY_FLAG for c in self.CP.safetyConfigs) and
                       not (self.CP.flags & HyundaiFlags.CANFD_ENABLE_BLINKERS) and
                       self.CAN.ECAN % 4 == (1 if lka_steering and not camera_scc else 0))
     stock_fresh = 0 <= now - getattr(CS, "stock_spas_time", 0) < .25
-    stock_active = not stock_fresh or getattr(CS, "stock_spas_mode", 7) not in (0, 3)
+    # KYD: only a fresh stock sample may authorize a directional packet.
+    sample = CS.stock_spas2
+    fresh = sample is not None and 0 < sample[0] <= now_nanos < sample[0] + 3 * self.spas_clock.PERIOD_NS
+    ready = fresh and (self.last_spas2_rx is None or
+                       (sample[0] > self.last_spas2_rx[0] and sample[1] != self.last_spas2_rx[1]))
+    stock_active = not fresh or not stock_fresh or getattr(CS, "stock_spas_mode", 7) not in (0, 3)
     sender, source_enabled = select_signal(self.signal_params, now, CS.out.standstill, self.spas_sender,
                                            self.blinker_test, self.overtake_signal_test, self.tbt_blinker)
     if sender is not self.spas_sender:
@@ -470,10 +477,24 @@ class CarController(CarControllerBase):
     lamp_fresh = lamp_stamp > 0 and 0 <= now_nanos - lamp_stamp < 250_000_000
     raw_lamps = (getattr(CS, "left_lamp_raw", False), getattr(CS, "right_lamp_raw", False))
     test_command = self.spas_sender.update(now, CS.out, CC, test_supported, stock_active, source_enabled=source_enabled,
-                                           overtake_lamp=raw_left, lamp_fresh=lamp_fresh, raw_lamps=raw_lamps)
+                                           overtake_lamp=raw_left, lamp_fresh=lamp_fresh, raw_lamps=raw_lamps,
+                                           counter_ready=ready)
+    # KYD: retry a pending slot on the next control tick if ECAN hasn't advanced.
+    # Continue checking driver cancellation and neutral release while waiting.
+    if ready or test_command is not None or not fresh:
+      self.spas_clock.poll(now_nanos)
     if test_command is None or not test_supported:
       return []
-    return [self.packer.make_can_msg("SPAS2", self.CAN.ECAN, {"BLINKER_CONTROL": test_command})]
+    if ready:
+      counter = (sample[1] + 1) & 0xFF
+      self.last_spas2_rx = sample
+    elif test_command == 0 and self.last_spas2_tx_counter is not None:
+      # KYD: a lost stock stream must never prevent the neutral release sequence.
+      counter = (self.last_spas2_tx_counter + 1) & 0xFF
+    else:
+      return []
+    self.last_spas2_tx_counter = counter
+    return [self.packer.make_can_msg("SPAS2", self.CAN.ECAN, {"COUNTER": counter, "BLINKER_CONTROL": test_command})]
 
   def create_can_msgs(self, CC, CS, actuators, hud_control, camera_scc, apply_steer_req, apply_torque,
                      accel, stopping, set_speed_in_units, left_lane_warning, right_lane_warning,
