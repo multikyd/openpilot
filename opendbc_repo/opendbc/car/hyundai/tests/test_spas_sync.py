@@ -22,12 +22,13 @@ class TestSpasSync(unittest.TestCase):
     self.stock = CANPacker(DBC)
     self.ctrl = NS(CP=NS(flags=0, safetyConfigs=[NS(safetyParam=signals.SAFETY_FLAG)]), CAN=NS(ECAN=0),
                    packer=CANPacker(DBC), spas_sender=app, blinker_test=app, signal_params=None,
-                   overtake_signal_test=None, tbt_blinker=None, spas_clock=signals.SpasPollClock(),
+                   overtake_signal_test=None, tbt_blinker=None, frame=0, last_spas_direction_ns=None,
                    last_spas2_rx=None, last_spas2_tx_counter=None)
     self.cs = NS(out=NS(canValid=True, gearShifter="drive", standstill=True, doorOpen=False,
                         leftBlinker=False, rightBlinker=False), stock_spas_mode=0)
 
-  def tick(self, ms, counter=None):
+  def tick(self, ms, counter=None, *, frame=None):
+    self.ctrl.frame = ms // 10 if frame is None else frame
     ns = 100_000_000_000 + ms * 1_000_000
     if counter is not None:
       msg = self.stock.make_can_msg("SPAS2", 0, {"COUNTER": counter})
@@ -51,14 +52,37 @@ class TestSpasSync(unittest.TestCase):
       expected = ((255 + i // 2) % 256, 3 if i else 0) if i % 2 == 0 else None
       self.assertEqual(self.tick(i * 10, (254 + i // 2) % 256 if i % 2 == 0 else None), expected)
 
-  def test_wait_for_new_sample_without_consuming_slot(self):
+  def test_wait_for_next_even_frame(self):
     self.assertEqual(self.tick(0, 20), (21, 0))
     self.assertIsNone(self.tick(20))
     self.assertEqual(self.ctrl.spas_sender.sent, 0)
-    self.assertEqual(self.tick(30, 21), (22, 3))
-    self.assertIsNone(self.tick(40, 22))
-    self.assertEqual(self.tick(50, 23), (24, 3))
-    self.assertIsNone(self.tick(70, 23))
+    self.assertIsNone(self.tick(30, 21))
+    self.assertEqual(self.tick(40, 22), (23, 3))
+    self.assertIsNone(self.tick(60, 22))
+
+  def test_frame_cadence_with_jitter_and_stall(self):
+    self.tick(0, 40)
+    self.assertEqual(self.tick(20, 41), (42, 3))
+    self.assertIsNone(self.tick(30, 42))
+    self.assertEqual(self.tick(37, frame=4), (43, 3))
+    self.assertIsNone(self.tick(110, 43, frame=5))
+    self.assertEqual(self.tick(120, 44, frame=6), (45, 3))
+    self.assertIsNone(self.tick(121, 45, frame=7))
+
+  def test_panda_interval_skips_but_does_not_count_a_request(self):
+    self.tick(0, 10)
+    self.assertEqual(self.tick(20, 11), (12, 3))
+    self.assertIsNone(self.tick(34, 12, frame=4))
+    self.assertEqual(self.ctrl.spas_sender.sent, 1)
+    self.assertIsNone(self.tick(40, frame=5))
+    self.assertEqual(self.tick(50, 13, frame=6), (14, 3))
+    self.assertEqual(self.tick(65, 14, frame=8), (15, 3))
+
+  def test_early_neutral_is_not_blocked_by_direction_interval(self):
+    self.tick(0, 1)
+    self.assertEqual(self.tick(20, 2), (3, 3))
+    self.cs.out.leftBlinkerStalk = True
+    self.assertEqual(self.tick(33, 3, frame=4), (4, 0))
 
   def test_loss_and_no_lease_revival(self):
     self.tick(0, 30)

@@ -24,28 +24,9 @@ LAMP_TOLERANCE_MS = 60
 LAMP_PAUSE_RANGE = (.15, .25)
 
 
-class SpasPollClock:
-  """KYD: keep a 50 Hz deadline grid and skip missed slots without a burst."""
-  PERIOD_NS = 20_000_000
-  JITTER_NS = 2_000_000
-
-  def __init__(self):
-    self.last_ns = None
-    self.due_ns = 0
-
-  def due(self, now_ns):
-    return (self.last_ns is None or now_ns < self.last_ns or
-            (now_ns - self.last_ns >= self.PERIOD_NS - self.JITTER_NS and now_ns >= self.due_ns - self.JITTER_NS))
-
-  def poll(self, now_ns):
-    if not self.due(now_ns):
-      return False
-    if self.last_ns is None or now_ns < self.last_ns or now_ns - self.due_ns >= self.PERIOD_NS:
-      self.due_ns = now_ns
-    # KYD: recover up to 4 ms of phase error while retaining the 18 ms guard.
-    self.due_ns = max(self.due_ns, now_ns - 2 * self.JITTER_NS) + self.PERIOD_NS
-    self.last_ns = now_ns
-    return True
+# KYD: mirror the Panda directional burst interval. Neutral release is always allowed.
+SPAS_MIN_DIRECTION_NS = 15_000_000
+SPAS_RX_TIMEOUT_NS = 60_000_000
 
 
 class LampCadence:
