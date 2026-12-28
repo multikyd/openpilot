@@ -434,10 +434,16 @@ class BigMultiParamToggle(BigMultiToggle):
     self._param = param
 
     self._params = Params()
-    self._load_value()
+    self.refresh()
 
-  def _load_value(self):
-    self.set_value(self._options[self._params.get(self._param) or 0])
+  def set_index(self, index):
+    # KYD: a stale parameter must not prevent the settings screen from starting.
+    if type(index) is not int or not 0 <= index < len(self._options):
+      index = self._params.get_default_value(self._param)
+    self.set_value(self._options[index if type(index) is int and 0 <= index < len(self._options) else 0])
+
+  def refresh(self):
+    self.set_index(self._params.get(self._param, return_default=True))
 
   def _handle_mouse_release(self, mouse_pos: MousePos):
     super()._handle_mouse_release(mouse_pos)

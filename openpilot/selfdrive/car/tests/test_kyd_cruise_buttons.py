@@ -86,6 +86,23 @@ class TestKydCruiseButtons(unittest.TestCase):
     self.assertEqual(self.params['DrivingProfile'], 2)
     self.assertEqual(self.params['LongitudinalPersonality'], 1)
 
+  def test_auto_gap_preserves_normal_mode_and_tracks_ui_selection(self):
+    self.configure_gap()
+    self.helper._kyd_params = NS(get=lambda key, **kw: self.params.get(key, 0), put=self.params.__setitem__)
+    self.params['LongitudinalPersonality'] = 0
+    self.helper._cycle_gap()
+    self.assertEqual(self.params['LongitudinalPersonality'], 3)
+    for speed_mode in (-1, 0, 1):
+      self.helper.publish_kyd_state(self.cs, NS(enableSpeedTF=speed_mode, personality=1))
+      self.assertEqual(self.cs.cruiseGap, 4)
+      self.assertFalse(self.cs.e2eRequested)
+    for saved, bars in ((1, 2), (3, 4), (99, 2), (-1, 2)):
+      self.params['LongitudinalPersonality'] = saved
+      self.helper._read_kyd_settings(1.)
+      self.helper.publish_kyd_state(self.cs, NS(enableSpeedTF=0))
+      self.assertEqual(self.cs.cruiseGap, bars)
+      self.assertFalse(self.cs.e2eRequested)
+
   def test_gap_double_preserves_all_four_levels(self):
     self.configure_gap()
     for gap in range(4):
