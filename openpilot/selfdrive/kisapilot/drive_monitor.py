@@ -16,6 +16,9 @@ PAIR = Path("/dev/shm/kyd-monitor-pair")
 PAIRED = Path("/data/.kyd-drive-monitor")
 PERIOD = 0.1
 MAX_AGE = 0.25
+# Model coordinates start at the camera, but the front bumper is what stops at the line.
+# Estimate (m) for a mount at the top of the IONIQ 5 PE windshield, rounded up: too small draws the line too near.
+CAMERA_TO_BUMPER = 2.2
 
 
 def new_code():
@@ -140,7 +143,7 @@ def telemetry(sm, stamp, braking, width, height, transform, camera_width):
   if distance is not None:
     result['distance'] = distance
     if abs(plan.modelMonoTime * 1e-9 - stamp) <= .15 and fresh('extrinsicsCalibration', 1.):
-      result['line'] = project(sm, distance, width, height, transform, camera_width)
+      result['line'] = project(sm, distance + CAMERA_TO_BUMPER, width, height, transform, camera_width)
   return result
 
 

@@ -54,6 +54,12 @@ class MonitorTests(unittest.TestCase):
     self.sm['carState'].aEgo = -.5
     self.assertNotIn('distance', self.sample(1.4))
 
+  def test_line_is_at_bumper(self):
+    for t in (1., 1.1, 1.2):
+      out = self.sample(t)
+    x = out['distance'] + dm.CAMERA_TO_BUMPER
+    self.assertAlmostEqual(out['line'][0][1], (120*x + 300*1.2) / x / 240)
+
   def test_suppression(self):
     for obj, key, value in [(self.sm['radarState'].leadTwo, 'present', True),
                             (self.sm['kisaNavigation'].signalDisplay, 'straightState', 2),
