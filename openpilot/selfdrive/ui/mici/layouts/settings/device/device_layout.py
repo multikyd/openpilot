@@ -206,20 +206,8 @@ class DeviceLayoutMici(NavScroller):
     terms_btn = BigButton("terms &\nconditions", "", gui_app.texture("icons_mici/settings/device/info.png", 64, 64))
     terms_btn.set_click_callback(lambda: gui_app.push_widget(ReviewTermsPage()))
 
-    def monitor_code():
-      from openpilot.selfdrive.kisapilot.drive_monitor import new_code
-      try:
-        gui_app.push_widget(BigDialog(new_code(), "Driving Monitor · Enter within 2 min"))
-      except OSError:
-        gui_app.push_widget(BigDialog("Driving Monitor", "Failed to generate pairing code"))
-
-    monitor_btn = BigButton("Driving Monitor", "New code disconnects existing session", gui_app.texture("icons_mici/settings/device/cameras.png", 64, 64))
-    monitor_btn.set_click_callback(monitor_code)
-    monitor_btn.set_enabled(lambda: ui_state.is_offroad())
-
     self._scroller.add_widgets([
       DeviceInfoLayoutMici(),
-      monitor_btn,
       self._pairing_button,
       self._metric_toggle,
       record_front,
