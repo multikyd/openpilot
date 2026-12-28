@@ -96,6 +96,8 @@ class CarInterface(CarInterfaceBase):
         if moving_signal_requested(params, stalk_present=fingerprint[CAN.ECAN].get(STALK_ADDR) == 8,
                                    overtake_supported=candidate == CAR.HYUNDAI_IONIQ_5_PE):
           ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.TBT_BLINKER_TEST.value
+          if params.get_bool("NavTurnSignalExperiment"):
+            ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.NAV_TURN_SIGNAL.value
         if params.get_bool("MovingBlinkerRoadTest"):
           ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.MOVING_BLINKER_ROAD_TEST.value
 
@@ -197,7 +199,8 @@ class CarInterface(CarInterfaceBase):
       # This existing camera-SCC/LKA stock-longitudinal safety configuration
       # uses a different RX bus. Keep the optional test disabled on it.
       ret.safetyConfigs[-1].safetyParam &= ~(HyundaiSafetyFlags.STATIONARY_BLINKER_TEST |
-                                            HyundaiSafetyFlags.TBT_BLINKER_TEST).value
+                                            HyundaiSafetyFlags.TBT_BLINKER_TEST |
+                                            HyundaiSafetyFlags.NAV_TURN_SIGNAL).value
 
     return ret
 

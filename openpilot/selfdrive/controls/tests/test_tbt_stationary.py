@@ -74,7 +74,7 @@ class TestStationaryTbt(unittest.TestCase):
       extra = min(3, lanes-2)
       check(30, lanes, 62.5 + extra*30/10.8, 40. + 3*extra)
     check(0, 5, 82., 69.)
-    check(10, 5, 8.5*10/3.6, 7.5*10/3.6)
+    check(10, 5, 12.*10/3.6, 7.5*10/3.6)
     check(40, 5, 90., 40*4/3.6+9, 3.5)
 
   def test_stopped_distance_doubles_to_40_60_meters(self):
@@ -88,8 +88,8 @@ class TestStationaryTbt(unittest.TestCase):
 
   def test_direction_specific_moving_windows(self):
     self.cs.standstill = False
-    for speed, left, right in ((10., 10./3.6*7.5, 10./3.6*6.), (15., 31.25, 25.),
-                               (30., 62.5, 40.), (40., 70., 40./3.6*4.)):
+    for speed, left, right in ((10., 10./3.6*12., 10./3.6*6.), (15., 40., 25.),
+                               (30., 62.5, 40.), (40., 70., 40./3.6*4.), (50., 70., 50./3.6*4.)):
       self.cs.vEgo = speed/3.6
       for code, action, boundary in ((12, 'left', left), (16, 'left', left), (13, 'right', right), (19, 'right', right)):
         with self.subTest(speed=speed, code=code):
@@ -98,14 +98,14 @@ class TestStationaryTbt(unittest.TestCase):
           self.assertEqual(self.request(boundary+.01, code=code), {})
           req = self.request(boundary, code=code)
           self.assertEqual(req['action'], action)
-          self.assertEqual(req['deadline'], 110.)
+          self.assertEqual(req['deadline'], 115.)
 
   def test_left_wait_and_moving_to_wait_deadline(self):
     self.assertEqual(self.request(70.01, width=10., code=12), {})
     self.assertEqual(self.request(70., width=10., code=12)['deadline'], 220.)
     self.requester = tbt.TbtBlinker(self.path, self.cancel)
     self.cs.standstill, self.cs.vEgo = False, 15./3.6
-    self.assertEqual(self.request(30., code=12)['deadline'], 110.)
+    self.assertEqual(self.request(30., code=12)['deadline'], 115.)
     self.cs.standstill, self.cs.vEgo = True, 0.
     self.assertEqual(self.request(20., now=105., code=12)['deadline'], 220.)
     self.assertEqual(self.request(20., now=220., code=12)['action'], 'off')
@@ -136,9 +136,12 @@ class TestStationaryTbt(unittest.TestCase):
           self.cs.steeringAngleDeg = sign*angle
           self.assertEqual(self.request(5., now=100.+i/10, code=code)['action'], action)
         self.cs.steeringAngleDeg = sign*6
-        self.assertEqual(self.request(4., now=100.5, code=code)['action'], 'off')
-        self.assertEqual(tx.update(100.52, self.cs, self.cc, True), 0)
-        self.assertEqual(self.request(3., now=100.6, code=code)['action'], 'off')
+        for i in range(5, 11):
+          self.assertEqual(self.request(4., now=100.+i/10, code=code)['action'], action)
+          self.assertEqual(tx.update(100.+i/10, self.cs, self.cc, True), command)
+        self.assertEqual(self.request(4., now=101.1, code=code)['action'], 'off')
+        self.assertEqual(tx.update(101.12, self.cs, self.cc, True), 0)
+        self.assertEqual(self.request(3., now=101.2, code=code)['action'], 'off')
 
   def test_wheel_return_requires_recent_samples_and_movement(self):
     self.cs.standstill, self.cs.vEgo = False, 5.
@@ -149,25 +152,119 @@ class TestStationaryTbt(unittest.TestCase):
     self.assertEqual(self.request(4., now=100.6)['action'], 'right')
     self.cs.standstill, self.cs.vEgo = False, 5.
     self.assertEqual(self.request(3., now=100.7)['action'], 'right')
-    self.assertEqual(self.request(2., now=100.8)['action'], 'off')
+    for i in range(8, 13):
+      self.assertEqual(self.request(2., now=100.+i/10)['action'], 'right')
+    self.assertEqual(self.request(2., now=101.3)['action'], 'off')
 
   def test_return_after_navigation_advances_needs_new_car_sample(self):
     self.cs.standstill, self.cs.vEgo = False, 5.
     self.cs.steeringAngleDeg = 90.
     self.request(5., code=12)
-    self.cs.steeringAngleDeg = 12.
-    for now, sample, expected in ((100.1, 100.1, 'left'), (100.2, 100.1, 'left'), (100.3, 100.3, 'off')):
+    self.cs.steeringAngleDeg = 7.
+    for now, sample, expected in ((100.1, 100.1, 'left'), (100.2, 100.1, 'left'), (100.3, 100.3, 'left'),
+                                  (100.5, 100.5, 'left'), (100.7, 100.5, 'left'), (100.71, 100.7, 'off')):
       self.requester.update(now, 13, 80., .1, self.cs, True, car_sample_time=sample)
       self.assertEqual(sender.read_json(self.path)['action'], expected)
 
-  def test_shallow_turn_keeps_original_confirmation(self):
+  def test_shallow_turn_waits_for_stable_return(self):
     self.cs.standstill, self.cs.vEgo = False, 5.
     self.cs.steeringAngleDeg = -35.
     self.request(8.)
     self.cs.steeringAngleDeg = 0.
     for t in (.1, .2, .3, .4):
       self.assertEqual(self.request(5., now=100.+t)['action'], 'right')
-    self.assertEqual(self.request(4., now=100.51)['action'], 'off')
+    self.assertEqual(self.request(4., now=100.51)['action'], 'right')
+    self.assertEqual(self.request(4., now=100.7)['action'], 'off')
+
+  def test_two_lane_slow_left_approach(self):
+    self.cs.standstill = False
+    for kph, boundary in ((8., 8./3.6*12.), (12., 40.), (14., 40.), (18., 40.), (20., 20./3.6*7.5)):
+      self.cs.vEgo = kph/3.6
+      self.path.unlink(missing_ok=True)
+      self.requester = tbt.TbtBlinker(self.path, self.cancel)
+      self.assertEqual(self.request(boundary+.1, code=12, lanes=2), {})
+      self.assertEqual(self.request(boundary, code=12, lanes=2)['action'], 'left')
+
+  def test_stop_before_request_does_not_extend_moving_deadline(self):
+    self.assertEqual(self.request(100., code=12), {})
+    self.cs.standstill, self.cs.vEgo = False, 5.
+    self.assertEqual(self.request(30., code=12, now=101.)['deadline'], 116.)
+    self.cs.standstill, self.cs.vEgo = True, 0.
+    self.assertEqual(self.request(5., code=12, now=116.)['action'], 'off')
+
+  def test_red_light_mid_left_turn_after_handoff(self):
+    self.cs.standstill, self.cs.vEgo, self.cs.steeringAngleDeg = False, 4., 85.
+    first = self.request(6., code=12)
+    self.assertEqual(self.request(85., code=13, now=100.1)['action'], 'left')
+    self.cs.standstill, self.cs.vEgo, self.cs.steeringAngleDeg = True, 0., 0.
+    for i in range(2, 302):
+      req = self.request(85., code=13, now=100.+i/10)
+      self.assertEqual((req['action'], req['id'], req['deadline']), ('left', first['id'], 220.))
+    self.cs.standstill, self.cs.vEgo = False, 3.
+    for i in range(6):
+      self.assertEqual(self.request(85., code=13, now=130.2+i/10)['action'], 'left')
+    self.assertEqual(self.request(85., code=13, now=130.8)['action'], 'off')
+
+  def test_sender_sees_standstill_before_navigation(self):
+    self.cs.standstill, self.cs.vEgo, self.cs.steeringAngleDeg = False, 4., 85.
+    tx = sender.BlinkerTestSender(self.path, Path(self.temp.name)/'status.json', self.cancel, tbt=True)
+    first = self.request(6., code=12)
+    self.assertEqual(tx.update(100., self.cs, self.cc, True), 0)
+    self.assertEqual(tx.update(100.02, self.cs, self.cc, True), 3)
+    self.cs.standstill, self.cs.vEgo = True, 0.
+    self.assertIsNone(tx.update(100.04, self.cs, self.cc, True))
+    self.assertEqual(self.request(80., code=13, now=100.1)['id'], first['id'])
+    self.assertEqual(tx.update(100.12, self.cs, self.cc, True), 3)
+    self.assertEqual(tx.update(100.46, self.cs, self.cc, True), 0)
+
+  def test_handoff_wait_has_absolute_deadline(self):
+    self.cs.standstill, self.cs.vEgo, self.cs.steeringAngleDeg = False, 4., 85.
+    self.request(6., code=12)
+    self.cs.standstill, self.cs.vEgo = True, 0.
+    for now in (100.1, 150., 219.9):
+      self.assertEqual(self.request(90., code=0, now=now)['action'], 'left')
+    self.assertEqual(self.request(90., code=0, now=220.)['action'], 'off')
+
+  def test_turn_handoff_preserves_request_until_continuous_center(self):
+    self.cs.standstill, self.cs.vEgo = False, 5.
+    for code, sign, action in ((12, 1, 'left'), (19, -1, 'right')):
+      for following, dist in ((0, 0.), (51, 150.), (13, 23.), (12, 22.), (code, -6.)):
+        with self.subTest(code=code, following=following, dist=dist):
+          self.requester = tbt.TbtBlinker(self.path, self.cancel)
+          self.cs.steeringAngleDeg = 0.
+          first = self.request(6., code=code)
+          for i, angle in enumerate((78, 4, 0, 0, 38, 14, 12, 8, 4, 0, 0, 0, 0), 1):
+            self.cs.steeringAngleDeg = angle*sign
+            current = self.request(dist, now=100.+i/10, code=following)
+            self.assertEqual(current['action'], action)
+            for key in ('id', 'voice_id', 'start', 'deadline'):
+              self.assertEqual(current[key], first[key])
+          self.assertEqual(self.request(dist, now=101.4, code=following)['action'], 'off')
+
+  def test_handoff_does_not_bypass_limits(self):
+    for change in ('age', 'lever', 'speed', 'finish', 'deadline', 'disabled', 'can'):
+      with self.subTest(change=change):
+        self.cs.standstill, self.cs.vEgo, self.cs.steeringAngleDeg = False, 50./3.6, 80.
+        self.cs.leftBlinkerStalk, self.cs.canValid = False, True
+        self.requester = tbt.TbtBlinker(self.path, self.cancel)
+        self.assertEqual(self.request(8., code=12)['action'], 'left')
+        start = 114.8 if change == 'deadline' else 100.1
+        self.assertEqual(self.request(50., now=start, code=0)['action'], 'left')
+        self.cs.leftBlinkerStalk = change == 'lever'
+        self.cs.canValid = change != 'can'
+        if change == 'speed':
+          self.cs.vEgo += .01
+        now = {'finish':105.1, 'deadline':115.}.get(change, 100.2)
+        self.requester.update(now, 0, 50., 2.01 if change == 'age' else .1, self.cs, change != 'disabled')
+        self.assertEqual(sender.read_json(self.path)['action'], 'off')
+
+  def test_tbt_limit_does_not_expand_manual_button_limit(self):
+    self.cs.standstill, self.cs.vEgo = False, 50./3.6
+    self.assertTrue(sender.moving_speed_ok(self.cs))
+    self.assertNotEqual(sender.conditions(self.cs, allow_moving=True), 'ok')
+    self.assertEqual(sender.conditions(self.cs, allow_moving=True, moving_road_test=True), 'ok')
+    self.cs.vEgo += .01
+    self.assertFalse(sender.moving_speed_ok(self.cs))
 
   def test_wait_refreshes_past_ten_seconds_without_brake_and_expires_at_two_minutes(self):
     self.request()

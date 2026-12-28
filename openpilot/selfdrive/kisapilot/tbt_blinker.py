@@ -9,13 +9,16 @@ TURN_MAX_START_DISTANCE = 90.0
 TURN_FALLBACK_START_DISTANCE = TURN_START_DISTANCE
 TURN_APPROACH_SECONDS = 4.0
 LEFT_APPROACH_SECONDS = 7.5
+LEFT_SLOW_DISTANCE = 40.0
+LEFT_SLOW_SECONDS = 12.0
 RIGHT_SLOW_APPROACH_SECONDS = 6.0
 RIGHT_SLOW_DISTANCE = 40.0
 LEFT_WAIT_EXTRA_DISTANCE = 10.0
 FOLLOWING_TURN_APPROACH_SECONDS = 7.5
 TURN_FINISH_SECONDS = 5.0
 TURN_ENTRY_DEG = 30.
-FULL_TURN_DEG = 60.
+CENTER_DEG = 8.
+CENTER_HOLD_SECONDS = .6
 
 
 def lane_advance(lane_count, direction, speed, waiting):
@@ -46,6 +49,7 @@ class TbtBlinker:
     self.stationary_wait = False
     self.peak_turn_angle = 0.
     self.finish_until = None
+    self.finish_paused_at = None
     self.centered_since = None
     self.last_center_sample = None
     self.cancelled = False
@@ -58,49 +62,63 @@ class TbtBlinker:
       self.stationary_wait = False
       self.peak_turn_angle = 0.
       self.finish_until = None
+      self.finish_paused_at = None
       self.centered_since = None
       self.last_center_sample = None
 
   def update(self, now, code, distance, age, cs, enabled, *, next_road_width=0, lane_width=0., lane_count=0, car_sample_time=None):
-    valid_turn = (code in (12, 13, 16, 19) and math.isfinite(distance) and 0 <= age <= 2.)
+    waiting = cs is not None and cs.standstill and abs(cs.vEgo) < .05 and not cs.gasPressed
+    fresh = math.isfinite(distance) and 0 <= age <= 2. and code not in (None, -1)
+    valid_turn = fresh and code in (12, 13, 16, 19)
     direction = "left" if code in (12, 16) else "right"
-    if valid_turn:
-      next_turn = (self.following_turn_pending or direction != self.turn_direction or
-                   (self.previous_distance is not None and
-                    (distance - self.previous_distance >= 45 or
-                     (self.previous_distance <= 15 and distance >= 45))))
-      # Navigation can advance at the turn point while the car is still turning.
-      passed_turn_point = distance < -5 or (next_turn and distance >= 45.)
-      if (self.finish_until is None and self.request_id is not None and self.peak_turn_angle >= TURN_ENTRY_DEG and
-          self.previous_distance is not None and -5. <= self.previous_distance <= 12. and passed_turn_point):
-        self.finish_until = now + TURN_FINISH_SECONDS
-      if self.finish_until is not None and now < self.finish_until:
-        # Keep the next maneuver queued while the current one finishes.
-        self.following_turn_pending = self.following_turn_pending or next_turn
-        direction, distance = self.turn_direction, 0.
-      else:
-        if self.finish_until is not None:
-          self.stop(now)
-          self.cancelled = True
-        if next_turn:
-          self.close_following_turn = (
-            direction == self.turn_direction and self.last_request_id is not None and
-            self.previous_distance is not None and -5. <= self.previous_distance <= 12. and
-            0. <= distance <= TURN_MAX_START_DISTANCE)
-          self.following_turn_pending = False
-          self.stop(now)
-          self.turn_direction = direction
-          self.turn_id = uuid4().hex
-          self.last_request_id = None
-          self.cancelled = False
-        self.previous_distance = distance
-        if distance < -5:
-          self.cancelled = True
+    previous = self.previous_distance
+    near = previous is not None and -5. <= previous <= 12.
+    next_turn = valid_turn and (direction != self.turn_direction or
+                                (previous is not None and (distance - previous >= 45. or
+                                 (previous <= 15. and distance >= 45.))))
+
+    # The first steering sample confirming entry can coincide with the TBT handoff.
+    # Only an existing request near its original turn may outlive that instruction.
+    if fresh and self.request_id is not None and near and self.finish_until is None and cs is not None:
+      if moving_speed_ok(cs) and math.isfinite(cs.steeringAngleDeg):
+        angle = cs.steeringAngleDeg if self.turn_direction == "left" else -cs.steeringAngleDeg
+        self.peak_turn_angle = max(self.peak_turn_angle, angle)
+      if self.peak_turn_angle >= TURN_ENTRY_DEG:
+        # A nearby second turn in the same direction can be less than 45 m away.
+        next_turn |= valid_turn and distance > 12. and distance - previous >= 12.
+        if not valid_turn or next_turn or distance < -5.:
+          self.finish_until = now + TURN_FINISH_SECONDS
+
+    if self.finish_until is not None:
+      # Count only time spent moving after the navigation handoff. Pausing the
+      # finish timer must never move the absolute deadline or refresh stale input.
+      if self.finish_paused_at is not None:
+        self.finish_until += max(0., now - self.finish_paused_at)
+      self.finish_paused_at = now if waiting else None
+      if now >= self.finish_until or not fresh:
+        self.stop(now)
+        self.cancelled = True
+        return
+      self.following_turn_pending |= next_turn
+      direction, distance = self.turn_direction, 0.
+    elif valid_turn:
+      if next_turn or self.following_turn_pending:
+        self.close_following_turn = (direction == self.turn_direction and self.last_request_id is not None and
+                                     near and 0. <= distance <= TURN_MAX_START_DISTANCE)
+        self.following_turn_pending = False
+        self.stop(now)
+        self.turn_direction = direction
+        self.turn_id = uuid4().hex
+        self.last_request_id = None
+        self.cancelled = False
+      self.previous_distance = distance
+      if distance < -5:
+        self.cancelled = True
 
     if self.last_request_id is not None and read_json(self.cancel).get("id") == self.last_request_id:
       self.cancelled = True
 
-    if (not enabled or not valid_turn or cs is None or self.cancelled or
+    if (not enabled or (not valid_turn and self.finish_until is None) or cs is None or self.cancelled or
         not (cs.canValid and cs.blinkerStalkSupported and cs.blinkerStalkValid) or
         str(cs.gearShifter) != "drive"):
       self.stop(now)
@@ -111,7 +129,6 @@ class TbtBlinker:
       width_fraction = min(1., max(0., (lane_width - 2.8) / (3.5 - 2.8)))
       moving_threshold = TURN_START_DISTANCE + width_fraction * (TURN_MAX_START_DISTANCE - TURN_START_DISTANCE)
     speed = cs.vEgo
-    waiting = cs.standstill and abs(speed) < .05 and not cs.gasPressed
     # KYD: keep close consecutive turns on their own original timing.
     advance = 0. if self.close_following_turn else lane_advance(lane_count, direction, speed, waiting)
     moving_threshold = min(TURN_MAX_START_DISTANCE, moving_threshold + advance)
@@ -125,10 +142,9 @@ class TbtBlinker:
     if not math.isfinite(speed) or not (waiting or moving):
       self.stop(now)
       return
-    self.stationary_wait = self.stationary_wait or waiting
 
     stopped_threshold = 40. + min(20., max(0., 4. * (next_road_width - 5.)))
-    # Avoid a fixed minimum distance while crawling: the moving lease is only ten seconds.
+    # Keep three seconds of the moving lease for low-speed left turn entry.
     if waiting:
       threshold = stopped_threshold + advance + (LEFT_WAIT_EXTRA_DISTANCE if direction == "left" else 0.)
     else:
@@ -140,8 +156,11 @@ class TbtBlinker:
         # Extend slow right approaches without advancing the existing high-speed trigger.
         approach = max(abs(speed) * TURN_APPROACH_SECONDS, min(RIGHT_SLOW_DISTANCE, abs(speed) * RIGHT_SLOW_APPROACH_SECONDS))
       threshold = min(moving_threshold, approach + advance)
+      if direction == "left" and not self.close_following_turn:
+        # Do not stack extra lanes onto the low-speed allowance.
+        threshold = max(threshold, min(LEFT_SLOW_DISTANCE, abs(speed) * LEFT_SLOW_SECONDS))
     if self.request_id is None:
-      if not 0 <= distance <= threshold or cs.leftBlinker or cs.rightBlinker:
+      if not 0 <= distance <= threshold + 1e-6 or cs.leftBlinker or cs.rightBlinker:
         return
       self.request_id = self.last_request_id = uuid4().hex
       self.start = now
@@ -161,16 +180,13 @@ class TbtBlinker:
       direction_angle = angle if direction == "left" else -angle
       if distance <= 12.:
         self.peak_turn_angle = max(self.peak_turn_angle, direction_angle)
-      # KYD: after a pronounced turn, confirm wheel return on two distinct 10 Hz samples.
-      # Keep the narrower, longer confirmation for shallow bends and approach corrections.
-      full_turn = self.peak_turn_angle >= FULL_TURN_DEG
-      center_limit, hold = (15., .09) if full_turn else (8., .4)
-      if self.peak_turn_angle >= TURN_ENTRY_DEG and distance <= 8. and abs(angle) <= center_limit:
+      # Brief steering corrections mid-turn must not count as a completed return.
+      if self.peak_turn_angle >= TURN_ENTRY_DEG and distance <= 8. and abs(angle) <= CENTER_DEG:
         sample = now if car_sample_time is None else car_sample_time
         if self.last_center_sample is None or not 0 <= sample - self.last_center_sample <= .25:
           self.centered_since = sample
         self.last_center_sample = sample
-        if sample - self.centered_since >= hold:
+        if sample - self.centered_since >= CENTER_HOLD_SECONDS - 1e-9:
           self.cancelled = True
           self.stop(now)
           return
@@ -179,6 +195,9 @@ class TbtBlinker:
     else:
       self.last_center_sample = None
 
+    # Only a stop during this live request qualifies for the waiting deadline.
+    if now < self.start + TBT_MAX_SECONDS:
+      self.stationary_wait |= waiting
     deadline = self.start + (TBT_WAIT_MAX_SECONDS if self.stationary_wait else TBT_MAX_SECONDS)
     if now >= deadline:
       self.cancelled = True
