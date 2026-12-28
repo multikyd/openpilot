@@ -78,19 +78,20 @@ class Spas2ObserverParser(CANParser):
   def __init__(self, dbc_name, messages, bus):
     super().__init__(dbc_name, messages, bus)
     self._spas2 = CANParser(dbc_name, [("SPAS2", math.nan)], bus)
-    self.stock_spas2_rx_nanos = 0
+    self.stock_spas2 = None
 
   def update(self, strings, sendcan=False):
     updated = super().update(strings, sendcan)
     if not sendcan and self._spas2.update(strings):
-      self.stock_spas2_rx_nanos = self._spas2.ts_nanos["SPAS2"]["COUNTER"]
+      # KYD: publish the counter and its validated ECAN receive time together.
+      self.stock_spas2 = (self._spas2.ts_nanos["SPAS2"]["COUNTER"], int(self._spas2.vl["SPAS2"]["COUNTER"]))
     return updated
 
 
 class CarState(CarStateBase):
   def __init__(self, CP):
     super().__init__(CP)
-    self.stock_spas2_rx_nanos = 0
+    self.stock_spas2 = None
     self.softHoldActive = 0
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
 
@@ -226,7 +227,7 @@ class CarState(CarStateBase):
     cp = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
     cp_alt = can_parsers[Bus.alt] if Bus.alt in can_parsers else None
-    self.stock_spas2_rx_nanos = getattr(cp, "stock_spas2_rx_nanos", 0)
+    self.stock_spas2 = getattr(cp, "stock_spas2", None)
     if any(int(c.safetyParam) & HyundaiSafetyFlags.STATIONARY_BLINKER_TEST for c in self.CP.safetyConfigs):
       self.stock_spas_mode = cp.vl["SPAS1"]["NEW_SIGNAL_2"]
       self.stock_spas_time = cp.ts_nanos["SPAS1"]["NEW_SIGNAL_2"] / 1e9
@@ -748,8 +749,7 @@ class CarState(CarStateBase):
     if not (CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS):
       # KYD: cruise-button history uses this explicitly registered 50 Hz signal.
       msgs.append(("CRUISE_BUTTONS", 50))
-    observe_spas2 = (CP.carFingerprint == CAR.HYUNDAI_IONIQ_5_PE and
-                     any(int(c.safetyParam) & HyundaiSafetyFlags.STATIONARY_BLINKER_TEST for c in CP.safetyConfigs))
+    observe_spas2 = any(int(c.safetyParam) & HyundaiSafetyFlags.STATIONARY_BLINKER_TEST for c in CP.safetyConfigs)
     pt_parser = Spas2ObserverParser if observe_spas2 else CANParser
     return {
       Bus.pt: pt_parser(dbc_name, msgs, can_bus.ECAN),

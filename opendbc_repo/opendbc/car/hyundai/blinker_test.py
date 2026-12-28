@@ -24,28 +24,9 @@ LAMP_TOLERANCE_MS = 60
 LAMP_PAUSE_RANGE = (.15, .25)
 
 
-class SpasPollClock:
-  """One poll per 20 ms slot, with at most 2 ms of phase correction."""
-  PERIOD_NS = 20_000_000
-  JITTER_NS = 2_000_000
-
-  def __init__(self):
-    self.last_ns = None
-    self.due_ns = 0
-
-  def poll(self, now_ns):
-    if self.last_ns is None or now_ns < self.last_ns or now_ns - self.due_ns >= self.PERIOD_NS:
-      # Start a new schedule after a missed slot. Never replay skipped requests.
-      self.due_ns = now_ns
-    elif now_ns - self.last_ns < self.PERIOD_NS - self.JITTER_NS or now_ns < self.due_ns - self.JITTER_NS:
-      return False
-    else:
-      # A late tick used to move the entire schedule by its full delay.
-      # Bound the correction without relaxing the minimum poll interval.
-      self.due_ns = max(self.due_ns, now_ns - self.JITTER_NS)
-    self.last_ns = now_ns
-    self.due_ns += self.PERIOD_NS
-    return True
+# KYD: mirror the Panda directional burst interval. Neutral release is always allowed.
+SPAS_MIN_DIRECTION_NS = 15_000_000
+SPAS_RX_TIMEOUT_NS = 60_000_000
 
 
 class LampCadence:
@@ -202,7 +183,7 @@ class BlinkerTestSender:
             type(expires) in (int, float) and 0 < expires - now <= LEASE_SECONDS + .05)
 
   def update(self, now, cs, cc, supported, stock_spas_active=False, *,
-             source_enabled=True, overtake_lamp=None, lamp_fresh=True, raw_lamps=None):
+             source_enabled=True, overtake_lamp=None, lamp_fresh=True, raw_lamps=None, counter_ready=True):
     """Called at 50Hz. Return 0/3/4 to pack, or None for no test message."""
     req = read_json(self.request_path)
     identity = req.get("id")
@@ -286,7 +267,7 @@ class BlinkerTestSender:
         self.active_id = identity
         self.sent = 0
         result = 0  # explicit neutral first; resets Panda's previous burst after cooldown
-      elif not paused:
+      elif not paused and counter_ready:
         result = 3 if action == "left" else 4
         self.sent += 1
     else:
