@@ -1,6 +1,7 @@
 """Read-only C4 driving UI preview. No control publishers or video storage."""
 import hashlib
 import io
+import ipaddress
 import json
 import logging
 import struct
@@ -16,50 +17,53 @@ PAIR = Path("/dev/shm/kyd-monitor-pair")
 PAIRED = Path("/data/.kyd-drive-monitor")
 PERIOD = 0.1
 MAX_AGE = 0.25
+# Model coordinates start at the camera, but the front bumper is what stops at the line.
+# Estimate (m) for a mount at the top of the IONIQ 5 PE windshield, rounded up: too small draws the line too near.
+CAMERA_TO_BUMPER = 2.2
 
 
-def new_code():
-  code = f"{secrets.randbelow(1000000):06d}"
-  tmp = PAIR.with_name(PAIR.name + secrets.token_hex(8))
-  with tmp.open("x") as f:
-    os.fchmod(f.fileno(), 0o600)
-    json.dump([time.monotonic(), hashlib.sha256(code.encode()).hexdigest()], f)
-  tmp.replace(PAIR)
-  PAIRED.unlink(missing_ok=True)
-  return code
+_HOTSPOT = ipaddress.IPv4Network("192.168.43.0/24")
+_PRIVATE = tuple(ipaddress.IPv4Network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
 
-class Access:
-  def __init__(self):
-    self.attempts = 0
-    self.generation = None
-    self.lock = threading.Lock()
+def direct_view(request):
+  # Use the TCP endpoints, never forwarded addresses. Reject cross-site requests
+  # and hostnames (including DNS rebinding to a private C4 address).
+  if request.headers.get("X-Monitor-View") != "1" or request.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin":
+    return False
+  try:
+    local, port = request.environ["werkzeug.socket"].getsockname()[:2]
+    if request.host != f"{local}:{port}":
+      return False
+    peer = ipaddress.IPv4Address(request.remote_addr)
+    address = ipaddress.IPv4Address(local)
+    if peer == address or not any(peer in net and address in net for net in _PRIVATE):
+      return False
+    # C4 hotspot, or the phone acting as the gateway of C4's Wi-Fi link.
+    # Never grant access to all other clients of a shared Wi-Fi network.
+    routes = Path("/proc/net/route").read_text().splitlines()[1:]
+    for row in routes:
+      fields = row.split()
+      if len(fields) < 8 or fields[0] != "wlan0" or not int(fields[3], 16) & 1:
+        continue
+      if fields[1] == "00000000" and int(fields[3], 16) & 2:
+        if ipaddress.IPv4Address(bytes.fromhex(fields[2])[::-1]) == peer:
+          return True
+      elif local == "192.168.43.1" and peer in _HOTSPOT and fields[1] == "002BA8C0" and fields[7] == "00FFFFFF":
+        return True
+  except (AttributeError, KeyError, OSError, ValueError, TypeError):
+    pass
+  return False
 
-  def check(self, token, pin=None):
-    with self.lock:
-      try:
-        if pin is None:
-          if not token or not token.isascii() or len(token) > 64 or PAIR.exists():
-            return None
-          return token if secrets.compare_digest(hashlib.sha256(token.encode()).hexdigest(), PAIRED.read_text()) else None
-        stamp, digest = json.loads(PAIR.read_text())
-        if self.generation != stamp:
-          self.generation, self.attempts = stamp, 0
-        if self.attempts >= 5 or not 0 <= time.monotonic() - stamp < 120:
-          return None
-        self.attempts += 1
-        if len(pin) != 6 or not secrets.compare_digest(hashlib.sha256(pin.encode()).hexdigest(), digest):
-          return None
-        token = secrets.token_urlsafe(32)
-        tmp = PAIRED.with_name(PAIRED.name + secrets.token_hex(8))
-        with tmp.open("x") as f:
-          os.fchmod(f.fileno(), 0o600)
-          f.write(hashlib.sha256(token.encode()).hexdigest())
-        tmp.replace(PAIRED)
-        PAIR.unlink()
-        return token
-      except (OSError, ValueError, TypeError):
-        return None
+
+def previously_paired(token):
+  # Existing tablets can still use their local registration on another network.
+  if not token or not token.isascii() or len(token) > 64:
+    return False
+  try:
+    return secrets.compare_digest(hashlib.sha256(token.encode()).hexdigest(), PAIRED.read_text())
+  except (OSError, ValueError, TypeError):
+    return False
 
 
 class Braking:
@@ -140,7 +144,7 @@ def telemetry(sm, stamp, braking, width, height, transform, camera_width):
   if distance is not None:
     result['distance'] = distance
     if abs(plan.modelMonoTime * 1e-9 - stamp) <= .15 and fresh('extrinsicsCalibration', 1.):
-      result['line'] = project(sm, distance, width, height, transform, camera_width)
+      result['line'] = project(sm, distance + CAMERA_TO_BUMPER, width, height, transform, camera_width)
   return result
 
 
@@ -256,7 +260,7 @@ class Preview:
 
 def register(app):
   from flask import Response, request, send_file
-  access, preview = Access(), Preview()
+  preview = Preview()
 
   @app.get('/monitor/')
   def monitor():
@@ -266,14 +270,9 @@ def register(app):
                                                   "style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
     return response
 
-  @app.post('/monitor/pair')
-  def pair():
-    token = access.check('', request.headers.get('X-Monitor-Code', ''))
-    return Response(token or '', status=200 if token else 403, headers={'Cache-Control': 'no-store'})
-
   @app.get('/monitor/frame')
   def frame():
-    if not access.check(request.headers.get('X-Monitor-Token', '')):
+    if not direct_view(request) and not previously_paired(request.headers.get('X-Monitor-Token', '')):
       return '', 403
     after = request.args.get('after', 0., type=float)
     start = time.monotonic()

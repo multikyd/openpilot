@@ -19,14 +19,7 @@ strong{font-size:min(7vw,10vh);letter-spacing:-.05em;line-height:1;font-variant-
 #estimate .reading{grid-column:2;grid-row:1/3;color:#ffda77}
 .reading{display:flex;align-items:baseline;gap:.35em;font-size:clamp(11px,1.8vw,20px)}
 #accel{font-size:min(6vw,9vh)}#message{max-width:22vw;font-size:clamp(11px,1.8vw,20px);color:#c6d5e5}
-#pair{position:fixed;inset:0;background:#091522;display:grid;place-items:center;padding:18px;overflow:auto}
 [hidden]{display:none!important}
-form{max-width:470px;width:100%;text-align:center}
-h1{margin:0 0 .45em;font-size:clamp(22px,5vh,40px)}
-p{color:#b8cddd;line-height:1.6}
-input,button{border:0;border-radius:12px;font:600 22px system-ui;padding:12px}
-input{background:#213649;color:white;width:60%;letter-spacing:.18em;text-align:center}button{background:#7adeff;margin-left:8px;color:#071823}
-#error{color:#ffcb73;min-height:1.4em}
 @media(max-aspect-ratio:6/5){#estimate{display:flex;flex-direction:column}#message{max-width:40vw;text-align:center}aside{padding:3vh 2vw}#note{display:none}#estimate small{font-size:3.4vw}}
 @media(min-aspect-ratio:5/2){main{grid-template-columns:minmax(0,1fr) 24vw;grid-template-rows:auto minmax(0,1fr)}aside{grid-column:2;grid-row:1/3;flex-direction:column;padding:3vh 1vw}#estimate{display:flex;flex-direction:column}#message{text-align:center}}
 </style>
@@ -41,21 +34,27 @@ input{background:#213649;color:white;width:60%;letter-spacing:.18em;text-align:c
 <div><small>현재 가속도</small><div class="reading"><strong id="accel">—</strong> m/s²</div></div>
 </aside>
 </main>
-<div id="pair" hidden><form id="register">
-<h1>주행 모니터 연결</h1>
-<p>주차 후 C4 설정 → 기기 → 주행 모니터에서<br>발급한 6자리 번호를 입력하세요.</p>
-<input id="pin" type="text" inputmode="numeric" autocomplete="off" maxlength="6" pattern="[0-9]{6}" required aria-label="연결 번호"><button>연결</button>
-<p id="error"></p><small>같은 기기와 C4 주소에서는 자동 연결됩니다.</small>
-</form></div>
 <script>
 const el=id=>document.getElementById(id), camera=el('camera'), ctx=camera.getContext('2d',{alpha:false});
-let token=localStorage.getItem('kydPreview'), after=0, active=false, generation=0, expire=0, pending;
+let token='';
+try{token=localStorage.getItem('kydPreview')||''}catch{}
+let after=0, active=false, generation=0, expire=0, lost=0, frame, pending;
+const FRESH=250, HOLD=800; // ms: predictions need a fresh frame, the picture may lag briefly.
 function hide(reason){
-  clearTimeout(expire);
+  clearTimeout(expire);clearTimeout(lost);drop();
   camera.hidden=true;el('wait').hidden=false;el('wait').textContent=reason;
   el('live').textContent='연결 대기';el('delay').textContent='—';
   for(const id of ['speed','accel','distance']) el(id).textContent='—';
   el('message').textContent='예측 표시 중지';
+}
+function drop(){if(frame?.close)frame.close();frame=null}
+function paint(){if(frame instanceof ImageData)ctx.putImageData(frame,0,0);else ctx.drawImage(frame,0,0)}
+// Keep the picture through network jitter, but never a stop estimate from an old frame.
+function stale(){
+  if(!frame)return;
+  paint();
+  el('delay').textContent='지연 '+FRESH+' ms 이상';
+  if(el('distance').textContent!=='—'){el('distance').textContent='—';el('message').textContent='영상 지연 · 예측 표시 중지'}
 }
 async function decode(meta,buffer){
   if(meta.kind==='jpeg')return createImageBitmap(new Blob([buffer],{type:'image/jpeg'}));
@@ -76,7 +75,7 @@ async function decode(meta,buffer){
 function show(meta,img,age){
   const w=meta.w,h=meta.h;
   if(camera.width!==w||camera.height!==h){camera.width=w;camera.height=h}
-  if(meta.kind==='jpeg')ctx.drawImage(img,0,0);else ctx.putImageData(img,0,0);
+  drop();frame=img;paint();
   if(meta.line&&meta.distance!=null){
     const [a,b]=meta.line;
     ctx.beginPath();ctx.moveTo(a[0]*w,a[1]*h);ctx.lineTo(b[0]*w,b[1]*h);
@@ -91,13 +90,12 @@ function show(meta,img,age){
   el('distance').textContent=meta.distance==null?'—':Math.round(meta.distance);
   el('message').textContent=meta.distance!=null?(meta.line?'노란 선 · 현재 감속 유지 시':'현재 감속 유지 시 · 위치 표시 불가'):
     ({driving:'신호 정차 대기',braking:'감속 변화 확인 중',waiting:'차량 정보 대기',stopped:'정차 중'}[meta.state]);
-  clearTimeout(expire);
-  expire=setTimeout(()=>hide('영상 지연 · 재연결 중'),Math.max(0,250-age));
+  clearTimeout(expire);clearTimeout(lost);
+  if(age<FRESH)expire=setTimeout(stale,FRESH-age);else stale();
+  lost=setTimeout(()=>hide('영상 지연 · 재연결 중'),HOLD-age);
 }
 async function run(){
   if(active||document.hidden)return;
-  el('pair').hidden=!!token;
-  if(!token)return;
   active=true;
   const id=++generation;
   while(generation===id){
@@ -106,39 +104,30 @@ async function run(){
     const timeout=setTimeout(()=>controller.abort(),1500);
     let pause=0;
     try{
-      const reply=await fetch('frame?after='+after,{cache:'no-store',headers:{'X-Monitor-Token':token},signal:controller.signal});
+      const reply=await fetch('frame?after='+after,{cache:'no-store',headers:{'X-Monitor-View':'1','X-Monitor-Token':token},signal:controller.signal});
       if(generation!==id)return;
       if(reply.status===403){
-        localStorage.removeItem('kydPreview');token=null;active=false;hide('연결 승인 필요');el('pair').hidden=false;return;
-      }
-      if(reply.status===204){hide('C4 주행 화면 대기 중');after=0;pause=350}
+        hide('C4 또는 휴대폰 핫스팟 연결을 확인하세요');pause=1500;
+      }else if(reply.status===204){if(!frame)hide('C4 주행 화면 대기 중');after=0;pause=frame?50:350}
       else{
         if(!reply.ok)throw Error();
         const meta=JSON.parse(reply.headers.get('X-Monitor-Meta'));
         const img=await decode(meta,await reply.arrayBuffer());
+        let kept=false;
         try{
           if(generation!==id)return;
           after=meta.stamp;
           const age=meta.age+Math.max(0,performance.now()-begin-meta.wait);
-          if(Number.isFinite(age)&&age>=0&&age<250)show(meta,img,age);
-          else hide('영상 지연 · 예측 표시 중지');
-        }finally{if(img.close)img.close()}
+          if(Number.isFinite(age)&&age>=0&&age<HOLD){kept=true;show(meta,img,age)}
+        }finally{if(!kept&&img.close)img.close()}
       }
     }catch(e){
       if(generation!==id)return;
-      hide('C4 연결 복구 중…');after=0;pause=900;
+      if(!frame)hide('C4 연결 복구 중…');after=0;pause=frame?100:900;
     }finally{clearTimeout(timeout)}
     if(pause)await new Promise(resolve=>setTimeout(resolve,pause));
   }
 }
-el('register').onsubmit=async e=>{
-  e.preventDefault();el('error').textContent='';
-  try{
-    const reply=await fetch('pair',{method:'POST',headers:{'X-Monitor-Code':el('pin').value}});
-    if(!reply.ok)throw Error();
-    token=await reply.text();localStorage.setItem('kydPreview',token);el('pin').value='';run();
-  }catch{el('error').textContent='연결 실패 · C4에서 번호를 다시 확인하세요'}
-};
 function stop(){generation++;active=false;if(pending)pending.abort();after=0;hide('주행 화면 일시 중지')}
 addEventListener('pagehide',stop);addEventListener('pageshow',run);
 document.addEventListener('visibilitychange',()=>document.hidden?stop():run());

@@ -22,7 +22,6 @@ class MonitorTests(unittest.TestCase):
   def setUp(self):
     root = tempfile.TemporaryDirectory()
     self.addCleanup(root.cleanup)
-    self.enterContext(patch.object(dm, 'PAIR', Path(root.name)/'pin'))
     self.enterContext(patch.object(dm, 'PAIRED', Path(root.name)/'registered'))
     self.sm = Messages(carState=NS(vEgo=10., aEgo=-2., canValid=True, gasPressed=False, brakePressed=False,
                                    leftBlinker=False, rightBlinker=False, standstill=False, steeringAngleDeg=0.),
@@ -54,6 +53,12 @@ class MonitorTests(unittest.TestCase):
     self.sm['carState'].aEgo = -.5
     self.assertNotIn('distance', self.sample(1.4))
 
+  def test_line_is_at_bumper(self):
+    for t in (1., 1.1, 1.2):
+      out = self.sample(t)
+    x = out['distance'] + dm.CAMERA_TO_BUMPER
+    self.assertAlmostEqual(out['line'][0][1], (120*x + 300*1.2) / x / 240)
+
   def test_suppression(self):
     for obj, key, value in [(self.sm['radarState'].leadTwo, 'present', True),
                             (self.sm['kisaNavigation'].signalDisplay, 'straightState', 2),
@@ -64,19 +69,39 @@ class MonitorTests(unittest.TestCase):
     self.sm.sync(3.)
     self.assertNotIn('speed', dm.telemetry(self.sm, 3.4, self.braking, 536, 240, self.transform, 450))
 
-  def test_registration(self):
-    auth = dm.Access()
-    self.assertFalse(auth.check(''))
-    code = dm.new_code()
-    token = auth.check('', code)
-    self.assertTrue(token)
-    self.assertFalse(auth.check('', code))
-    self.assertEqual(dm.Access().check(token), token)
-    code = dm.new_code()
-    self.assertFalse(auth.check(token))
-    for _ in range(5):
-      self.assertFalse(auth.check('', 'invalid'))
-    self.assertFalse(auth.check('', code))
+  def test_existing_tablet(self):
+    self.assertFalse(dm.previously_paired(''))
+    dm.PAIRED.write_text(dm.hashlib.sha256(b'old').hexdigest())
+    self.assertTrue(dm.previously_paired('old'))
+    self.assertFalse(dm.previously_paired('other'))
+
+  def test_direct_hotspots(self):
+    from flask import Flask
+    app = Flask(__name__)
+    dm.register(app)
+    client = app.test_client()
+    page = client.get('/monitor/')
+    self.assertNotIn(b'<form', page.data)
+    page.close()
+    self.assertEqual(client.post('/monitor/pair').status_code, 404)
+
+    def get(local, peer, host=None, **headers):
+      env = {'werkzeug.socket': NS(getsockname=lambda: (local, 5005)), 'REMOTE_ADDR': peer}
+      return client.get('/monitor/frame', base_url=f'http://{host or local}:5005', environ_overrides=env,
+                        headers={'X-Monitor-View':'1', **headers}).status_code
+
+    routes = ('Iface Destination Gateway Flags RefCnt Use Metric Mask\n'
+              'wlan0 002BA8C0 00000000 0001 0 0 0 00FFFFFF\n'
+              'wlan0 00000000 0101A8C0 0003 0 0 0 00000000\n')
+    with patch.object(dm.Preview, 'get', return_value=(time.monotonic(), {}, b'frame')) as read, \
+         patch.object(Path, 'read_text', return_value=routes):
+      self.assertEqual(get('192.168.43.1','192.168.43.20'), 200)
+      self.assertEqual(get('192.168.1.50','192.168.1.1'), 200)
+      self.assertEqual(get('192.168.1.50','192.168.1.51'), 403)
+      self.assertEqual(get('192.168.43.1','192.168.43.20',host='example.org'), 403)
+      self.assertEqual(get('192.168.43.1','192.168.43.20',**{'Sec-Fetch-Site':'cross-site'}), 403)
+      self.assertEqual(get('192.168.43.1','203.0.113.1',**{'X-Forwarded-For':'192.168.43.20'}), 403)
+      self.assertEqual(read.call_count, 2)
 
   def test_viewport(self):
     self.sample(1.)
@@ -125,7 +150,8 @@ class MonitorTests(unittest.TestCase):
     c = app.test_client()
     self.assertEqual(c.get('/monitor/frame').status_code, 403)
     self.assertEqual(c.post('/monitor/frame').status_code, 405)
-    token = c.post('/monitor/pair', headers={'X-Monitor-Code':dm.new_code()}).get_data(as_text=True)
+    token = 'already-paired'
+    dm.PAIRED.write_text(dm.hashlib.sha256(token.encode()).hexdigest())
     headers = {'X-Monitor-Token':token}
     with patch.object(dm.Preview, 'get', return_value=(time.monotonic()-1, {}, b'old')):
       self.assertEqual(c.get('/monitor/frame', headers=headers).status_code, 204)
