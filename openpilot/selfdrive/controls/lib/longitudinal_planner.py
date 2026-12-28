@@ -406,11 +406,7 @@ class LongitudinalPlanner:
 
     self.mpc.set_accel_limits(accel_limits_turns[0], accel_limits_turns[1])
     self.mpc.set_cur_state(self.v_desired_filter.x, self.a_desired)
-    # Keep the driver's selected GAP in carState and the cluster.
-    follow_profile = self.auto_gap.select(
-      sm, self._e2e_long_ready(sm, fresh, reset_state, time.monotonic()),
-      inhibit=(self.fcw or force_slow_decel or self.output_should_stop or sm['modelV2'].action.shouldStop or
-               driving_policy.desireState > .1 or driving_policy.xState in (XState.e2eStop, XState.e2eStopped)))
+    follow_profile = self._select_follow_profile(sm, fresh, reset_state, force_slow_decel, driving_policy)
     # KYD: only pair a recent model preview with the radar frame that used it.
     use_preview = (self.CP.openpilotLongitudinalControl and fresh and sm.all_checks(['modelV2', 'radarState']) and
                    0 < sm['radarState'].mdMonoTime and abs(sm.logMonoTime['modelV2'] - sm['radarState'].mdMonoTime) <= 100_000_000)
@@ -550,10 +546,17 @@ class LongitudinalPlanner:
                          (self.normal_stop_gap.armed and cs.vEgo > .3 and abs(cs.steeringAngleDeg) <= 25.)) and
                         nav.desiredSource != 'bump'))
 
-  def _e2e_long_ready(self, sm, fresh, reset_state, now):
+  def _select_follow_profile(self, sm, fresh, reset_state, force_slow_decel, driving_policy):
+    # KYD: GAP 4 adapts the MPC profile independently of E2E model control.
+    return self.auto_gap.select(
+      sm, self._long_inputs_ready(sm, fresh, reset_state, time.monotonic()),
+      inhibit=(self.fcw or force_slow_decel or self.output_should_stop or sm['modelV2'].action.shouldStop or
+               driving_policy.desireState > .1 or driving_policy.xState in (XState.e2eStop, XState.e2eStopped)))
+
+  def _long_inputs_ready(self, sm, fresh, reset_state, now):
     cs, cc, action = sm['carState'], sm['carControl'], sm['modelV2'].action
     return bool(
-      cs.e2eRequested and cs.e2eMode in (2, 3) and self.CP.openpilotLongitudinalControl and not reset_state and
+      self.CP.openpilotLongitudinalControl and not reset_state and
       cc.longActive and cs.canValid and
       not (cs.gasPressed or cs.brakePressed or cs.steerFaultTemporary or cs.steerFaultPermanent) and
       self.mpc.solution_status == 0 and fresh and
@@ -566,8 +569,9 @@ class LongitudinalPlanner:
                  driving_policy, allow_transition=False):
     cs, action = sm['carState'], sm['modelV2'].action
     now = time.monotonic()
-    self.e2e_long_active = self._e2e_long_ready(sm, fresh, reset_state, now)
-    if not self.e2e_long_active:
+    ready = self._long_inputs_ready(sm, fresh, reset_state, now)
+    self.e2e_long_active = bool(ready and cs.e2eRequested and cs.e2eMode in (2, 3))
+    if not ready:
       self.auto_gap.reset()
     # Apply v1.0 corrections only to the model candidate. A stale preview
     # falls back to the uncorrected model and cannot retain a previous boost.
@@ -761,7 +765,7 @@ class LongitudinalPlanner:
     longitudinalPlan.jerks = self.j_desired_trajectory.tolist()
 
     longitudinalPlan.e2eLongActive = self.e2e_long_active
-    longitudinalPlan.e2eAutoGap = self.auto_gap.level if self.e2e_long_active else 0
+    longitudinalPlan.e2eAutoGap = self.auto_gap.level
     longitudinalPlan.overtakeAdvised = self.pass_advised
     longitudinalPlan.overtakeLampLead = overtake_lamp_lead
     longitudinalPlan.overtakeCountdown = countdown

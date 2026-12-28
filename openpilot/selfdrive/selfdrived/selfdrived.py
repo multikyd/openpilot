@@ -131,7 +131,7 @@ class SelfdriveD:
     self.logged_comm_issue = None
     self.last_comm_issue_log_t = -float("inf")
     self.not_running_prev = None
-    self.personality = self.params.get("LongitudinalPersonality", return_default=True)
+    self.personality = self._read_personality()
     self.recalibrating_seen = False
     self.dm_lockout_set = False
     self.dm_uncertain_alerted = False
@@ -630,6 +630,11 @@ class SelfdriveD:
     self.AM.add_many(self.sm.frame, alerts)
     self.AM.process_alerts(self.sm.frame, clear_event_types)
 
+  def _read_personality(self):
+    # KYD: reject invalid persisted indices before publishing the enum or building alerts.
+    value = self.params.get("LongitudinalPersonality", return_default=True)
+    return value if type(value) is int and value in LONGITUDINAL_PERSONALITY_MAP else log.LongitudinalPersonality.standard
+
   def publish_selfdriveState(self, CS):
     # selfdriveState
     ss_msg = messaging.new_message('selfdriveState')
@@ -684,7 +689,7 @@ class SelfdriveD:
     while not evt.is_set():
       self.chestnut_loading = self.params.get_bool("ChestnutLoading")
       self.chestnut_active = self.params.get("ChestnutActive")
-      self.personality = self.params.get("LongitudinalPersonality", return_default=True)
+      self.personality = self._read_personality()
       time.sleep(0.1)
 
   def run(self):

@@ -177,7 +177,6 @@ class VCruiseHelper:
     self._paddle_slowdown = False
     self._traffic_speed_assist = False
     self._block_speed_raise = False
-    self._following_bars = params.get("LongitudinalPersonality") + 1
     self._nav_command = (0, "", "")
     self._last_nav_command = 0
     self._nav_limit_kph = 200
@@ -190,6 +189,7 @@ class VCruiseHelper:
 
   def _read_kyd_settings(self, speed_conversion):
     params = self._kyd_params
+    self._following_bars = self._gap_index() + 1
     mode = params.get("E2EMode")
     self._e2e_mode = mode if mode in (1, 2, 3) else 3
     always = bool(params.get("E2EAlwaysOn") and getattr(self.CP, "openpilotLongitudinalControl", False))
@@ -280,7 +280,7 @@ class VCruiseHelper:
     car_state.e2eMode = 1 if lateral_only else (self._e2e_mode if self._e2e_requested else 0)
     car_state.useLaneLineSpeed = self._selected_lane_minimum
     car_state.kisaCruise = int(self._traffic_speed_assist)
-    car_state.cruiseGap = self._following_bars if plan.enableSpeedTF >= 0 else int(plan.personality + 1)
+    car_state.cruiseGap = self._following_bars if self._following_bars == 4 or plan.enableSpeedTF >= 0 else int(plan.personality + 1)
     car_state.gasTok = self._accelerator_tapped
 
   def _refresh_kyd_inputs(self, channels):
@@ -486,10 +486,17 @@ class VCruiseHelper:
       self._apply_manual_cancel(disable_steering=self._cancel_policy == 1)
     return target
 
+  def _gap_index(self):
+    # KYD: the fourth selection means Auto. Invalid saved values fall back to Standard.
+    index = self._kyd_params.get("LongitudinalPersonality")
+    return index if type(index) is int and 0 <= index < 4 else 1
+
   def _cycle_gap(self):
     params = self._kyd_params
     max_gap = params.get("MaxFollowingPersonality", return_default=True)
-    gap = (params.get("LongitudinalPersonality") - 1) % max_gap
+    if type(max_gap) is not int or not 1 <= max_gap <= 4:
+      max_gap = 3
+    gap = (self._gap_index() - 1) % max_gap
     self._following_bars = gap + 1
     params.put("LongitudinalPersonality", gap)
 

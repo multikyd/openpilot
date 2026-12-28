@@ -25,18 +25,19 @@ class TestE2E(unittest.TestCase):
     # Exercise the planner method without loading the platform MPC solver.
     path = Path(__file__).parents[1] / 'lib/longitudinal_planner.py'
     tree = ast.parse(path.read_text(encoding='utf8'))
-    methods = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in ('_apply_e2e', '_e2e_long_ready')]
+    methods = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in ('_apply_e2e', '_long_inputs_ready', '_select_follow_profile')]
     scope = dict(valid_preview=valid_preview, math=math, time=NS(monotonic=lambda: 10.), ModelConstants=NS(IDX_N=33),
-                 XState=NS(e2eStopped=5, e2eCruise=2, lead=0), TrafficState=NS(red=1, green=2),
+                 XState=NS(e2eStop=4, e2eStopped=5, e2eCruise=2, lead=0), TrafficState=NS(red=1, green=2),
                  ACCEL_MIN=-3.5, ACCEL_MAX=2., apply_lead_gap_cap=apply_lead_gap_cap)
     exec(compile(ast.Module(body=methods, type_ignores=[]), str(path), 'exec'), scope)
     cls.apply = staticmethod(scope['_apply_e2e'])
-    cls.ready = staticmethod(scope['_e2e_long_ready'])
+    cls.ready = staticmethod(scope['_long_inputs_ready'])
+    cls.select_gap = staticmethod(scope['_select_follow_profile'])
 
   def setUp(self):
     self.planner = NS(accel_boost=AccelBoost(.05), curve_speed=CurveSpeed(.05), CP=NS(openpilotLongitudinalControl=True), mpc=NS(solution_status=0),
                       output_should_stop=False, dt=.05, output_a_target=0.)
-    self.planner._e2e_long_ready = lambda *args: self.ready(self.planner, *args)
+    self.planner._long_inputs_ready = lambda *args: self.ready(self.planner, *args)
     self.planner.auto_gap = E2EAutoGap()
     self.planner.lead_transition = LeadTransition()
     self.planner.signal_launch_assist = SignalLaunchAssist()
@@ -205,6 +206,43 @@ class TestE2E(unittest.TestCase):
     self.action.shouldStop = True
     self.assertEqual(tick(.8), .1)
     self.assertTrue(self.planner.output_should_stop)
+
+  def test_normal_gap_four_adapts_without_applying_model_acceleration(self):
+    profiles = log.LongitudinalPersonality
+    self.cs.e2eRequested, self.cs.e2eMode = False, 0
+    self.sm['selfdriveState'].personality = profiles.moreRelaxed
+    self.sm.valid = {}
+    self.cs.aEgo = self.policy.desireState = 0.
+    self.cs.leftBlinker = self.cs.rightBlinker = False
+    lead = NS(present=True, radar=True, radarTrackId=7, dRel=25., vRel=0., aLeadK=0.)
+    self.sm['radarState'].leadOne = lead
+    clock = self.apply.__globals__['time']
+    self.addCleanup(setattr, clock, 'monotonic', clock.monotonic)
+    clock.monotonic = lambda: self.sm.logMonoTime['radarState']*1e-9
+
+    def frames(count, kph):
+      self.cs.vEgo = lead.vLead = kph / 3.6
+      for _ in range(count):
+        for key in self.sm.logMonoTime:
+          self.sm.logMonoTime[key] += 50_000_000
+        profile = self.select_gap(self.planner, self.sm, True, False, False, self.policy)
+        result = self.apply(self.planner, self.sm, True, False, .5, .2, 20., 0., profile, self.policy)
+        self.assertFalse(self.planner.e2e_long_active)
+        self.assertEqual(result, (.2, 20., 0.))
+      return profile
+
+    self.assertEqual(frames(1, 10), profiles.relaxed)
+    self.assertEqual(frames(45, 10), profiles.standard)
+    self.assertEqual(frames(45, 10), profiles.aggressive)
+    lead.aLeadK = -1.
+    self.assertEqual(frames(1, 10), profiles.relaxed)
+    self.assertEqual(self.sm['selfdriveState'].personality, profiles.moreRelaxed)
+    self.assertEqual(self.select_gap(self.planner, self.sm, False, False, False, self.policy), profiles.moreRelaxed)
+    self.assertEqual(self.planner.auto_gap.level, 0)
+    for manual in (profiles.aggressive, profiles.standard, profiles.relaxed):
+      self.sm['selfdriveState'].personality = manual
+      self.assertEqual(frames(1, 30), manual)
+      self.assertEqual(self.planner.auto_gap.level, 0)
 
   def test_auto_gap_sequence_and_release(self):
     profiles = log.LongitudinalPersonality
