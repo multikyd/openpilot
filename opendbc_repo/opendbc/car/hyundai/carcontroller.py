@@ -103,7 +103,7 @@ class CarController(CarControllerBase):
     self.spas_sender = self.blinker_test
 
     self.stock_spas2_rx_nanos = 0
-    self.next_tbt_frame = None
+    self.next_auto_signal_frame = None
     self.last_spas2_rx = None
     self.last_spas2_tx_counter = None
     self.last_spas_direction_ns = None
@@ -452,13 +452,13 @@ class CarController(CarControllerBase):
     return can_sends
 
   def _create_kyd_blinker_messages(self, CC, CS, lka_steering, camera_scc, now_nanos):
-    # Keep the normal even-frame cadence outside an active navigation burst.
+    # Keep the normal even-frame cadence outside navigation and overtake bursts.
     if self.blinker_test is None:
       return []
-    if self.next_tbt_frame is not None:
-      if self.frame < self.next_tbt_frame:
+    if self.next_auto_signal_frame is not None:
+      if self.frame < self.next_auto_signal_frame:
         return []
-      self.next_tbt_frame = None
+      self.next_auto_signal_frame = None
     elif self.frame % 2:
       return []
     now = now_nanos / 1e9
@@ -485,11 +485,13 @@ class CarController(CarControllerBase):
     test_command = self.spas_sender.update(now, CS.out, CC, test_supported, stock_active, source_enabled=source_enabled,
                                            overtake_lamp=raw_left, lamp_fresh=lamp_fresh, raw_lamps=raw_lamps,
                                            counter_ready=ready and interval_ok)
-    if sender is self.tbt_blinker and test_supported and sender.clear_frames:
+    auto_signal = sender is self.tbt_blinker or sender is self.overtake_signal_test
+    if auto_signal and test_supported and sender.clear_frames:
       # Retry a missed stock sample or interval on the next tick. Rebase the
       # 50 Hz cadence on each command, including neutral release packets.
-      deferred = test_command is None and sender.active_id is not None and not (ready and interval_ok)
-      self.next_tbt_frame = self.frame + (1 if deferred else 2)
+      deferred = (test_command is None and sender.active_id is not None and
+                  sender.cadence.retry_at is None and not (ready and interval_ok))
+      self.next_auto_signal_frame = self.frame + (1 if deferred else 2)
     if test_command is None or not test_supported:
       return []
     if ready:
