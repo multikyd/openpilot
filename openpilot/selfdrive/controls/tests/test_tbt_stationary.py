@@ -39,6 +39,30 @@ class TestStationaryTbt(unittest.TestCase):
     self.requester.update(now, code, distance, .1, self.cs, True, next_road_width=width, lane_count=lanes, lane_width=lane_width)
     return sender.read_json(self.path)
 
+  def test_garage_requires_two_distinct_fixes_and_new_guidance(self):
+    class Messages(dict):
+      valid = alive = {"gps": True}
+      logMonoTime = {"gps": 100_000_000_000}
+
+    sm = Messages(gps=NS(hasFix=False, horizontalAccuracy=1., latitude=37., longitude=127.))
+    ready = self.requester.position_ready
+    for code in (12, 13):
+      self.requester.update(100., code, 10., .1, self.cs, True, position_ready=ready(100., sm, "gps", 100.))
+      self.assertFalse(self.path.exists())
+    sm["gps"].hasFix = True
+    self.assertFalse(ready(100., sm, "gps", 100.))
+    self.assertFalse(ready(100.1, sm, "gps", 100.1))
+    sm.logMonoTime["gps"] += 200_000_000
+    self.assertFalse(ready(100.3, sm, "gps", 100.1))
+    self.assertTrue(ready(100.4, sm, "gps", 100.3))
+    self.assertEqual(self.request(10., now=100.4)["action"], "right")
+    self.requester.update(100.5, 12, 25., .1, self.cs, True, position_ready=False)
+    self.assertEqual(sender.read_json(self.path)["action"], "off")
+    self.assertFalse(ready(102., sm, "gps", 102.))
+    sm["gps"].horizontalAccuracy = 99.
+    sm.logMonoTime["gps"] = 102_000_000_000
+    self.assertFalse(ready(102., sm, "gps", 102.))
+
   def test_scc_stop_without_driver_brake_or_op_long_requests_and_sends(self):
     req = self.request()
     self.assertEqual(req['action'], 'right')

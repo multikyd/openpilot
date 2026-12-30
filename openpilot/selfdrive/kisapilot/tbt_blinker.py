@@ -54,6 +54,25 @@ class TbtBlinker:
     self.last_center_sample = None
     self.cancelled = False
 
+    self.fix_stamp = self.fix_ready_at = None
+
+  def position_ready(self, now, sm, service, instruction_time):
+    # KYD: cached route coordinates and simulated phone positions are not a GPS fix.
+    gps = sm[service]
+    stamp = sm.logMonoTime[service] * 1e-9
+    if not (sm.valid[service] and sm.alive[service] and gps.hasFix and
+            0. < gps.horizontalAccuracy <= 15. and 0. <= now-stamp <= 1. and
+            -90. <= gps.latitude <= 90. and -180. <= gps.longitude <= 180. and
+            (gps.latitude or gps.longitude)):
+      self.fix_stamp = self.fix_ready_at = None
+      return False
+    if self.fix_stamp is None or not 0. <= stamp-self.fix_stamp <= 1.:
+      self.fix_ready_at = None
+    elif stamp > self.fix_stamp and self.fix_ready_at is None:
+      self.fix_ready_at = stamp
+    self.fix_stamp = stamp
+    return self.fix_ready_at is not None and instruction_time >= self.fix_ready_at
+
   def stop(self, now):
     if self.request_id is not None:
       write_json(self.request, {"id": self.request_id, "action": "off", "start": now,
@@ -66,7 +85,10 @@ class TbtBlinker:
       self.centered_since = None
       self.last_center_sample = None
 
-  def update(self, now, code, distance, age, cs, enabled, *, next_road_width=0, lane_width=0., lane_count=0, car_sample_time=None):
+  def update(self, now, code, distance, age, cs, enabled, *, position_ready=True, next_road_width=0, lane_width=0., lane_count=0, car_sample_time=None):
+    # KYD: keep an existing maneuver through brief dropouts, but never start a new one.
+    if not position_ready and self.request_id is None:
+      return
     waiting = cs is not None and cs.standstill and abs(cs.vEgo) < .05 and not cs.gasPressed
     fresh = math.isfinite(distance) and 0 <= age <= 2. and code not in (None, -1)
     valid_turn = fresh and code in (12, 13, 16, 19)
@@ -160,7 +182,7 @@ class TbtBlinker:
         # Do not stack extra lanes onto the low-speed allowance.
         threshold = max(threshold, min(LEFT_SLOW_DISTANCE, abs(speed) * LEFT_SLOW_SECONDS))
     if self.request_id is None:
-      if not 0 <= distance <= threshold + 1e-6 or cs.leftBlinker or cs.rightBlinker:
+      if not position_ready or not 0 <= distance <= threshold + 1e-6 or cs.leftBlinker or cs.rightBlinker:
         return
       self.request_id = self.last_request_id = uuid4().hex
       self.start = now

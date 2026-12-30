@@ -1136,6 +1136,7 @@ class NavigationGuidance:
                               tbt_now-self.tbt_blinker_stamp, CS,
                               self.params.get_bool("NavTurnSignalExperiment") and
                               tbt_fresh('carState') and tbt_fresh('selfdriveState'),
+                              position_ready=self.tbt_blinker.position_ready(tbt_now, sm, gps_service, self.tbt_blinker_stamp),
                               next_road_width=self.nTBTNextRoadWidth, lane_width=lane_width,
                               lane_count=self.turn_speed.lanes, car_sample_time=sm.recv_time["carState"])
     except OSError:

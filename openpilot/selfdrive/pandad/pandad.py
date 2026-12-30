@@ -84,7 +84,10 @@ def main() -> None:
       # run real pandad
       os.environ['MANAGER_DAEMON'] = 'pandad'
       process = subprocess.Popen(["./pandad"], cwd=os.path.join(BASEDIR, "openpilot/selfdrive/pandad"))
-      process.wait()
+      status = process.wait()
+      # KYD: propagate a failed native handoff to the manager.
+      if do_exit and status != 0:
+        raise SystemExit(1)
     except Exception:
       cloudlog.exception("pandad.uncaught_exception")
 

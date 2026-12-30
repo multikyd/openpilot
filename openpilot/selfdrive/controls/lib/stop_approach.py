@@ -237,7 +237,19 @@ class LeadTransition:
     # Both approaches follow the same radar track. Carry the ramp across the
     # transition, clipping it immediately to the current braking requirement.
     self.approach_trim = min(.4, self.approach_trim+.6*dt, max(0., -candidate-braking))
-    return candidate+self.approach_trim
+    # KYD: only taper excess E2E braking on a confirmed, slow queue. Keep
+    # the original result when there is no surplus beyond a 2.5 m stop.
+    result = candidate+self.approach_trim
+    if (gap == 2.5 and self.slow_approach >= .3 and now-stamp <= .1 and
+        .3 < speed <= 2.5 and 3.25 < lead.dRel <= 7. and lead.modelProb >= .98 and
+        abs(lead.dPath) <= .5 and abs(lead.vLead-speed-lead.vRel) <= .25 and
+        -.05 <= lead.vLead <= .9 and -.75 < lead.aLeadK <= .2 and result < -.1):
+      room = lead.dRel - 2.5 - .35*closing
+      needed = 1.15*closing**2/(2.*max(.01, room))
+      cushion = min(.12, .35*(self.slow_approach-.3), .3*(lead.dRel-3.25), .4*(speed-.3))
+      if room > 0. and needed < .85:
+        result = max(result, min(-max(.1, needed), result+cushion))
+    return result
 
 
 class TerminalStopRelease:
