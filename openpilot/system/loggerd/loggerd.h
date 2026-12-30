@@ -59,8 +59,9 @@ struct EncoderSettings {
     }
   }
 
+  // KYD: record the bookmark preview at 1 Mbps independently of the main and live streams.
   static EncoderSettings QcamEncoderSettings() {
-    return EncoderSettings{.encode_type = cereal::EncodeIndex::Type::QCAMERA_H264, .bitrate = 256'000, .gop_size = 15};
+    return EncoderSettings{.encode_type = cereal::EncodeIndex::Type::QCAMERA_H264, .bitrate = 1'000'000, .gop_size = 15};
   }
 
   static EncoderSettings StreamEncoderSettings() {

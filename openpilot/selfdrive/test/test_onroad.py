@@ -103,7 +103,7 @@ TIMINGS = {
 LOGS_SIZE = {  # MB per segment
   "qlog.zst": 0.5,
   "rlog.zst": 8.1,
-  "qcamera.ts": 2.3,
+  "qcamera.ts": 8.0,  # KYD: 1 Mbps video plus MPEG-TS overhead
 }
 LOGS_SIZE.update(dict.fromkeys(['ecamera.hevc', 'fcamera.hevc', 'dcamera.hevc'], 76.5))
 
