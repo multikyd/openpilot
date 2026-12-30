@@ -20,7 +20,7 @@ from openpilot.selfdrive.controls.lib.bump_brake_entry import BumpBrakeEntry
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost, valid_preview
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.cutin_anticipation import CutInAnticipation
-from openpilot.selfdrive.controls.lib.lead_gap_reserve import DistantLeadApproach, LeadGapReserve, NormalStopGap, apply_lead_gap_cap, brake_light_accel_cap
+from openpilot.selfdrive.controls.lib.lead_gap_reserve import DistantLeadApproach, LeadBrakePreview, LeadGapReserve, NormalStopGap, apply_lead_gap_cap, brake_light_accel_cap
 from openpilot.selfdrive.controls.lib.turn_exit_recovery import TurnExitRecovery
 from openpilot.selfdrive.controls.lib.launch_follow import LaunchFollow
 from openpilot.selfdrive.controls.lib.stop_approach import LeadTransition
@@ -87,6 +87,7 @@ class LongitudinalPlanner:
     self.lead_gap_reserve = LeadGapReserve()
     self.distant_approach = DistantLeadApproach()
     self.normal_stop_gap = NormalStopGap()
+    self.lead_brake_preview = LeadBrakePreview()
     self.turn_exit_recovery = TurnExitRecovery()
     self.launch_follow = LaunchFollow()
     self._launch_follow_active = False
@@ -535,6 +536,17 @@ class LongitudinalPlanner:
       output_a_target, output_v_target_now, output_j_target = apply_lead_gap_cap(
         output_a_target, output_v_target_now, output_j_target, light_cap,
         cs.vEgo, action_t, self.output_a_target, self.dt)
+    # KYD: preserve the existing low-speed cap and apply the preview before E2E takes the lower target.
+    preview_cap = self.lead_brake_preview.update(
+      sm['leadBrakeObservation'] if sm.valid.get('leadBrakeObservation', False) else None,
+      sm['radarState'].leadOne, cs.vEgo, now, sm.logMonoTime['radarState']*1e-9,
+      output_a_target, self.output_a_target, self.dt,
+      enabled=(gap_ready and not self.output_should_stop and not self.fcw and not force_slow_decel and
+               not (cs.steeringPressed or cs.leftBlinker or cs.rightBlinker or cs.softHoldActive) and
+               abs(cs.steeringAngleDeg) < 20. and self._long_inputs_ready(sm, fresh, reset_state, time.monotonic())))
+    output_a_target, output_v_target_now, output_j_target = apply_lead_gap_cap(
+      output_a_target, output_v_target_now, output_j_target, preview_cap,
+      cs.vEgo, action_t, self.output_a_target, self.dt)
     self.output_a_target, self.output_v_target_now, self.output_j_target_now = self._apply_e2e(
       sm, fresh, reset_state, action_t, output_a_target, output_v_target_now, output_j_target, follow_profile,
       driving_policy,

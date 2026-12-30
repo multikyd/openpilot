@@ -250,6 +250,61 @@ def brake_light_accel_cap(observation, lead, speed, now, previous_accel, dt):
   return max(0., previous_accel - .6 * dt)
 
 
+class LeadBrakePreview:
+  """KYD: ease off for a matched lamp, then follow sustained radar deceleration."""
+  def __init__(self):
+    self.reset()
+
+  def reset(self):
+    self.track = self.stamp = self.since = self.cap = None
+    self.samples = 0
+
+  def update(self, obs, lead, speed, now, radar_time, planned, previous, dt, *, enabled):
+    if (not enabled or not lead.present or not lead.radar or lead.radarTrackId < 0 or
+        not all(math.isfinite(x) for x in (speed, now, radar_time, planned, previous, dt, lead.dRel,
+                                         lead.vRel, lead.vLead, lead.aLeadK, lead.modelProb, lead.dPath)) or
+        not 0. < dt <= .1 or not 0. <= now-radar_time <= .1 or not 1. <= speed <= 60./3.6 or
+        not 3. <= lead.dRel <= max(14., 2.2*speed) or lead.modelProb < .95 or abs(lead.dPath) > .65 or
+        lead.vLead <= .4 or abs(lead.vLead-speed-lead.vRel) > .5):
+      self.reset()
+      return None
+
+    if self.track != lead.radarTrackId or not 0. <= radar_time-self.stamp <= .12:
+      self.reset()
+    new_sample = radar_time != self.stamp
+    self.track, self.stamp = lead.radarTrackId, radar_time
+    lit = (obs is not None and obs.braking and obs.radarTrackId == self.track and
+           0 <= round(now*1e9)-obs.frameMonoTime <= 250_000_000 and abs(obs.distance-lead.dRel) <= 1.5)
+    slowing = lead.aLeadK <= -.5 and lead.vRel <= -.1
+    if not slowing:
+      self.since = None
+      self.samples = 0
+    elif new_sample:
+      if self.since is None:
+        self.since = radar_time
+      self.samples += 1
+
+    # Repeated reads of one radar frame cannot build confirmation time.
+    confirmed = self.samples >= 3 and radar_time-self.since >= .1
+    if lit and lead.vRel <= .5 and lead.aLeadK <= .1:
+      target = -min(.45, -.35*lead.aLeadK) if confirmed else 0.
+      if confirmed and self.cap is not None:
+        target = min(target, self.cap + .8*dt)
+      cap = max(target, previous - .9*dt)
+    elif self.cap is not None:
+      # Unwind a transient limit on the same track without requesting new braking.
+      cap = max(self.cap, previous) + .8*dt
+      if not confirmed:
+        cap = max(0., cap)
+    else:
+      return None
+
+    # Limit the correction against this cycle's plan and never weaken a stronger stop.
+    cap = max(planned - .2, cap)
+    self.cap = cap if cap < planned else None
+    return self.cap
+
+
 class NormalStopGap:
   """Comfort stop assistance for a continuous radar lead."""
   def __init__(self):

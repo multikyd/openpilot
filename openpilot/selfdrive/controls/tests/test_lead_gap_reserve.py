@@ -1,7 +1,60 @@
 import unittest
 from types import SimpleNamespace
 
-from openpilot.selfdrive.controls.lib.lead_gap_reserve import LeadGapReserve, apply_lead_gap_cap, brake_light_accel_cap
+from openpilot.selfdrive.controls.lib.lead_gap_reserve import LeadBrakePreview, LeadGapReserve, apply_lead_gap_cap, brake_light_accel_cap
+
+
+class TestLeadBrakePreview(unittest.TestCase):
+  def setUp(self):
+    self.preview = LeadBrakePreview()
+    self.lead = SimpleNamespace(present=True, radar=True, radarTrackId=7, dRel=22., vLead=14.6,
+                                dPath=.1, modelProb=.99, vRel=-.4, aLeadK=-1.)
+
+  def tick(self, ms, *, stamp=None, previous=0., plan=.1, enabled=True, lit=True, speed=15.):
+    now = 10. + ms/1000
+    obs = SimpleNamespace(braking=lit, radarTrackId=7, distance=22., frameMonoTime=10_000_000_000 + ms*1_000_000)
+    return self.preview.update(obs, self.lead, speed, now, now if stamp is None else stamp,
+                               plan, previous, .05, enabled=enabled)
+
+  def test_coast_before_radar_braking(self):
+    self.lead.aLeadK = self.lead.vRel = 0.
+    self.lead.vLead = 15.
+    self.assertAlmostEqual(self.tick(0, previous=.1), .055)
+    for t in range(50, 500, 50):
+      self.assertEqual(self.tick(t), 0.)
+
+  def test_distinct_radar_frames_and_recovery(self):
+    self.assertEqual(self.tick(0), 0.)
+    self.assertEqual(self.tick(50, stamp=10.), 0.)
+    self.assertEqual(self.tick(105), 0.)
+    self.assertAlmostEqual(self.tick(155), -.045)
+    self.assertAlmostEqual(self.tick(205, lit=False, previous=-.045), -.005)
+    self.assertIsNone(self.tick(255, plan=-2., previous=-.005))
+
+  def test_reset_on_override_and_track_change(self):
+    self.tick(0)
+    self.tick(50)
+    self.assertIsNone(self.tick(110, enabled=False))
+    self.assertEqual(self.tick(160), 0.)
+    self.lead.radarTrackId = 8
+    self.assertIsNone(self.tick(215, previous=.2, plan=.2))
+
+  def test_radar_alone_and_invalid_inputs(self):
+    for ms in range(0, 500, 50):
+      self.assertIsNone(self.tick(ms, lit=False))
+    self.assertIsNone(self.tick(500, stamp=10.2))
+    self.assertIsNone(self.tick(550, speed=17.))
+    self.lead.dPath = float("nan")
+    self.assertIsNone(self.tick(600))
+
+  def test_bound_and_stronger_braking(self):
+    prev = 0.
+    for t in range(0, 1000, 50):
+      cap = self.tick(t, previous=prev, plan=0.)
+      prev = 0. if cap is None else cap
+      self.assertGreaterEqual(prev, -.2)
+    self.assertLess(prev, 0.)
+    self.assertIsNone(self.tick(1000, previous=prev, plan=-1.5))
 
 
 class TestLeadGapReserve(unittest.TestCase):
