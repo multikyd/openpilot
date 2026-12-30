@@ -11,7 +11,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.controls.radard import RADAR_TO_CAMERA
 from openpilot.selfdrive.ui.onroad.brake_vehicle_model import BrakeVehicleModel, fuse_observation, lamp_projection_valid
 from openpilot.selfdrive.ui.onroad.brake_lights import (AdaptiveLamps, Observation, VehicleOutline, aligned_projection, copy_nv12_roi,
-                                                        nv12_crop, on_vehicle, project_search, reproject_box)
+                                                        nv12_crop, on_vehicle, project_display, project_search, reproject_box)
 
 
 # KYD: Track a radar lead in the displayed camera and publish brake-light observations.
@@ -37,6 +37,7 @@ class BrakeLightOverlay:
     self.label_cache = None
     self.pending_sample = None
     self.vehicle_model = BrakeVehicleModel()
+    self.last_outline = None
     self.last_vehicle_status = None
     self.last_vehicle_log = -10.
     self.model_roi = None
@@ -44,6 +45,7 @@ class BrakeLightOverlay:
     self.brake_observation_active = False
 
   def clear(self):
+    self.last_outline = None
     self.vehicle_model.clear()
     self.model_roi = None
     if self.previous is not None or self.display is not None:
@@ -166,10 +168,14 @@ class BrakeLightOverlay:
       self.clear()
       return
     ground = float(np.interp(distance, model.position.x, model.position.z))+height[0]
-    roi = project_search(config.intrinsics @ calibration, distance, float(lead.yRel), ground,
-                         (frame.height, frame.width))
+    projection = (config.intrinsics @ calibration, distance, float(lead.yRel), ground, (frame.height, frame.width))
+    roi = project_search(*projection)
     if roi is None:
       self.clear()
+      # No detection job, label or brake observation outside the original search limits.
+      estimate = project_display(*projection)
+      if estimate is not None:
+        self._draw_outline(view, rect, estimate, None, False, now)
       return
     current = (now, distance, float(lead.yRel), float(lead.vRel), int(lead.radarTrackId), stream)
     context = (stream, tuple(np.round(calibration.ravel(), 3)))
@@ -257,6 +263,27 @@ class BrakeLightOverlay:
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lead_lamps")
       self.pending = self.pool.submit(process)
       self.last_submit, self.last_frame = now, camera_key
+    # KYD: all input to lamp detection and control has already been selected.
+    shown = self.latest_observation(now)
+    detected = model_body
+    if detected is None and self.display is not None and 0 <= now-self.display[0] <= .35:
+      body = self.display[4] if len(self.display) > 4 else None
+      if body is not None:
+        found_roi, step = self.display[1:3]
+        detected = reproject_box(body, (0, 0, found_roi[2]/step, found_roi[3]/step), roi)
+    self._draw_outline(view, rect, roi, detected, shown is not None and shown.state == 'ON', now)
+
+  def _draw_outline(self, view, rect, roi, detected, braking, now):
+    # Rendering failures must not clear valid brake observations.
+    try:
+      self._paint_outline(view, rect, roi, detected, braking, now)
+    except Exception:
+      if now >= getattr(self, 'next_draw_log', 0.):
+        self.next_draw_log = now + 30.
+        cloudlog.exception("lead_outline_draw_error")
+
+  def _paint_outline(self, view, rect, roi, detected, braking, now):
+    frame = view.frame
     transform = view._calc_frame_matrix(rect)
     sx, sy = rect.width*transform[0, 0]/frame.width, rect.height*transform[1, 1]/frame.height
     ox = rect.x+(rect.width-frame.width*sx)/2+transform[0, 2]*rect.width/2
@@ -264,25 +291,33 @@ class BrakeLightOverlay:
     def screen(box):
       x, y, w, h = box
       return rl.Rectangle(float(ox+x*sx), float(oy+y*sy), float(w*sx), float(h*sy))
-    # A projected search region must not masquerade as a detected vehicle edge.
-    if self.show_search:
+    if self.show_search and self.model_roi is not None:
       rl.draw_rectangle_lines_ex(screen(roi), 1., rl.Color(65,220,245,90))
-    shown = self.latest_observation(now)
-    display_state = shown.state if shown is not None else 'UNKNOWN'
-    # Cyan means detected vehicle, not a confirmed brake-OFF classification.
-    # Only positive brake evidence changes the outline to orange.
-    color = rl.Color(255,145,0,255) if display_state == 'ON' else rl.Color(0,220,255,255)
-    def draw_vehicle(box):
-      bounds = screen(box)
+    if detected is not None:
+      self.last_outline = (now, roi, detected)
+    elif self.last_outline is not None:
+      # Bridge a brief miss from the last measured box, never from a held frame.
+      captured, previous, body = self.last_outline
+      if 0 <= now-captured <= .30 and aligned_projection(previous, roi, .25):
+        detected = reproject_box(body, previous, roi)
+      else:
+        self.last_outline = None
+
+    if detected is not None:
+      bounds = screen(detected)
+      color = rl.Color(255,145,0,255) if braking else rl.Color(0,220,255,255)
       rl.draw_rectangle_lines_ex(bounds, 8., rl.Color(0,0,0,230))
       rl.draw_rectangle_lines_ex(bounds, 5., color)
-    if model_body is not None:
-      draw_vehicle(model_body)
-    if self.display is None or now-self.display[0] > .35:
       return
-    body = self.display[4] if len(self.display) > 4 else None
-    if body is not None and model_body is None:
-      found_roi, step = self.display[1:3]
-      draw_vehicle(reproject_box(body, (0, 0, found_roi[2]/step, found_roi[3]/step), roi))
-    # Individual lamp locations remain internal observations/label metadata.
-    # Only the whole vehicle outline carries the displayed ON/OFF/UNKNOWN state.
+
+    # Approximate a 1.8 m wide vehicle inside the 2.2 m search plane.
+    x, y, w, h = roi
+    bounds = screen((x+w*.09, y+h*.16, w*.82, h*.81))
+    color = rl.Color(255,145,0,180) if braking else rl.Color(110,220,255,170)
+    x, y, w, h = bounds.x, bounds.y, bounds.width, bounds.height
+    for dx, dy in ((w, 0.), (0., h)):
+      count = max(2, min(12, round((dx+dy)/18)))
+      for i in range(count):
+        a, b = i/count, (i+.65)/count
+        for ox, oy in ((x, y), (x+w-dx, y+h-dy)):
+          rl.draw_line_ex(rl.Vector2(ox+a*dx, oy+a*dy), rl.Vector2(ox+b*dx, oy+b*dy), 3., color)
