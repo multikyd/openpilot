@@ -12,7 +12,8 @@ def load_methods():
   # Isolate the actual methods from platform-only cereal and hardware dependencies.
   env = dict(math=math, DT_MDL=.05, BLINKER_LEFT=1, LaneChangeState=NS(off=0, preLaneChange=1, laneChangeStarting=2),
              LaneChangeDirection=NS(left=1, right=2), TurnDirection=NS(none=0))
-  for filename, names in (("overtake_traffic.py", {"_left_conflict"}),
+  for filename, names in (("overtake_plan.py", {"overtake_request_distance"}),
+                          ("overtake_traffic.py", {"_left_conflict"}),
                           ("desire_helper.py", {"_observe_overtake", "_advance_lane_change"})):
     tree = ast.parse((LIB / filename).read_text(encoding="utf8"))
     methods = [f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) and f.name in names]
@@ -33,14 +34,14 @@ class TestOvertakeObservation(unittest.TestCase):
     self.cs.leftBlinker = self.cs.rightBlinker = False
     self.rear = NS(present=True, radar=True, dPath=3.5, dRel=-65., vLead=27., radarTrackId=2)
     self.radar = NS(frontRadarLeadsLeft=[], leadsLeft=[self.rear],
-                    leadOne=NS(present=True, radar=True, dRel=40., modelProb=.95, radarTrackId=1))
-    self.dh = NS(overtake_test_enabled=True, overtake_sim_lead=-1, overtake_advised=True, overtake_sim_frames=0, desireLog="ATC", lane_change_state=0, turn_direction=0,
+                    leadOne=NS(present=True, radar=True, dRel=40., vLead=22., modelProb=.95, radarTrackId=1))
+    self.dh = NS(overtake_auto_enabled=False, overtake_test_enabled=True, overtake_sim_lead=-1, overtake_advised=True, overtake_sim_frames=0, desireLog="ATC", lane_change_state=0, turn_direction=0,
                  desire_disable_count=0, available_left_lane=True, blindspot_detected_counter=0, laneChangeNeedTorque=0,
                  next_lane_change=False, laneChangeDelay=.1, lane_change_direction=0, desire=0)
 
   def step(self, busy=False, active=True):
     before = vars(self.dh).copy()
-    METHODS["_observe_overtake"](self.dh, self.cs, self.radar, active, busy)
+    METHODS["_observe_overtake"](self.dh, self.cs, self.radar, active, busy, 1.3)
     for key, value in before.items():
       if key not in ("desireLog", "overtake_sim_frames", "overtake_sim_lead"):
         self.assertEqual(getattr(self.dh, key), value, key)

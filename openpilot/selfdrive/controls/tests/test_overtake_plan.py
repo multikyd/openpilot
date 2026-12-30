@@ -39,6 +39,37 @@ class TestOvertakePlan(unittest.TestCase):
     self.assertEqual(self.tick(change_completed=-1).phase,'passing')
     self.x=replace(self.x,change_running=0,change_completed=0,left_lamp=False)
 
+  def test_rear_failure_reasons(self):
+    from types import SimpleNamespace as NS
+    def car(i, d):
+      return NS(present=True, radar=True, dPath=-3.5, dRel=d, vLead=20., radarTrackId=i)
+    self.h.target_id = 40
+    for tracks, reason in (([], 'rear_missing'), ([car(42, -55.)], 'rear_id_mismatch'),
+                           ([car(40, -45.), car(41, -25.)], 'rear_25m_ambiguous'),
+                           ([car(40, -25.01)], 'rear_25m_ambiguous'), ([car(40, float('nan'))], 'rear_invalid')):
+      self.assertEqual(self.h.rear_evidence(tracks, 40), reason)
+      self.assertFalse(self.h.return_clear(20., tracks))
+
+  def test_intervening_change_invalidates_original_lane(self):
+    for elapsed in (1., 4.2):
+      self.setUp()
+      self.passing()
+      self.tick(elapsed, rear_track_id=40, rear_gap=45., return_corridor_clear=True)
+      result = self.tick(lane_state=2, change_running=-1)
+      self.assertEqual((result.reason, result.signal_direction), ('original_lane_unverified', 0))
+
+  def test_right_signal_loss_before_start(self):
+    self.passing()
+    self.assertEqual(self.tick(4.2, rear_track_id=40, rear_gap=45., return_corridor_clear=True).signal_direction, 1)
+    self.assertEqual(self.tick(1.7, right_lamp=True).phase, 'return_right')
+    result = self.tick(right_lamp=False)
+    self.assertEqual((result.reason, result.signal_direction), ('return_lamp_lost', 0))
+
+  def test_boundary_cannot_trigger_return_at_lower_speed(self):
+    self.passing()
+    result = self.tick(5., speed=20., rear_track_id=40, rear_gap=25., return_corridor_clear=True)
+    self.assertEqual((result.phase, result.signal_direction), ('passing', 0))
+
   def test_complete_pass_requires_lamps_crossings_and_original_rear_track(self):
     self.passing()
     self.assertEqual(self.tick(2.2, rear_track_id=40, rear_gap=40., return_corridor_clear=True).phase, 'passing')
@@ -358,10 +389,10 @@ class TestOvertakePlan(unittest.TestCase):
     tree=ast.parse(path.read_text(encoding='utf8'))
     f=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='observe_overtake_plan')
     call=next(n for n in ast.walk(f) if isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id=='OvertakeInput')
-    values={k.arg:ast.literal_eval(k.value) for k in call.keywords
-            if k.arg in ('signal_verified','signal_max_seconds','rear_tracking_verified')}
-    self.assertEqual(values,dict(signal_verified=False,signal_max_seconds=0.,
-                                rear_tracking_verified=False))
+    values={k.arg:k.value for k in call.keywords}
+    self.assertFalse(ast.literal_eval(values['rear_tracking_verified']))
+    self.assertEqual(ast.unparse(values['signal_verified']), 'automatic_enabled')
+    self.assertEqual(ast.unparse(values['signal_max_seconds']), '10.0 if automatic_enabled else 0.0')
     # The adapter only updates a pure planner and records its prerequisites.
     for n in ast.walk(f):
       if isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute):

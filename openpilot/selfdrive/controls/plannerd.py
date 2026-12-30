@@ -80,6 +80,8 @@ def observe_overtake_plan(sm, plan, last_logged, *, automatic_enabled=False, fol
   radar = sm['radarState']
   right_tracks = (*radar.frontRadarLeadsRight, *radar.leadsRight)
   original_ahead, original_rear = observe_original_vehicle(plan.target_id, (lead, *radar.leadsCenter, *right_tracks))
+  left_rear = plan.rear_evidence(radar.leadsLeft)
+  right_rear = plan.rear_evidence(right_tracks, plan.target_id)
   return_clear = plan.target_id >= 0 and plan.return_clear(cs.vEgo, right_tracks)
 
   traffic = assess_traffic(
@@ -100,7 +102,7 @@ def observe_overtake_plan(sm, plan, last_logged, *, automatic_enabled=False, fol
     left_bsm=bool(cs.leftBlindspot), right_bsm=bool(cs.rightBlindspot),
     left_lamp=bool(cs.leftBlinker), right_lamp=bool(cs.rightBlinker),
     # Signal-path capability is separate from OEM traffic permission.
-    signal_verified=True, signal_max_seconds=10.,
+    signal_verified=automatic_enabled, signal_max_seconds=10. if automatic_enabled else 0.,
     oem_permission_valid=bool(cs.oemLaneChangeStateValid), rear_tracking_verified=False,
     original_ahead_right=original_ahead, return_corridor_clear=return_clear,
     rear_track_id=int(original_rear.radarTrackId) if original_rear is not None else -1,
@@ -120,6 +122,7 @@ def observe_overtake_plan(sm, plan, last_logged, *, automatic_enabled=False, fol
     now, x.enabled and x.highway and x.fresh and not x.driver_override and x.route_clear and
     x.in_approach_window(horizon) and x.oem_permission_valid and
     x.left_ready and x.left_lane_valid and not x.left_bsm and
+    (not automatic_enabled or left_rear == "tracked") and
     70./3.6 <= x.speed <= 130./3.6 and (plan.phase in ('idle', 'blocked') or continuing), x.lead_id,
     lead, radar.leadsCenter)
   plan.pass_advised = confirmed and x.slow_lead_within()
@@ -129,7 +132,7 @@ def observe_overtake_plan(sm, plan, last_logged, *, automatic_enabled=False, fol
     plan.advice_confirmation.update(now, False, x.lead_id)
   candidate = (x.highway and x.speed >= 70./3.6 and x.lead_reliable and
                x.lead_speed <= x.set_speed-3./3.6)
-  if candidate and now-last_logged >= 5.:
+  if (candidate or result.phase in ('passing', 'signal_right', 'return_right')) and now-last_logged >= 5.:
     cloudlog.event('highway_overtake_plan', phase=result.phase, reason=result.reason,
                    blocked_by=list(result.blocked_by), actuation_connected=False,
                    pass_advised=plan.pass_advised, traffic_reason=traffic.reason, ahead_gap_m=traffic.ahead_gap,
@@ -137,6 +140,7 @@ def observe_overtake_plan(sm, plan, last_logged, *, automatic_enabled=False, fol
                    road_limit_kph=float(nav.roadLimitSpeedRaw), limit_valid=bool(nav.roadLimitSpeedValid),
                    left_green=x.left_ready, right_green=x.right_ready,
                    left_geometry=left_lane, right_geometry=right_lane,
+                   left_rear=left_rear, right_rear=right_rear,
                    reserved_left=restricted, return_corridor_clear=return_clear,
                    left_bsm=x.left_bsm, right_bsm=x.right_bsm,
                    oem_permission_valid=x.oem_permission_valid, signal_direction=result.signal_direction,

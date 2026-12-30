@@ -118,9 +118,35 @@ class OvertakePlan:
       self.restricted_until = now + 6.
     return now < self.restricted_until
 
+  @staticmethod
+  def rear_evidence(tracks, target_id=None):
+    # A boundary reading cannot prove distance, even alongside a second, valid track.
+    result = "rear_missing"
+    for car in tracks:
+      if not car.present or not car.radar:
+        continue
+      if not math.isfinite(car.dPath) or not math.isfinite(car.dRel):
+        return "rear_invalid"
+      if abs(car.dPath) > 5. or car.dRel >= 0.:
+        continue
+      if car.radarTrackId < 0 or not math.isfinite(car.vLead) or car.vLead < 0.:
+        return "rear_invalid"
+      if abs(car.dRel + 25.) <= .05:
+        return "rear_25m_ambiguous"
+      if abs(car.dPath) < 1.8 or not -100. <= car.dRel < -25.:
+        return "rear_outside_window"
+      if target_id is None or car.radarTrackId == target_id:
+        result = "tracked"
+      elif result != "tracked":
+        result = "rear_id_mismatch"
+    return result
+
   def return_clear(self, speed, tracks):
     # KYD: require positive evidence in the destination lane, including the original vehicle.
     if self.target_id < 0 or not math.isfinite(speed) or speed <= 0.:
+      return False
+    tracks = tuple(tracks)
+    if self.rear_evidence(tracks, self.target_id) != "tracked":
       return False
     identified = False
     for car in tracks:
@@ -206,12 +232,15 @@ class OvertakePlan:
     elif self.phase == "blocked":
       self.transition("idle",x.now,"prerequisites_available")
 
+    # Another lane change breaks the assumption that the original lane is one lane right.
+    if self.phase in ("passing", "signal_right") and (x.lane_state != 0 or x.change_running or x.change_completed):
+      return self.cancel(x.now, "original_lane_unverified")
     self.recovery.update(x, self.phase, self.target_id, self.pass_advised)
     left_ok = x.left_ready and x.left_lane_valid and not x.left_bsm
     right_ok = x.right_ready and x.right_lane_valid and not x.right_bsm
     self.left_green = self.left_green+dt if left_ok else 0.
     passed = (x.return_corridor_clear and self.target_id >= 0 and not x.original_ahead_right and
-              x.rear_track_id == self.target_id and x.rear_gap >= max(15.,1.2*x.speed))
+              x.rear_track_id == self.target_id and 25.05 < x.rear_gap <= 100. and x.rear_gap >= 1.2*x.speed)
     # KYD: count simultaneous permission and clearance, including after a dropout.
     self.rear_clear = self.rear_clear+dt if passed and right_ok else 0.
 
@@ -244,6 +273,8 @@ class OvertakePlan:
         return self.cancel(x.now,"unexpected_change_direction")
       if (x.left_bsm if side < 0 else x.right_bsm):
         return self.cancel(x.now,"side_hazard_during_change")
+      if side == 1 and not self.running_seen and (not x.right_lamp or x.left_lamp):
+        return self.cancel(x.now, "return_lamp_lost")
       if not self.running_seen and not (left_ok and x.traffic_eligible if side < 0 else right_ok and passed):
         return self.cancel(x.now,"permission_lost_before_change")
       # OEM green may disappear as soon as its change status becomes active.
