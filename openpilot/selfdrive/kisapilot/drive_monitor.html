@@ -94,37 +94,97 @@ function show(meta,img,age){
   if(age<FRESH)expire=setTimeout(stale,FRESH-age);else stale();
   lost=setTimeout(()=>hide('영상 지연 · 재연결 중'),HOLD-age);
 }
+// A network chunk may contain a partial header, part of a picture, or several pictures.
+async function* packets(reader){
+  let chunk=new Uint8Array(0);
+  async function take(size){
+    const out=new Uint8Array(size);
+    for(let used=0;used<size;){
+      if(!chunk.length){
+        const {done,value}=await reader.read();
+        if(done){if(used)throw Error();return null}
+        chunk=value;
+      }
+      const n=Math.min(size-used,chunk.length);
+      out.set(chunk.subarray(0,n),used);chunk=chunk.subarray(n);used+=n;
+    }
+    return out;
+  }
+  const decoder=new TextDecoder();
+  while(true){
+    const prefix=await take(6);
+    if(!prefix)return;
+    const view=new DataView(prefix.buffer),m=view.getUint16(0),n=view.getUint32(2);
+    if(!m||m>8192||!n||n>1048576)throw Error();
+    const header=await take(m),body=await take(n);
+    if(!header||!body)throw Error();
+    yield [JSON.parse(decoder.decode(header)),body.buffer];
+  }
+}
 async function run(){
   if(active||document.hidden)return;
   active=true;
   const id=++generation;
+  let streaming=typeof ReadableStream!=='undefined'&&typeof TextDecoder!=='undefined';
+  let compactUntil=0, failures=0;
   while(generation===id){
     const begin=performance.now(), controller=new AbortController();
     pending=controller;
-    const timeout=setTimeout(()=>controller.abort(),1500);
-    let pause=0;
+    const compact=begin<compactUntil;
+    let timeout,pause=0,late=0,received=0;
+    function arm(){clearTimeout(timeout);timeout=setTimeout(()=>controller.abort(),frame?550:1500)}
+    async function present(meta,buffer){
+      if(generation!==id)return false;
+      const age=()=>meta.age+Math.max(0,performance.now()-begin-meta.wait);
+      after=meta.stamp;
+      // Drain a brief burst without decoding old pictures. Bound sustained backlog.
+      const ms=age();
+      late=ms>220?late+1:0;
+      if(late>=2)compactUntil=performance.now()+15000;
+      if(ms>=350){
+        compactUntil=performance.now()+15000;
+        return streaming&&late<4&&ms<HOLD;
+      }
+      // Skip a delayed burst before switching profiles, so a fresh picture
+      // in the same network chunk is still displayed.
+      if(streaming&&!compact&&late>=2)return late<4;
+      const img=await decode(meta,buffer);
+      let kept=false;
+      try{
+        if(generation!==id)return false;
+        const elapsed=age();
+        if(!Number.isFinite(elapsed)||elapsed<0||elapsed>=350)return false;
+        show(meta,img,elapsed);kept=true;failures=0;
+        return compact||compactUntil<=performance.now();
+      }finally{if(!kept&&img.close)img.close()}
+    }
+    arm();
     try{
-      const reply=await fetch('frame?after='+after,{cache:'no-store',headers:{'X-Monitor-View':'1','X-Monitor-Token':token},signal:controller.signal});
+      const path=streaming?'stream':'frame';
+      const reply=await fetch(path+'?after='+after+(compact?'&compact=1':''),{cache:'no-store',headers:{'X-Monitor-View':'1','X-Monitor-Token':token},signal:controller.signal});
       if(generation!==id)return;
       if(reply.status===403){
         hide('C4 또는 휴대폰 핫스팟 연결을 확인하세요');pause=1500;
-      }else if(reply.status===204){if(!frame)hide('C4 주행 화면 대기 중');after=0;pause=frame?50:350}
-      else{
-        if(!reply.ok)throw Error();
-        const meta=JSON.parse(reply.headers.get('X-Monitor-Meta'));
-        const img=await decode(meta,await reply.arrayBuffer());
-        let kept=false;
-        try{
-          if(generation!==id)return;
-          after=meta.stamp;
-          const age=meta.age+Math.max(0,performance.now()-begin-meta.wait);
-          if(Number.isFinite(age)&&age>=0&&age<HOLD){kept=true;show(meta,img,age)}
-        }finally{if(!kept&&img.close)img.close()}
+      }else if(reply.status===204){
+        if(!frame)hide('C4 주행 화면 대기 중');after=0;pause=frame?25:150;
+      }else if(streaming&&(reply.status===404||!reply.body?.getReader)){
+        streaming=false;
+      }else if(!reply.ok)throw Error();
+      else if(streaming){
+        for await(const [meta,buffer] of packets(reply.body.getReader())){
+          received++;arm();
+          if(!await present(meta,buffer))break;
+        }
+        if(!received)throw Error();
+      }else{
+        await present(JSON.parse(reply.headers.get('X-Monitor-Meta')),await reply.arrayBuffer());
       }
     }catch(e){
       if(generation!==id)return;
-      if(!frame)hide('C4 연결 복구 중…');after=0;pause=frame?100:900;
-    }finally{clearTimeout(timeout)}
+      compactUntil=performance.now()+15000;
+      if(streaming&&++failures>=2)streaming=false;
+      if(!frame)hide('C4 연결 복구 중…');after=0;pause=frame?50:350;
+    }finally{clearTimeout(timeout);controller.abort()}
     if(pause)await new Promise(resolve=>setTimeout(resolve,pause));
   }
 }

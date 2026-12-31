@@ -159,6 +159,7 @@ class ScreenCapture:
     self.due = 0.
     self.braking = Braking()
     self.telemetry_retry = 0.
+    self.active_until = 0.
 
   def capture(self, view, rect, sm, screen, alert):
     now = time.monotonic()
@@ -175,6 +176,7 @@ class ScreenCapture:
         started, length = HEADER.unpack(request)
         if length or not 0 <= now - started < .22 or view.frame is None or view.client is None:
           return
+        self.active_until = now + .5
         stamp = view.client.timestamp_eof * 1e-9
         if not 0 <= now - stamp < MAX_AGE:
           return
@@ -198,13 +200,14 @@ class ScreenCapture:
           os.pwrite(f.fileno(), HEADER.pack(stamp, len(meta)), 0)
           self.due = now + PERIOD - .012
     except (FileNotFoundError, BlockingIOError):
-      self.due = now + .09
+      # A viewer can reconnect between captures. Only poll slowly when idle.
+      self.due = now if now < self.active_until else now + .09
     except Exception:
       self.due = now + 2.
       logging.exception('Skipping monitor capture')
 
 
-def encode(raw):
+def encode(raw, compact=False):
   # Raylib CPU rows are bottom-up. Preserve the native HUD resolution.
   try:
     from PIL import Image
@@ -212,10 +215,12 @@ def encode(raw):
     # Devices without Pillow use two bytes per pixel instead of uncompressed RGBA.
     import numpy as np
     pixels = np.frombuffer(raw, dtype='<u4')
+    if compact:
+      pixels = pixels.reshape(SIZE[1], SIZE[0])[::2, ::2]
     rgb = ((pixels & 0xf8) << 8) | ((pixels >> 5) & 0x7e0) | ((pixels >> 19) & 31)
     return 'rgb565', rgb.astype('<u2').tobytes()
   out = io.BytesIO()
-  Image.frombytes('RGB', SIZE, raw, 'raw', 'RGBX', 0, -1).save(out, 'JPEG', quality=86, subsampling=0)
+  Image.frombytes('RGB', SIZE, raw, 'raw', 'RGBX', 0, -1).save(out, 'JPEG', quality=66 if compact else 86, subsampling=2 if compact else 0)
   return 'jpeg', out.getvalue()
 
 
@@ -223,7 +228,7 @@ class Preview:
   def __init__(self):
     self.lock = threading.Lock()
 
-  def get(self, after):
+  def get(self, after, compact=False):
     import fcntl
     if not self.lock.acquire(False):
       return None
@@ -246,7 +251,9 @@ class Preview:
             raw = f.read(w*h*4)
             if len(raw) != w*h*4:
               return None
-            kind, body = encode(raw)
+            kind, body = encode(raw, compact)
+            if compact and kind == 'rgb565':
+              w, h = w//2, h//2
             info.update(kind=kind, w=w, h=h, stamp=stamp)
             return stamp, info, body
         finally:
@@ -270,20 +277,44 @@ def register(app):
                                                   "style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
     return response
 
+  def packet(after, start, compact):
+    item = preview.get(after, compact)
+    if not item:
+      return None
+    stamp, info, data = item
+    now = time.monotonic()
+    age = now - stamp
+    if not 0 <= age < MAX_AGE:
+      return None
+    # Cumulative server time keeps network backlog visible to the client.
+    meta = json.dumps(dict(info, age=math.ceil(age*1000), wait=math.floor((now-start)*1000)), allow_nan=False)
+    return stamp, meta, data
+
   @app.get('/monitor/frame')
+  @app.get('/monitor/stream')
   def frame():
     if not direct_view(request) and not previously_paired(request.headers.get('X-Monitor-Token', '')):
       return '', 403
-    after = request.args.get('after', 0., type=float)
     start = time.monotonic()
-    item = preview.get(after)
-    waited = time.monotonic() - start
-    if not item:
+    compact = request.args.get('compact') == '1'
+    first = packet(request.args.get('after', 0., type=float), start, compact)
+    if not first:
       return '', 204
-    stamp, info, data = item
-    age = time.monotonic() - stamp
-    if not 0 <= age < MAX_AGE:
-      return '', 204
-    meta = json.dumps(dict(info, age=math.ceil(age*1000), wait=math.floor(waited*1000)), allow_nan=False)
-    return Response(data, mimetype='application/octet-stream',
-                    headers={'Cache-Control': 'no-store', 'X-Monitor-Meta': meta})
+    if request.path == '/monitor/frame':
+      return Response(first[2], mimetype='application/octet-stream',
+                      headers={'Cache-Control': 'no-store', 'X-Monitor-Meta': first[1]})
+
+    def stream():
+      # Pull only one picture per write. Renew periodically to recheck access.
+      current = first
+      while current:
+        stamp, meta, data = current
+        header = meta.encode('ascii')
+        yield struct.pack('!HI', len(header), len(data)) + header + data
+        if time.monotonic() - start >= 10.:
+          break
+        current = packet(stamp, start, compact)
+
+    return Response(stream(), mimetype='application/octet-stream',
+                    headers={'Cache-Control': 'no-store, no-transform', 'X-Accel-Buffering': 'no',
+                             'X-Content-Type-Options': 'nosniff'})

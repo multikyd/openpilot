@@ -159,3 +159,37 @@ class MonitorTests(unittest.TestCase):
       reply = c.get('/monitor/frame', headers=headers)
       self.assertEqual(reply.data, b'now')
       self.assertIn('wait', reply.headers['X-Monitor-Meta'])
+
+
+  def test_stream_framing_and_access(self):
+    import json
+    import struct
+    from flask import Flask
+    app = Flask(__name__)
+    dm.register(app)
+    c = app.test_client()
+    token = 'monitor-test'
+    dm.PAIRED.write_text(dm.hashlib.sha256(token.encode()).hexdigest())
+    headers = {'X-Monitor-Token': token}
+    url = '/monitor/stream?compact=1'
+    self.assertEqual(c.get(url).status_code, 403)
+    self.assertEqual(c.post(url, headers=headers).status_code, 405)
+    now = time.monotonic()
+    pictures = [(now-.10, {'stamp': now-.10}, b'one'), (now-.05, {'stamp': now-.05}, b'two'), None]
+    with patch.object(dm.Preview, 'get', side_effect=pictures) as get:
+      reply = c.get(url, headers=headers, buffered=True)
+      self.assertEqual(reply.status_code, 200)
+      chunks = list(reply.response)
+      self.assertEqual(len(chunks), 2)
+      for chunk, (stamp, _, body) in zip(chunks, pictures[:2], strict=True):
+        m, n = struct.unpack('!HI', chunk[:6])
+        self.assertEqual(json.loads(chunk[6:6+m])['stamp'], stamp)
+        self.assertEqual((chunk[6+m:], n), (body, len(body)))
+      self.assertEqual([call.args for call in get.call_args_list], [(0., True), (now-.10, True), (now-.05, True)])
+
+  def test_compact_fallback(self):
+    raw = bytes(dm.SIZE[0]*dm.SIZE[1]*4)
+    with patch.dict('sys.modules', {'PIL': None}):
+      kind, body = dm.encode(raw, compact=True)
+      self.assertEqual(kind, 'rgb565')
+      self.assertEqual(len(body), dm.SIZE[0]*dm.SIZE[1]//2)
