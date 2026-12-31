@@ -347,7 +347,7 @@ class LanePositionGuard:
       finite = False
     if (not enabled or not finite or
         not 0. <= now-stamp <= .2 or not 8. <= cs.vEgo <= 30. or
-        not -.1 <= preference < -.005 or abs(camera_offset) > .2 or
+        not -.30 <= preference < -.005 or abs(camera_offset) > .2 or
         abs(curvature) > .04 or cs.steeringPressed or cs.leftBlinker or cs.rightBlinker):
       self.reset()
       return guarded

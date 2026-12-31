@@ -27,6 +27,11 @@ class TestParamSchema(unittest.TestCase):
         kind, _ = self.registry[entry['param']]
         self.assertEqual(entry['value_type'], kind)
 
+  def test_lane_center_preference_range(self):
+    entry = next(p for p in self.schema if p['param'] == 'LaneCenterOffset')
+    self.assertEqual((entry['min_value'], entry['max_value'], entry['step']), (-.30, .30, .01))
+    self.assertEqual(self.registry['LaneCenterOffset'], ('FLOAT', '-0.03'))
+
   def test_numeric_ranges_and_defaults(self):
     for entry in self.schema:
       with self.subTest(param=entry['param']):

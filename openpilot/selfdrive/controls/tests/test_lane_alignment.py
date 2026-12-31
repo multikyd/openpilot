@@ -2,7 +2,36 @@ import unittest
 
 import numpy as np
 
+from openpilot.selfdrive.controls.lib.drive_helpers import get_lag_adjusted_curvature
 from openpilot.selfdrive.controls.lib.lane_path import align_lane_center
+from openpilot.selfdrive.modeld.constants import ModelConstants
+
+
+class TestLanePreview(unittest.TestCase):
+  def test_nonlinear_preview_tracks_mpc_on_both_sides(self):
+    # 05:33, 8.92 m/s. A large initial curvature decays well before
+    # actuator response. A linear ramp extrapolation undershoots.
+    times = np.asarray(ModelConstants.T_IDXS[:17])
+    distances = np.interp(times, [0., times[8], times[9], times[-1]], [0., 5.376, 6.766, 20.])
+    psis = np.interp(times, [0., times[8], times[9], times[-1]], [0., .006889, .008337, .02])
+    curvatures = np.interp(times, [0., times[8], times[9], times[-1]], [.001760, .001055, .001043, .0005])
+    for side in (-1., 1.):
+      args = (None, 8.92, side*psis, side*curvatures, .68025, distances)
+      self.assertAlmostEqual(get_lag_adjusted_curvature(*args), side*.000765, delta=.000002)
+      self.assertAlmostEqual(get_lag_adjusted_curvature(*args, use_mpc_preview=True), side*.001051, delta=.000001)
+
+  def test_preview_blend_is_bounded_and_retains_jerk_limit(self):
+    times = np.asarray(ModelConstants.T_IDXS[:17])
+    for speed in (5., 10., 16., 25.):
+      distances = speed*times
+      for k in (.0008, .004):
+        args = (None, speed, .0005*distances, np.full(17, k), .6, distances)
+        old = get_lag_adjusted_curvature(*args)
+        new = get_lag_adjusted_curvature(*args, use_mpc_preview=True)
+        self.assertLessEqual(abs(new-old)*speed**2, .040001)
+        self.assertLessEqual(abs(new-k)*speed**2, .250001)
+        if speed in (5., 25.) or k == .004:
+          self.assertEqual(old, new)
 
 
 class TestLaneAlignment(unittest.TestCase):
