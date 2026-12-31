@@ -511,6 +511,67 @@ class TestLaneCenterOffset(unittest.TestCase):
         self.step_transition()
         self.assertEqual(self.lp.straight_left_shift, 0.)
 
+  def test_middle_residual_builds_gradually_and_yields_to_clearance(self):
+    self.prepare_left_tracking()
+    p = self.lp
+    p.lane_position_class = p.lane_position_candidate = 'middle'
+    p.lane_position_geometry = (*p.lane_position_geometry[:-2], -1.58, 1.42)
+    p.straight_left_time = p.straight_left_shift = 0.
+    p.applied_near_left_offset = .06
+    p.applied_lane_center_offset = -.06
+    path = np.array([[0., -.14], [10., -.14]])
+    def tick(clearance=.25, existing=0.):
+      return p._straight_left_recovery(self.cs, path, (path[:,0], np.array([.25, clearance])), existing)
+    values = [tick() for _ in range(60)]
+    self.assertTrue(all(v == 0. for v in values[:9]))
+    self.assertLessEqual(max(abs(np.diff(values))), .02*lane_module.DT_MDL+1e-9)
+    self.assertAlmostEqual(values[-1], -.03)
+    self.assertAlmostEqual(tick(existing=-.02), -.01)
+    p.l_prob = .7
+    self.assertAlmostEqual(tick(), -.0295)
+    p.l_prob = .95
+    self.assertAlmostEqual(tick(.10), -.01)
+    self.assertEqual(tick(.09), 0.)
+    for _ in range(60):
+      tick()
+    # Being at lane centre still leaves six centimetres to the target.
+    p.lane_position_geometry = (*p.lane_position_geometry[:-2], -1.5, 1.5)
+    path[:, 1] = -.06
+    for _ in range(60):
+      tick()
+    self.assertLess(tick(), -.01)
+    p.lane_position_geometry = (*p.lane_position_geometry[:-2], -1.44, 1.56)
+    path[:, 1] = 0.
+    for _ in range(65):
+      tick()
+    self.assertEqual(tick(), 0.)
+    p.lane_position_geometry = (*p.lane_position_geometry[:-2], -1.58, 1.42)
+    path[:, 1] = -.14
+    self.cs.leftBlindspot = True
+    self.assertTrue(all(tick() == 0. for _ in range(60)))
+    self.cs.leftBlindspot = False
+    path[1,1] = .01
+    self.assertTrue(all(tick() == 0. for _ in range(60)))
+
+  def test_middle_short_variance_spike_does_not_renew_preference(self):
+    model = self.prepare_left_tracking()
+    p = self.lp
+    p.lane_position_class = p.lane_position_candidate = 'middle'
+    model.laneLineStds[1] = .326
+    model.laneLineProbs[1] = .92
+    model.laneLineStds[2] = .11
+    def limit(age):
+      model.timestampEof = p.confirmed_left_preference[0]+int(age*1e9)
+      path = np.column_stack((p.ll_x, np.full_like(p.ll_x, -.12), np.zeros_like(p.ll_x)))
+      return p._lane_preference_limits(self.cs, path, 0.)[0]
+    self.assertAlmostEqual(limit(.05), -.06, places=5)
+    self.assertGreater(limit(.2), -.04)
+    self.assertEqual(limit(.61), 0.)
+    model.laneLineProbs[1] = .7
+    self.assertGreater(limit(.05), -.04)
+    self.cs.leftBlindspot = True
+    self.assertEqual(limit(.05), 0.)
+
   def test_straight_recovery_respects_existing_shift_and_forward_room(self):
     self.prepare_left_tracking()
     self.lp.lane_position_geometry = (*self.lp.lane_position_geometry[:-2], -1.87, 1.63)

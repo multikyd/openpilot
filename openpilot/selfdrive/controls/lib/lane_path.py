@@ -239,12 +239,16 @@ class LanePlanner:
             str(self.narrow_road_model.meta.laneChangeState) in ('off', '0'))
 
   def _straight_left_recovery(self, CS, path, corridor, center_shift):
-    # The straight profile attenuates LaneCenterOffset. Recover only the
-    # unused portion after sustained right displacement on confirmed paint.
+    middle = self.lane_position_class == 'middle' and abs(self.lane_center_curvature) < .0015
+    # The precision weight can briefly dip even with two continuous lines.
+    # With current clearance and lane evidence, unwind rather than drop.
+    fading = (middle and self.straight_left_shift > 0. and
+              min(self.l_prob, self.r_prob) < .8 and min(self.lll_prob, self.rll_prob) >= .9 and
+              max(self.lll_std, self.rll_std) < .25)
     if (corridor is None or self.lane_position_geometry is None or not self._left_tracking_allowed(CS) or
         self.lane_position_candidate in ('single', 'right') or
         self.applied_lane_center_offset >= -.005 or self.boundary_shift or self.narrow_right_shift or
-        center_shift > 0. or min(self.l_prob, self.r_prob) < .8 or
+        center_shift > 0. or (min(self.l_prob, self.r_prob) < .8 and not fading) or
         not 5. < CS.vEgo < 80./3.6 or not np.all(np.isfinite(path[:, :2]))):
       self.straight_left_time = self.straight_left_shift = 0.
       return 0.
@@ -257,17 +261,39 @@ class LanePlanner:
       return 0.
     # A transient change of lane class can only unwind an existing shift.
     confirmed = self.lane_position_candidate == self.lane_position_class and min(self.l_prob, self.r_prob) >= .85
-    self.straight_left_time = min(1., self.straight_left_time+DT_MDL) if confirmed and error > .025 else 0.
+    # Require sustained right drift to start. Once correcting, measure
+    # convergence against the requested position even at lane centre.
+    tracking_error = error
+    if middle and self.straight_left_shift > 0.:
+      tracking_error -= self.applied_lane_center_offset
+    if confirmed and tracking_error > .025:
+      self.straight_left_time = min(1., self.straight_left_time+DT_MDL)
+    elif middle and tracking_error > .015:
+      self.straight_left_time = max(0., self.straight_left_time-DT_MDL)
+    else:
+      self.straight_left_time = 0.
     target = 0.
-    if self.straight_left_time >= .5 and np.interp(8., path[:, 0], path[:, 1]) < 0.:
+    if confirmed and self.straight_left_time >= .5 and np.interp(8., path[:, 0], path[:, 1]) < 0.:
       target = .04 * (1.-self.straight_manual_weight) * np.interp(error, [.02, .06], [0., 1.])
       target *= np.interp(abs(self.lane_center_curvature), [.001, .002], [1., 0.])
       target *= np.interp(CS.vEgo*3.6, [70., 80.], [1., 0.])
-    # Use the tighter of the forward clearance and the user's requested
-    # offset. The existing centre recovery counts toward the same shift.
+    # The existing centre recovery counts toward the same shift.
     room = np.min(clearance) - self.applied_near_left_offset - .03
     unused = path[0, 1] + error - max(-.1, self.applied_lane_center_offset)
     step = .03*DT_MDL
+    # In an established middle lane the straight profile already uses
+    # the manual preference. Correct a persistent residual only while the
+    # car is still right of its target and the near and preview paths agree.
+    if middle and self.applied_lane_center_offset <= -.02:
+      # Limit total bias to 10 cm, with at most 3 cm beyond the manual setting.
+      unused = path[0, 1] + error + min(.1, .03-self.applied_lane_center_offset)
+      if (confirmed and self.straight_left_time >= .5 and
+          min(-path[0, 1], -np.interp(8., path[:, 0], path[:, 1])) > .035):
+        residual = min(.03, -.5*self.applied_lane_center_offset) * np.interp(tracking_error, [.025, .09], [0., 1.])
+        target = max(target, residual*self.straight_manual_weight*np.interp(CS.vEgo*3.6, [65., 80.], [1., 0.]))
+      step = (.015 if target > self.straight_left_shift else .01)*DT_MDL
+    if unused < 1e-6:
+      unused = 0.
     self.straight_left_shift += float(np.clip(target-self.straight_left_shift, -step, step))
     self.straight_left_shift = max(0., min(self.straight_left_shift, room, unused))
     return min(0., -self.straight_left_shift-center_shift)
@@ -348,6 +374,15 @@ class LanePlanner:
           return 0., None, None
         keep = min(np.interp(age, [.25, .60], [1., 0.]),
                    np.interp(max(stds[1], stds[2]), [.25, .40], [1., 0.]))
+        # Hold a verified middle-lane preference across a very short
+        # variance spike only when both lines still agree on a clear corridor.
+        stable = (self.lane_position_class == 'middle' and self.lane_position_candidate in ('middle', 'unknown') and
+                  age <= .15 and min(probs[1], probs[2]) >= .9 and max(stds[1], stds[2]) < .34 and
+                  2.9 < np.min(width) and np.max(width) < 3.7 and np.ptp(width) < .10 and
+                  abs(self.lane_center_curvature) < .0015 and
+                  np.min(clearance)+profile_left+confirmed >= .06)
+        if stable:
+          keep = 1.
         limit = max(self.applied_lane_center_offset, confirmed*keep, self.lane_center_offset)
         # The stored limit is manual only. Include the profile once when
         # comparing it with the combined geometric bound.
