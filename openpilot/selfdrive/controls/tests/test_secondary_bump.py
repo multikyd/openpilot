@@ -50,6 +50,63 @@ def caps(h,now=100.,passed=False):
 
 
 class TestSecondaryBump(unittest.TestCase):
+  def test_reviewed_site_outlives_early_map_expiry_and_next_bump(self):
+    from openpilot.selfdrive.kisapilot.bump_learning import offset
+    from openpilot.selfdrive.kisapilot.reviewed_bump import ReviewedBump
+
+    tracker = ReviewedBump(dict(lat=37., lon=127., heading=0.))
+    h = instance()
+    h.nSdiPlusType = -1
+    h.xSpdType, h.xSpdLimit = 22, 30
+    for i in range(85):
+      now = 100.+i*.1
+      distance = 80.-i
+      nav = distance-12 if distance > 20 else None if distance > 16 else distance+125
+      h.xSpdDist = nav or 0
+      fix = (now, *offset(37., 127., 0., -distance), 0.)
+      h.reviewed_notice = tracker.update(now, fix, 1.7, 10., nav, 30., enabled=True)
+      best, result = caps(h, now)
+      if -1 <= distance <= 14:
+        self.assertEqual(best, (20., 'bump'))
+        self.assertAlmostEqual(result['bump_control_distance'], max(0., distance), places=5)
+        self.assertEqual(result['bump_control_target'], 20.)
+        self.assertEqual(h._ui_bump_notice(now, 10.)[0], 20)
+      if distance < -2:
+        self.assertIsNone(h.reviewed_notice)
+        self.assertEqual(h.xSpdDist, nav)
+        self.assertEqual(best, (40., 'road'))
+
+  def test_reviewed_notice_never_raises_a_lower_limit(self):
+    h = instance()
+    h.xSpdLimit = 15.
+    h.xSpdDist = 3.
+    h.reviewed_notice = (20., 5.)
+    self.assertEqual(caps(h)[0], (15., 'cam'))
+
+  def test_reviewed_site_needs_live_directional_evidence(self):
+    from openpilot.selfdrive.kisapilot.bump_learning import offset
+    from openpilot.selfdrive.kisapilot.reviewed_bump import ReviewedBump, load_reviewed_site
+
+    self.assertIsNone(load_reviewed_site('unrelated-device'))
+    site = dict(lat=37., lon=127., heading=0.)
+    for case in ('good', 'wrong_direction', 'adjacent', 'stale', 'no_nav', 'next', 'late', 'disabled', 'poor_fix'):
+      with self.subTest(case=case):
+        tracker = ReviewedBump(site)
+        for i in range(6):
+          now = 10.+.1*i
+          d = (20. if case == 'late' else 65.)-i
+          lat, lon = offset(37., 127., 0., -d)
+          if case == 'adjacent':
+            lat, lon = offset(lat, lon, 90., 4.)
+          fix = (now-1 if case == 'stale' else now, lat, lon, 180. if case == 'wrong_direction' else 0.)
+          nav = None if case == 'no_nav' else 145. if case == 'next' else d-10.
+          result = tracker.update(now, fix, 4. if case == 'poor_fix' else 1., 10., nav, 17., enabled=case != 'disabled')
+        if case == 'good':
+          self.assertEqual(result[0], 17.)
+          self.assertIsNone(tracker.update(now+.1, None, 1., 10., nav, 17., enabled=True))
+        else:
+          self.assertIsNone(result)
+
   def test_recorded_camera_and_bump_case_now_selects_30(self):
     h=instance();best,env=caps(h)
     self.assertEqual(best,(30.,'bump'))
