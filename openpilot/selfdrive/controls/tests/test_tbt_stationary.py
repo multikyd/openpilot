@@ -98,7 +98,7 @@ class TestStationaryTbt(unittest.TestCase):
       extra = min(3, lanes-2)
       check(30, lanes, 62.5 + extra*30/10.8, 40. + 3*extra)
     check(0, 5, 82., 69.)
-    check(10, 5, 12.*10/3.6, 7.5*10/3.6)
+    check(10, 5, 12.*10/3.6, 10.5*10/3.6)
     check(40, 5, 90., 40*4/3.6+9, 3.5)
 
   def test_stopped_distance_doubles_to_40_60_meters(self):
@@ -112,7 +112,7 @@ class TestStationaryTbt(unittest.TestCase):
 
   def test_direction_specific_moving_windows(self):
     self.cs.standstill = False
-    for speed, left, right in ((10., 10./3.6*12., 10./3.6*6.), (15., 40., 25.),
+    for speed, left, right in ((10., 10./3.6*12., 25.), (15., 50., 37.5), (20., 50., 40.),
                                (30., 62.5, 40.), (40., 70., 40./3.6*4.), (50., 70., 50./3.6*4.)):
       self.cs.vEgo = speed/3.6
       for code, action, boundary in ((12, 'left', left), (16, 'left', left), (13, 'right', right), (19, 'right', right)):
@@ -123,6 +123,18 @@ class TestStationaryTbt(unittest.TestCase):
           req = self.request(boundary, code=code)
           self.assertEqual(req['action'], action)
           self.assertEqual(req['deadline'], 115.)
+
+  def test_crawl_needs_matching_steering_and_nearby_guidance(self):
+    self.cs.standstill, self.cs.vEgo = False, .7
+    for code, sign, action in ((12, 1, 'left'), (13, -1, 'right')):
+      with self.subTest(code=code):
+        self.requester = tbt.TbtBlinker(self.path, self.cancel)
+        self.path.unlink(missing_ok=True)
+        self.cs.steeringAngleDeg = -sign*45.
+        self.assertEqual(self.request(23., code=code), {})
+        self.cs.steeringAngleDeg = sign*41.
+        self.assertEqual(self.request(26., code=code), {})
+        self.assertEqual(self.request(23., code=code)['action'], action)
 
   def test_left_wait_and_moving_to_wait_deadline(self):
     self.assertEqual(self.request(70.01, width=10., code=12), {})
@@ -202,7 +214,7 @@ class TestStationaryTbt(unittest.TestCase):
 
   def test_two_lane_slow_left_approach(self):
     self.cs.standstill = False
-    for kph, boundary in ((8., 8./3.6*12.), (12., 40.), (14., 40.), (18., 40.), (20., 20./3.6*7.5)):
+    for kph, boundary in ((8., 8./3.6*12.), (12., 40.), (14., 14./3.6*12.), (18., 50.), (20., 50.)):
       self.cs.vEgo = kph/3.6
       self.path.unlink(missing_ok=True)
       self.requester = tbt.TbtBlinker(self.path, self.cancel)
@@ -264,6 +276,93 @@ class TestStationaryTbt(unittest.TestCase):
             for key in ('id', 'voice_id', 'start', 'deadline'):
               self.assertEqual(current[key], first[key])
           self.assertEqual(self.request(dist, now=101.4, code=following)['action'], 'off')
+
+  def test_navigation_ends_before_slow_turn_entry(self):
+    self.cs.standstill, self.cs.vEgo = False, 7.5
+    for code, sign, action in ((12, 1, 'left'), (13, -1, 'right')):
+      with self.subTest(code=code):
+        self.requester = tbt.TbtBlinker(self.path, self.cancel)
+        self.cs.steeringAngleDeg = 0.
+        first = self.request(5., code=code)
+        for i in range(1, 83):
+          self.cs.steeringAngleDeg = (7. if i < 16 else 85.) * sign
+          req = self.request(-5., code=-1, now=100.+i/10)
+          self.assertEqual((req['id'], req['action'], req['deadline']), (first['id'], action, 115.))
+        self.cs.steeringAngleDeg = 0.
+        for i in range(83, 89):
+          self.assertEqual(self.request(-5., code=-1, now=100.+i/10)['action'], action)
+        self.assertEqual(self.request(-5., code=-1, now=108.9)['action'], 'off')
+
+  def test_early_handoff_requires_live_nearby_turn_and_timely_entry(self):
+    self.cs.standstill, self.cs.vEgo = False, 5.
+    self.assertEqual(self.request(0., code=-1), {})
+    for change in ('late', 'stale', 'opposite', 'far', 'stop', 'conflict'):
+      with self.subTest(change=change):
+        self.cs.standstill, self.cs.vEgo, self.cs.steeringAngleDeg = False, 5., 0.
+        self.requester = tbt.TbtBlinker(self.path, self.cancel)
+        self.assertEqual(self.request(20. if change == 'far' else 3.)['action'], 'right')
+        req = self.request(0., code=-1, now=100.1)
+        if change == 'far':
+          self.assertEqual(req['action'], 'off')
+          continue
+        self.assertEqual(req['action'], 'right')
+        if change == 'stop':
+          self.cs.standstill, self.cs.vEgo = True, 0.
+        self.cs.steeringAngleDeg = 40. if change == 'opposite' else -45.
+        self.requester.update(102.11 if change == 'late' else 100.2, 12 if change == 'conflict' else -1,
+                              10., 2.01 if change == 'stale' else .1, self.cs, True)
+        self.assertEqual(sender.read_json(self.path)['action'], 'off')
+
+  def test_stalk_gap_does_not_renew_lease_or_cancel_confirmed_turn(self):
+    self.cs.standstill, self.cs.vEgo, self.cs.steeringAngleDeg = False, 4., -208.
+    tx = sender.BlinkerTestSender(self.path, Path(self.temp.name)/'status.json', self.cancel, tbt=True)
+    first = self.request(1.)
+    self.assertEqual(tx.update(100., self.cs, self.cc, True), 0)
+    self.assertEqual(tx.update(100.02, self.cs, self.cc, True), 4)
+    self.cs.blinkerStalkValid = False
+    self.assertIsNone(tx.update(100.08, self.cs, self.cc, True))
+    self.assertEqual(self.request(0., now=100.1), first)
+    self.cs.blinkerStalkValid = True
+    self.assertEqual(tx.update(100.14, self.cs, self.cc, True), 4)
+    resumed = self.request(236., now=100.2)
+    self.assertEqual((resumed['id'], resumed['deadline'], resumed['action']), (first['id'], 115., 'right'))
+
+  def test_stalk_recovery_too_late_does_not_restart_turn(self):
+    self.cs.standstill, self.cs.vEgo, self.cs.steeringAngleDeg = False, 4., -100.
+    first = self.request(4.)
+    self.cs.blinkerStalkValid = False
+    self.assertEqual(self.request(3., now=100.1), first)
+    self.cs.blinkerStalkValid = True
+    for now in (100.3, 100.4):
+      self.assertEqual(self.request(2., now=now)['action'], 'off')
+
+  def test_stalk_gap_cannot_bypass_cancellation_or_guards(self):
+    self.cs.standstill, self.cs.vEgo = False, 4.
+    for change in ('timeout', 'lever', 'can', 'cancel', 'stock', 'approach', 'expired', 'disabled', 'hazards'):
+      with self.subTest(change=change):
+        self.cs.canValid = self.cs.blinkerStalkValid = True
+        self.cs.rightBlinkerStalk = self.cs.leftBlinker = self.cs.rightBlinker = False
+        self.cs.steeringAngleDeg = 0. if change == 'approach' else 90.
+        self.requester = tbt.TbtBlinker(self.path, self.cancel)
+        tx = sender.BlinkerTestSender(self.path, Path(self.temp.name)/'status.json', self.cancel, tbt=True)
+        first = self.request(5., code=12)
+        self.assertEqual(tx.update(100., self.cs, self.cc, True), 0)
+        self.assertEqual(tx.update(100.02, self.cs, self.cc, True), 3)
+        self.cs.blinkerStalkValid = False
+        if change != 'approach':
+          self.assertIsNone(tx.update(100.3 if change == 'expired' else 100.08, self.cs, self.cc, True))
+        if change == 'cancel':
+          sender.write_json(self.cancel, {'id': first['id']})
+        self.cs.rightBlinkerStalk = change == 'lever'
+        self.cs.canValid = change != 'can'
+        self.cs.leftBlinker = self.cs.rightBlinker = change == 'hazards'
+        self.cs.blinkerStalkValid = change in ('timeout', 'expired')
+        now = {'timeout': 100.25, 'expired': 100.36}.get(change, 100.1)
+        self.assertEqual(tx.update(now, self.cs, self.cc, True, stock_spas_active=change == 'stock',
+                                   source_enabled=change != 'disabled'), 0)
+        self.assertEqual(tx.blocked_id, first['id'])
+        self.cs.blinkerStalkValid = True
+        self.assertEqual(tx.update(now+.02, self.cs, self.cc, True), 0)
 
   def test_handoff_does_not_bypass_limits(self):
     for change in ('age', 'lever', 'speed', 'finish', 'deadline', 'disabled', 'can'):

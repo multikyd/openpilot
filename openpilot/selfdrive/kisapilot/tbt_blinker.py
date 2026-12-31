@@ -2,20 +2,26 @@
 import math
 from uuid import uuid4
 
-from opendbc.car.hyundai.blinker_test import CANCEL, TBT_REQUEST, TBT_MAX_SECONDS, TBT_WAIT_MAX_SECONDS, moving_speed_ok, read_json, write_json
+from opendbc.car.hyundai.blinker_test import (CANCEL, TBT_REQUEST, TBT_MAX_SECONDS, TBT_STALK_GRACE_SECONDS,
+                                               TBT_WAIT_MAX_SECONDS, moving_speed_ok, read_json, write_json)
 
 TURN_START_DISTANCE = 70.0
 TURN_MAX_START_DISTANCE = 90.0
 TURN_FALLBACK_START_DISTANCE = TURN_START_DISTANCE
 TURN_APPROACH_SECONDS = 4.0
 LEFT_APPROACH_SECONDS = 7.5
-LEFT_SLOW_DISTANCE = 40.0
+LEFT_SLOW_DISTANCE = 50.0
 LEFT_SLOW_SECONDS = 12.0
-RIGHT_SLOW_APPROACH_SECONDS = 6.0
+RIGHT_SLOW_APPROACH_SECONDS = 9.0
 RIGHT_SLOW_DISTANCE = 40.0
 LEFT_WAIT_EXTRA_DISTANCE = 10.0
 FOLLOWING_TURN_APPROACH_SECONDS = 7.5
 TURN_FINISH_SECONDS = 5.0
+SLOW_TURN_SPEED = 30. / 3.6
+SLOW_TURN_FINISH_SECONDS = 8.0
+HANDOFF_ENTRY_SECONDS = 2.0
+CRAWL_TURN_DISTANCE = 25.
+CRAWL_TURN_DEG = 40.
 TURN_ENTRY_DEG = 30.
 CENTER_DEG = 8.
 CENTER_HOLD_SECONDS = .6
@@ -50,6 +56,7 @@ class TbtBlinker:
     self.peak_turn_angle = 0.
     self.finish_until = None
     self.finish_paused_at = None
+    self.stalk_missing_since = None
     self.centered_since = None
     self.last_center_sample = None
     self.cancelled = False
@@ -82,6 +89,7 @@ class TbtBlinker:
       self.peak_turn_angle = 0.
       self.finish_until = None
       self.finish_paused_at = None
+      self.stalk_missing_since = None
       self.centered_since = None
       self.last_center_sample = None
 
@@ -90,7 +98,8 @@ class TbtBlinker:
     if not position_ready and self.request_id is None:
       return
     waiting = cs is not None and cs.standstill and abs(cs.vEgo) < .05 and not cs.gasPressed
-    fresh = math.isfinite(distance) and 0 <= age <= 2. and code not in (None, -1)
+    # A fresh -1 explicitly ends guidance. It cannot initiate a request.
+    fresh = math.isfinite(distance) and 0 <= age <= 2. and code is not None
     valid_turn = fresh and code in (12, 13, 16, 19)
     direction = "left" if code in (12, 16) else "right"
     previous = self.previous_distance
@@ -101,15 +110,32 @@ class TbtBlinker:
 
     # The first steering sample confirming entry can coincide with the TBT handoff.
     # Only an existing request near its original turn may outlive that instruction.
-    if fresh and self.request_id is not None and near and self.finish_until is None and cs is not None:
-      if moving_speed_ok(cs) and math.isfinite(cs.steeringAngleDeg):
-        angle = cs.steeringAngleDeg if self.turn_direction == "left" else -cs.steeringAngleDeg
-        self.peak_turn_angle = max(self.peak_turn_angle, angle)
-      if self.peak_turn_angle >= TURN_ENTRY_DEG:
-        # A nearby second turn in the same direction can be less than 45 m away.
-        next_turn |= valid_turn and distance > 12. and distance - previous >= 12.
-        if not valid_turn or next_turn or distance < -5.:
-          self.finish_until = now + TURN_FINISH_SECONDS
+    if fresh and self.request_id is not None and near and cs is not None:
+      angle = cs.steeringAngleDeg if self.turn_direction == "left" else -cs.steeringAngleDeg
+      slow = abs(cs.vEgo) <= SLOW_TURN_SPEED
+      if self.finish_until is None:
+        if moving_speed_ok(cs) and math.isfinite(angle):
+          self.peak_turn_angle = max(self.peak_turn_angle, angle)
+        if self.peak_turn_angle >= TURN_ENTRY_DEG:
+          # A nearby second turn in the same direction can be less than 45 m away.
+          next_turn |= valid_turn and distance > 12. and distance - previous >= 12.
+          if not valid_turn or next_turn or distance < -5.:
+            self.finish_until = now + (SLOW_TURN_FINISH_SECONDS if slow else TURN_FINISH_SECONDS)
+        elif (code in (-1, 0) or (valid_turn and not next_turn and distance < -5.) or
+              (next_turn and distance > TURN_MAX_START_DISTANCE)):
+          # Guidance can advance just before steering starts. Wait once, only
+          # near the old junction, and require entry in the original direction.
+          self.finish_until = now + HANDOFF_ENTRY_SECONDS
+      if self.finish_until is not None and self.peak_turn_angle < TURN_ENTRY_DEG:
+        conflict = next_turn and distance <= TURN_MAX_START_DISTANCE
+        if (conflict or now >= self.finish_until or not position_ready or not slow or
+            not moving_speed_ok(cs) or not math.isfinite(angle) or angle < -CENTER_DEG):
+          self.stop(now)
+          self.cancelled = True
+          return
+        if angle >= TURN_ENTRY_DEG:
+          self.peak_turn_angle = angle
+          self.finish_until = now + SLOW_TURN_FINISH_SECONDS
 
     if self.finish_until is not None:
       # Count only time spent moving after the navigation handoff. Pausing the
@@ -141,7 +167,7 @@ class TbtBlinker:
       self.cancelled = True
 
     if (not enabled or (not valid_turn and self.finish_until is None) or cs is None or self.cancelled or
-        not (cs.canValid and cs.blinkerStalkSupported and cs.blinkerStalkValid) or
+        not (cs.canValid and cs.blinkerStalkSupported) or
         str(cs.gearShifter) != "drive"):
       self.stop(now)
       return
@@ -165,6 +191,21 @@ class TbtBlinker:
       self.stop(now)
       return
 
+    # Preserve the ID through a short stalk gap without renewing its lease.
+    if self.stalk_missing_since is not None and not 0. <= now - self.stalk_missing_since <= TBT_STALK_GRACE_SECONDS:
+      self.cancelled = True
+      self.stop(now)
+      return
+    if not cs.blinkerStalkValid:
+      self.last_center_sample = None
+      if self.request_id is not None and self.peak_turn_angle >= TURN_ENTRY_DEG:
+        if self.stalk_missing_since is None:
+          self.stalk_missing_since = now
+      else:
+        self.stop(now)
+      return
+    self.stalk_missing_since = None
+
     stopped_threshold = 40. + min(20., max(0., 4. * (next_road_width - 5.)))
     # Keep three seconds of the moving lease for low-speed left turn entry.
     if waiting:
@@ -181,6 +222,12 @@ class TbtBlinker:
       if direction == "left" and not self.close_following_turn:
         # Do not stack extra lanes onto the low-speed allowance.
         threshold = max(threshold, min(LEFT_SLOW_DISTANCE, abs(speed) * LEFT_SLOW_SECONDS))
+      # At walking speed ETA alone may never reach the junction. Require
+      # substantial matching steering before allowing the crawl window.
+      if not self.close_following_turn and .5 <= speed <= 8. / 3.6:
+        angle = cs.steeringAngleDeg if direction == "left" else -cs.steeringAngleDeg
+        if math.isfinite(angle) and angle >= CRAWL_TURN_DEG:
+          threshold = max(threshold, CRAWL_TURN_DISTANCE)
     if self.request_id is None:
       if not position_ready or not 0 <= distance <= threshold + 1e-6 or cs.leftBlinker or cs.rightBlinker:
         return
@@ -227,5 +274,6 @@ class TbtBlinker:
       return
     write_json(self.request, {"id": self.request_id, "voice_id": self.turn_id,
                               "action": direction, "stationary": waiting,
+                              "turn_entered": self.peak_turn_angle >= TURN_ENTRY_DEG,
                               "start": self.start, "expires": min(now + .35, deadline),
                               "deadline": deadline})

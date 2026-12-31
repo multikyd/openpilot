@@ -11,6 +11,7 @@ MOVING_ROAD_SAFETY_FLAG = 4096
 TBT_REQUEST = Path("/dev/shm/kisa_tbt_blinker_request.json")
 TBT_MAX_KPH = 50.0
 TBT_MAX_SECONDS = 15.0
+TBT_STALK_GRACE_SECONDS = .15
 TBT_WAIT_MAX_SECONDS = 120.0
 REQUEST = Path("/dev/shm/kisa_blinker_request.json")
 OVERTAKE_TEST_REQUEST = Path("/dev/shm/kisa_overtake_signal_test.json")
@@ -170,6 +171,7 @@ class BlinkerTestSender:
     self.cadence = LampCadence()
     self.lamp_was_off = False
     self.confirmed = False
+    self.stalk_missing_since = None
     self.blocked_id = None
     self.active_id = None
     self.active_action = None
@@ -201,7 +203,7 @@ class BlinkerTestSender:
                               req.get("action") == self.active_action)
       waiting = waiting and (req.get("stationary") is True or awaiting_stop_update)
       moving = moving_speed_ok(cs)
-      permitted = (cs.canValid and cs.blinkerStalkSupported and cs.blinkerStalkValid and
+      permitted = (cs.canValid and cs.blinkerStalkSupported and
                    str(cs.gearShifter) == "drive" and not cs.doorOpen and not cs.seatbeltUnlatched and
                    math.isfinite(cs.vEgo) and (waiting or moving))
       reason = "ok" if permitted else "tbt_vehicle_guard"
@@ -236,6 +238,19 @@ class BlinkerTestSender:
       reason = "opposite_blinker_or_hazards"
     if reason == "ok" and (getattr(cs, "leftBlinkerStalk", False) or getattr(cs, "rightBlinkerStalk", False)):
       reason = "driver_stalk"
+    same_action = self.active_id == identity and self.active_action == action
+    if self.tbt and reason == "ok" and (not cs.blinkerStalkValid or self.stalk_missing_since is not None):
+      # Preserve only an already transmitted turn. Check the gap on recovery
+      # too, even if no sender tick fell exactly at the timeout.
+      if not (same_action and self.sent > 0 and req.get("turn_entered") is True):
+        reason = "tbt_vehicle_guard"
+      elif self.stalk_missing_since is not None and not 0. <= now - self.stalk_missing_since <= TBT_STALK_GRACE_SECONDS:
+        reason = "tbt_vehicle_guard"
+      elif not cs.blinkerStalkValid:
+        if self.stalk_missing_since is None:
+          self.stalk_missing_since = now
+        return None  # Never transmit a direction on a missing stalk sample.
+    self.stalk_missing_since = None
     if reason == "ok" and awaiting_stop_update:
       return None
     lamp_on = bool(cs.leftBlinker if action == "left" else cs.rightBlinker)
@@ -251,7 +266,6 @@ class BlinkerTestSender:
         if self.flashes >= OVERTAKE_FLASH_LIMIT:
           reason = "flashes_complete"
     result = None
-    same_action = self.active_id == identity and self.active_action == action
     was_paused = self.cadence.retry_at is not None
     if not same_action:
       self.cadence.reset()

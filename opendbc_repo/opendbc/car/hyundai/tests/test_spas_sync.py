@@ -86,6 +86,19 @@ class TestSpasSync(unittest.TestCase):
       self.assertIsNone(self.tick(60 + 20 * i))
     self.assertIsNone(self.ctrl.next_auto_signal_frame)
 
+  def test_turn_resumes_on_fresh_stalk_and_new_stock_counter(self):
+    self.start_navigation("right")
+    tx = self.ctrl.tbt_blinker
+    request = signals.read_json(tx.request_path)
+    signals.write_json(tx.request_path, dict(request, turn_entered=True))
+    self.assertEqual(self.tick(20, 11), (12, 4))
+    self.cs.out.blinkerStalkValid = False
+    for ms in (40, 60, 80):
+      self.assertIsNone(self.tick(ms, 11 + ms // 20))
+    self.cs.out.blinkerStalkValid = True
+    self.assertEqual(self.tick(100, 16), (17, 4))
+    self.assertEqual(tx.sent, 2)
+
   def test_navigation_stock_loss(self):
     self.start_navigation()
     self.tick(20, 11)
