@@ -486,6 +486,29 @@ class TestNormalStopGap(unittest.TestCase):
     t=0. if self.h.stamp is None else self.h.stamp+.05
     self.lead.vRel=self.lead.vLead-speed
     return self.h.update(self.lead,speed,-.5,t,t,enabled)
+  def test_close_stationary_handoff_builds_only_after_confirmation(self):
+    self.lead.aLeadK = 0.
+    self.lead.dRel = 10.
+    def extra(previous=-1.2, planned=-1., age=0.):
+      return self.h.rolling_brake(self.lead, self.lead, 4., -.8, planned, previous, .05, self.h.stamp+age)
+    for i in range(11):
+      self.lead.dRel -= .2
+      self.tick(speed=4.)
+      if i <= 4:
+        self.assertAlmostEqual(extra(), 0.)
+    self.assertAlmostEqual(extra(), .22)
+    self.assertAlmostEqual(extra(previous=-1.), .06)
+    self.assertEqual(extra(planned=-2.), 0.)
+    self.assertEqual(extra(age=.15), 0.)
+    for field, bad in (('dPath', .6), ('modelProb', .91), ('dRel', 13.), ('vLead', .35)):
+      old = getattr(self.lead, field)
+      setattr(self.lead, field, bad)
+      self.assertEqual(extra(), 0.)
+      setattr(self.lead, field, old)
+    self.lead.radarTrackId += 1
+    self.tick(speed=4.)
+    self.assertEqual(extra(), 0.)
+
   def test_rolling_queue_anticipates_stop_without_weakening_braking(self):
     self.lead.vLead, self.lead.aLeadK = 1., 0.
     self.lead.dRel = 21.

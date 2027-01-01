@@ -321,7 +321,7 @@ class NormalStopGap:
   def rolling_brake(self, lead, other, speed, accel, planned, previous, dt, now, *, observation=None):
     # A crawling queue can stop before the stationary-lead logic arms.
     # Spread a small part of that demand over the established approach.
-    if (not self.armed or self.confirm < 1. or self.stamp is None or
+    if (self.stamp is None or self.confirm < .20 or
         not lead.present or not lead.radar or lead.radarTrackId != self.identity or
         not all(math.isfinite(x) for x in (speed, accel, planned, previous, dt, now, lead.dRel, lead.vRel,
                                            lead.vLead, lead.modelProb, lead.aLeadK, lead.dPath)) or
@@ -329,6 +329,19 @@ class NormalStopGap:
         not .97 <= lead.modelProb <= 1. or abs(lead.dPath) > .5 or abs(lead.vLead-speed-lead.vRel) > .4 or
         (other.present and not (other.radar and other.radarTrackId == self.identity and
                                 abs(other.dRel-lead.dRel) < .5 and abs(other.vRel-lead.vRel) < .3))):
+      return 0.
+    # After a lead handoff the new in-path radar return can be stationary
+    # while the low-speed planner is still building brake. Bring forward
+    # only part of the deficit; never release a stronger planner command.
+    if (3. < speed < 5.5 and 5. < lead.dRel < 14. and abs(lead.vLead) < .25 and
+        abs(lead.aLeadK) < .4 and abs(lead.dPath) < .35 and lead.modelProb >= .98 and
+        -1.8 < planned < -.5 and -1.6 < accel < -.2 and previous < 0.):
+      room = lead.dRel - 2.5 - .25*speed
+      required = speed**2 / (2.*room)
+      weight = min(1., (self.confirm-.20)/.25, (speed-3.)/.8, (5.5-speed)/.6,
+                   (lead.dRel-5.)/2., 14.-lead.dRel, (required-1.15)/.35, (planned+1.8)/.35)
+      return max(0., min(.22*weight, planned+required, planned-previous+1.2*dt))
+    if not self.armed or self.confirm < 1.:
       return 0.
     # A close moving lead may brake again while we are already slowing.
     # Advance only a small part of the projected stopping demand. A lamp
