@@ -2,7 +2,7 @@ import copy
 import math
 import unittest
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -433,6 +433,12 @@ class TestLanePositionGuard(unittest.TestCase):
       self.assertTrue(all(v*k>0 for v in outputs))
       self.assertLessEqual(max(abs(b-a)*self.cs.vEgo**2 for a,b in zip(outputs,outputs[1:])),.35*.05+1e-8)
 
+  def test_extended_lane_mode_range_retains_model_mode_cap(self):
+    normal = self.tick(50, preference=-.10)
+    self.assertLess(normal[-1], self.k)
+    self.setUp()
+    self.assertEqual(self.tick(50, preference=-.30), normal)
+
   def test_centered_car_at_left_preference_needs_no_extra_command(self):
     self.setUp()
     for line,offset in zip(self.md.laneLines,(-5.25,-1.75,1.75,5.25)):
@@ -604,14 +610,15 @@ class TestPositionGuardRouting(unittest.TestCase):
                     sm=Messages(sm),lanefull_mode_enabled=True,e2e_lat=False,curvature=.001,
                     CP=NS(brand="hyundai"),lat_smooth_seconds=.1,desired_curvature=.002,
                     lane_center_preference=-.03,camera_offset=.04,narrow_guard_used=False)
-    self.env=dict(self=self.controls,exit_limit=None,CC=NS(latActive=True,longActive=True),
+    self.env=dict(self=self.controls,exit_limit=None,fresh=True,CC=NS(latActive=True,longActive=True),
                   LatControlAngle=NS,driving_gear=True,long_plan=NS(shouldStop=True,aTarget=-.8),
                   CS=NS(vEgo=17.,aEgo=-.8,canValid=True,latEnabled=True,gasPressed=False,brakePressed=False,
                         steerFaultTemporary=False,steerFaultPermanent=False,steeringPressed=False,leftBlinker=False,rightBlinker=False,
                         leftBlindspot=False,rightBlindspot=False),
                   model_v2=NS(action=NS(desiredCurvature=.004),
                               meta=NS(laneChangeDirection=0,laneChangeState=0)),
-                  lat_plan=NS(curvatures=[.005],psis=[],distances=[]),
+                  lat_plan=NS(curvatures=[.005],psis=[],distances=[],mpcSolutionValid=True,
+                              useLaneLines=True,lProb=.95,rProb=.95),
                   lane_curve_command=Mock(return_value=(.005,.1)),
                   steer_actuator_delay=.4,position_now=10.,position_guard_used=False,
                   model_lane_guard_used=False,narrow_guard_used=False,effective_lat_smoothing=.1,
@@ -667,6 +674,19 @@ class TestPositionGuardRouting(unittest.TestCase):
     self.boundary.reset.assert_called_once()
     self.narrow.update.assert_not_called()
     self.narrow.reset.assert_called_once()
+
+  def test_lane_preview_requires_fresh_valid_lines_and_no_conflict(self):
+    self.run_selection()
+    command = self.env['lane_curve_command']
+    self.assertTrue(command.call_args.kwargs['use_mpc_preview'])
+    for obj, key, value in ((self.env['CS'], 'leftBlindspot', True), (self.env['CS'], 'rightBlinker', True),
+                            (self.env['lat_plan'], 'lProb', .3), (self.env['lat_plan'], 'mpcSolutionValid', False)):
+      with patch.object(obj, key, value):
+        self.run_selection()
+        self.assertFalse(command.call_args.kwargs['use_mpc_preview'])
+    self.env['fresh'] = False
+    self.run_selection()
+    self.assertFalse(command.call_args.kwargs['use_mpc_preview'])
 
   def test_model_mode_retains_position_and_boundary_corrections(self):
     self.controls.lanefull_mode_enabled=False

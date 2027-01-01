@@ -1,3 +1,7 @@
+## KYD radar-confirmed brake preview
+
+A matched optical observation can ease acceleration from 1 m/s through 60 km/h. The preview requires a fresh radar track within the greater of 14 m and 2.2 seconds of travel. It can add braking only when the gap closes and three distinct radar samples spanning at least 100 ms confirm deceleration. The correction is bounded to 0.20 m/s² below the upstream plan. Stronger braking and stop requests retain priority. The existing low-speed assistance remains separate.
+
 ## 2026-12-11 KYD lead brake lights
 
 - When a pair first becomes visible, the observer checks the same two positions in three earlier crops for dim red lenses. Both sides must brighten after exposure compensation. One missing pair may interrupt the three observations required for onset. The missing frame never reports a positive observation.

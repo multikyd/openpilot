@@ -1219,23 +1219,19 @@ import uuid
 current_working_directory = "/data/openpilot"
 @app.route("/reboot/capabilities", methods=["GET"])
 def reboot_capabilities():
-    try:
-        if params is None:
-            raise RuntimeError("Params unavailable")
-        params.get("KisaRebootRequest")
-        return jsonify({"disengageBeforeReboot": True, "version": 1})
-    except Exception as error:
-        return jsonify({"disengageBeforeReboot": False, "error": str(error)}), 503
+    # KYD: this endpoint describes support. Each command checks its own live prerequisites.
+    return jsonify({"disengageBeforeReboot": True, "version": 2, "ignitionOffEmergencyReboot": True})
 
 
+# KYD: Git operations always use manager shutdown. Only explicit emergency reboot uses the OS.
 REBOOT_COMMANDS = {
-    "reboot": ([], False),
-    "sudo_reboot": ([], True),
-    "git_pull_reboot": (["bash", "-c", "git pull && touch /data/ks && rm -f /data/openpilot/prebuilt"], False),
-    "git_pull_reboot_force": (["bash", "-c", "git pull --force && touch /data/ks && rm -f /data/openpilot/prebuilt"], True),
-    "git_reset_reboot": (["bash", "-c", "git fetch && git reset --hard $(git rev-parse --symbolic-full-name @{u}) && touch /data/ks && rm -f /data/openpilot/prebuilt"], False),
+    "reboot": [],
+    "sudo_reboot": [],
+    "git_pull_reboot": ["bash", "-c", "git pull && touch /data/ks && rm -f /data/openpilot/prebuilt"],
+    "git_pull_reboot_force": ["bash", "-c", "git pull --force && touch /data/ks && rm -f /data/openpilot/prebuilt"],
+    "git_reset_reboot": ["bash", "-c", "git fetch && git reset --hard $(git rev-parse --symbolic-full-name @{u}) && touch /data/ks && rm -f /data/openpilot/prebuilt"],
     # Older agent apps may still request this ID; reset must use orderly shutdown too.
-    "git_reset_reboot_force": (["bash", "-c", "git fetch && git reset --hard $(git rev-parse --symbolic-full-name @{u}) && touch /data/ks && rm -f /data/openpilot/prebuilt"], False),
+    "git_reset_reboot_force": ["bash", "-c", "git fetch && git reset --hard $(git rev-parse --symbolic-full-name @{u}) && touch /data/ks && rm -f /data/openpilot/prebuilt"],
 }
 
 
@@ -1243,15 +1239,12 @@ def start_agent_command(cmd_id, param=None):
     if not isinstance(cmd_id, str):
         raise ValueError("Missing command")
     reboot = cmd_id in REBOOT_COMMANDS or cmd_id == "git_restore_reboot"
-    force = False
     if cmd_id == "git_restore_reboot":
         if not isinstance(param, str) or not re.fullmatch(r"[0-9a-fA-F]{7,40}", param):
             raise ValueError("Invalid restore commit")
         command = ["bash", "-c", "git reset --hard "+param+" && touch /data/ks && rm -f /data/openpilot/prebuilt"]
-        # Restore changes files forcefully, but must not bypass manager shutdown.
-        force = False
     elif cmd_id in REBOOT_COMMANDS:
-        command, force = REBOOT_COMMANDS[cmd_id]
+        command = REBOOT_COMMANDS[cmd_id]
     elif cmd_id == "git_log_export":
         command = ["bash", "-c", "git log --date=human --pretty=format:'%h, %ad : %s' -n 30 > /data/params/d/GitCommits"]
     elif cmd_id == "pre_install_cleanup":
@@ -1278,11 +1271,16 @@ def start_agent_command(cmd_id, param=None):
                 raise RuntimeError("Command failed; reboot cancelled")
     def runner():
         try:
-            if reboot:
+            if cmd_id == "sudo_reboot":
+                from openpilot.selfdrive.kisapilot.reboot_guard import emergency_reboot
+                emergency_reboot(write)
+            elif reboot:
                 from openpilot.selfdrive.kisapilot.reboot_guard import RebootGuard
+                if params is None:
+                    raise RuntimeError("Params unavailable; manager reboot cancelled")
                 with RebootGuard(params, write) as guard:
                     execute()
-                    guard.reboot(force)
+                    guard.reboot()
             else:
                 execute()
         except Exception as error:

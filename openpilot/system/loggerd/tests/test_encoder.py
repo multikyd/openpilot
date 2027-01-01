@@ -25,7 +25,7 @@ CAMERAS = [
   ("fcamera.hevc", 20, hevc_size, "narrowRoadEncodeIdx"),
   ("dcamera.hevc", 20, hevc_size, "cabinEncodeIdx"),
   ("ecamera.hevc", 20, hevc_size, "wideRoadEncodeIdx"),
-  ("qcamera.ts", 20, lambda x: 130000, None),
+  ("qcamera.ts", 20, lambda x: 270_000, None),
 ]
 
 # we check frame count, so we don't have to be too strict on size

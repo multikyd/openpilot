@@ -439,7 +439,7 @@ class DesireHelper:
     return True
 
   def _observe_overtake(self, cs, radar, lateral_active, busy, follow_time=0.):
-    """Left-only diagnostic. Never feed the result into the maneuver state machine."""
+    """Check left-side evidence for diagnostics and the automatic request."""
     self.overtake_ready = False
     self.desireLog = self.desireLog.partition(" | SIM-L:")[0]
     if not (self.overtake_test_enabled or self.overtake_auto_enabled) or not self.overtake_advised:
@@ -488,8 +488,8 @@ class DesireHelper:
       self.overtake_sim_frames = 0
       state = "blocked:" + reason
     else:
-      # Require at least one second of continuous simulated clearance.
-      state = "would_start"
+      # Observation mode reports its own one-second wait. Automatic mode uses the planner countdown.
+      state = "would_start" if self.overtake_auto_enabled or self.overtake_sim_frames >= int(1. / DT_MDL) else "preLaneChange"
       self.overtake_sim_frames += 1
     self.desireLog += " | SIM-L:" + state
     self.overtake_ready = self.overtake_auto_enabled and state == "would_start"

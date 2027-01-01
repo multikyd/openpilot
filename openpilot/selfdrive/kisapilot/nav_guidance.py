@@ -13,6 +13,7 @@ from openpilot.common.hardware import PC
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.kisapilot.bump_approach import BumpApproach
+from openpilot.selfdrive.kisapilot.reviewed_bump import ReviewedBump, load_reviewed_site
 from openpilot.selfdrive.kisapilot.bump_learning import BumpMemory, BumpPassage, MIN_LEARNED_SPEED, MAX_BUMP_SPEED
 from openpilot.selfdrive.kisapilot.manual_stop_line import ManualStopLineMemory
 from openpilot.selfdrive.kisapilot.nav_clock import sync_navigation_clock
@@ -107,6 +108,8 @@ class NavigationGuidance:
     self.bump_memory = BumpMemory(self.params.get("LearnedBumpLocations"))
     self.bump_display = None
     self.bump_passage = BumpPassage()
+    self.reviewed_site = ReviewedBump(load_reviewed_site(self.params.get("DongleId")))
+    self.reviewed_notice = None
     self.bump_save_time = 0.0
     self.bump_button_last = 0
 
@@ -434,6 +437,10 @@ class NavigationGuidance:
       same_main_bump = self.bump_display is not None and abs(self.xSpdDist - self.bump_display['distance']) < 15
       if not same_main_bump:
         candidates.append((self.xSpdLimit, self.xSpdDist))
+    if getattr(self, 'reviewed_notice', None) is not None:
+      target, distance = self.reviewed_notice
+      candidates = [(v, d) for v, d in candidates if v < target or abs(d-distance) > 22.]
+      candidates.append((target, distance))
     if not candidates:
       return 0, 0
     target, distance = min(candidates, key=lambda item: item[1])
@@ -908,6 +915,13 @@ class NavigationGuidance:
       self.bump_memory.pending = None
       self.bump_display = None
     nav_distance = self.xSpdDist if self.xSpdType == 22 and self.guidance_level > 1 else None
+    packet = self.navigation_packet_stamp
+    self.reviewed_notice = self.reviewed_site.update(
+      bump_now, self.bump_memory.position, gps.horizontalAccuracy if self.bump_memory.position else 0.,
+      v_ego, nav_distance if nav_distance is not None else plus_distance, self.autoNaviSpeedBumpSpeed,
+      enabled=(learning_enabled and self.autoNaviSpeedCtrlMode >= 2 and self.roadcate > 1 and
+               self.guidance_level > 1 and getattr(self, 'navi_source', '') in ('tmap', 'naver-map') and
+               packet is not None and 0. <= bump_now-packet < 3. and CS is not None and CS.canValid))
     # Record source changes once per encounter, without logging every frame.
     memory_key = None
     if self.bump_display is not None:
@@ -1042,6 +1056,14 @@ class NavigationGuidance:
       sdi_speed, sdi_source = learned_bump_speed, "bump"
       bump_control_distance = self.bump_display['distance']
       bump_control_target = self.bump_display['target']
+    # A reviewed site competes independently with the raw map and memory.
+    # Never replace a lower cap or change a following marker's distance.
+    if getattr(self, 'reviewed_notice', None) is not None:
+      target, distance = self.reviewed_notice
+      reviewed_speed = self.calculate_bump_speed(distance, target, v_ego_kph, bump_now, 'reviewed')
+      if reviewed_speed < sdi_speed:
+        sdi_speed, sdi_source = reviewed_speed, "bump"
+        bump_control_distance, bump_control_target = distance, target
     speed_n_sources = [
       (atc_desired, "atc"),
       (atc_desired_next, "atc2"),
@@ -1136,6 +1158,7 @@ class NavigationGuidance:
                               tbt_now-self.tbt_blinker_stamp, CS,
                               self.params.get_bool("NavTurnSignalExperiment") and
                               tbt_fresh('carState') and tbt_fresh('selfdriveState'),
+                              position_ready=self.tbt_blinker.position_ready(tbt_now, sm, gps_service, self.tbt_blinker_stamp),
                               next_road_width=self.nTBTNextRoadWidth, lane_width=lane_width,
                               lane_count=self.turn_speed.lanes, car_sample_time=sm.recv_time["carState"])
     except OSError:

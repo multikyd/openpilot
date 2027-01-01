@@ -30,16 +30,16 @@
     "onroad": true
   },
   {
-    "title": "Git Pull & Reboot(Force)",
+    "title": "Git Pull (--force) & Reboot",
     "cmd": "git_pull_reboot_force",
     "exec": [
       "sh",
       "-c",
-      "cd /data/openpilot && git pull && touch /data/ks && rm -f /data/openpilot/prebuilt && echo -en 1 > /data/params/d/DoReboot && sleep 5 && sudo reboot"
+      "cd /data/openpilot && git pull --force && touch /data/ks && rm -f /data/openpilot/prebuilt && echo -en 1 > /data/params/d/DoReboot"
     ],
     "description": {
-      "ko": "깃 풀 수행 후 강제로 재부팅 합니다., 재부팅 후 자동으로 컴파일을 진행합니다.",
-      "en": "Runs git pull, then forcibly reboots and automatically compiles after reboot."
+      "ko": "Git Pull (--force) 후 DoReboot로 정상 종료 후 재부팅합니다.",
+      "en": "Runs git pull --force. Requests a restart through the openpilot manager."
     },
     "confirm": true,
     "onroad": true
@@ -90,19 +90,15 @@
     "onroad": true
   },
   {
-    "title": "Reboot(Force)",
+    "title": "Emergency Reboot (Ignition Off)",
     "cmd": "sudo_reboot",
-    "exec": [
-      "sh",
-      "-c",
-      "echo -en 1 > /data/params/d/DoReboot && sleep 3 && sudo reboot"
-    ],
+    "exec": [],
     "description": {
-      "ko": "sudo reboot 명령으로 강제 리부팅합니다.",
-      "en": "Forces a reboot using sudo reboot."
+      "ko": "시동을 끄고 Panda 출력 중단이 확인되면 기기를 재부팅합니다.",
+      "en": "Restart only after ignition is off and Panda output is disabled."
     },
     "confirm": true,
-    "onroad": true
+    "onroad": false
   },
   {
     "title": "Delete Driving Logs",

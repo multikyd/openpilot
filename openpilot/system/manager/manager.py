@@ -211,7 +211,7 @@ def manager_cleanup() -> None:
   cloudlog.info("everything is dead")
 
 
-def manager_thread(kisa_flask: KisaAgentFlaskSetup) -> None:
+def manager_thread(kisa_flask: KisaAgentFlaskSetup) -> bool:
   cloudlog.bind(daemon="manager")
   cloudlog.info("manager start")
   cloudlog.info({"environ": os.environ})
@@ -306,15 +306,22 @@ def manager_thread(kisa_flask: KisaAgentFlaskSetup) -> None:
       pass
 
     # Exit main loop when uninstall/shutdown/reboot is needed
-    shutdown = False
     for param in ("DoUninstall", "DoShutdown", "DoReboot"):
       if params.get_bool(param):
-        shutdown = True
+        if param == "DoReboot" and HARDWARE.get_device_type() == "mici":
+          from openpilot.selfdrive.kisapilot.reboot_guard import verify_manager_reboot
+          try:
+            verified = verify_manager_reboot(params, managed_processes["pandad"])
+          except Exception:
+            cloudlog.exception("Panda handoff check failed")
+            verified = False
+          if not verified:
+            params.put_bool("DoReboot", False, block=True)
+            cloudlog.error("Reboot cancelled: controls, relay or CAN feedback not confirmed")
+            continue
         params.put("LastManagerExitReason", f"{param} {datetime.datetime.now()}", block=True)
         cloudlog.warning(f"Shutting down manager - {param} set")
-
-    if shutdown:
-      break
+        return param == "DoReboot"
 
 
 def main() -> None:
@@ -335,8 +342,9 @@ def main() -> None:
   signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(1))
 
   kisa_flask = KisaAgentFlaskSetup()
+  reboot_approved = False
   try:
-    manager_thread(kisa_flask)
+    reboot_approved = manager_thread(kisa_flask)
   except Exception:
     traceback.print_exc()
     cloudlog.exception("crash")
@@ -350,7 +358,7 @@ def main() -> None:
   if params.get_bool("DoUninstall"):
     cloudlog.warning("uninstalling")
     HARDWARE.uninstall()
-  elif params.get_bool("DoReboot"):
+  elif reboot_approved and params.get_bool("DoReboot"):
     cloudlog.warning("reboot")
     HARDWARE.reboot()
   elif params.get_bool("DoShutdown"):

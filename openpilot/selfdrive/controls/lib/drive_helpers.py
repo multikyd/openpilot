@@ -25,9 +25,9 @@ def apply_deadzone(error, deadzone):
   return 0.
 
 
-def get_lag_adjusted_curvature(CP, v_ego, psis, curvatures, steer_actuator_delay, distances):
+def get_lag_adjusted_curvature(CP, v_ego, psis, curvatures, steer_actuator_delay, distances, use_mpc_preview=False):
   # KYD: project heading along the predicted path distance at actuator response time.
-  if len(psis) != CONTROL_N:
+  if len(psis) != CONTROL_N or len(curvatures) != CONTROL_N or len(distances) != CONTROL_N:
     psis = curvatures = distances = [0.0] * CONTROL_N
 
   speed = max(MIN_SPEED, v_ego)
@@ -37,6 +37,16 @@ def get_lag_adjusted_curvature(CP, v_ego, psis, curvatures, steer_actuator_delay
   heading = np.interp(delay, steps, psis)
   distance_at_delay = max(np.interp(delay, steps, distances), 0.001)
   requested_curvature = 2 * (heading / distance_at_delay) - initial_curvature
+  # The heading extrapolation assumes a linear curvature ramp. For a
+  # nonlinear MPC trajectory sample its actual delayed curvature instead.
+  if use_mpc_preview and 6. < speed < 22. and delay <= steps[-1]:
+    sampled = float(np.interp(delay, steps, curvatures))
+    if np.isfinite(sampled) and np.isfinite(requested_curvature):
+      weight = np.interp(speed, [6., 8., 18., 22.], [0., 1., 1., 0.])
+      weight *= np.interp(max(abs(sampled), abs(requested_curvature)), [.0015, .003], [1., 0.])
+      # Cap the change relative to extrapolation at 0.04 m/s² of lateral acceleration.
+      bound = .04 / speed**2
+      requested_curvature += weight * np.clip(sampled - requested_curvature, -bound, bound)
   return _limit_curvature_step(requested_curvature, initial_curvature, speed, DT_MDL)
 
 

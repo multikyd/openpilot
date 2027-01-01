@@ -530,6 +530,77 @@ class OverlayLifecycleTest(unittest.TestCase):
     self.assertIsNot(self.o.adaptive, old_adaptive)
     self.assertIsNot(self.o.vehicle_outline, old_outline)
 
+  def test_brief_miss_tracks_then_expires_without_extending_brake_state(self):
+    roi = (0, 0, 80, 60)
+    with (patch.object(self.module.rl, 'draw_rectangle_lines_ex') as solid,
+          patch.object(self.module.rl, 'draw_line_ex') as dashed,
+          patch.object(self.module.rl, 'Color', side_effect=lambda *args: args),
+          patch.object(self.o, '_publish_brake_observation') as publish):
+      self.o._draw_outline(self.view, self.rect, roi, (8, 6, 64, 48), True, 100.)
+      self.o._draw_outline(self.view, self.rect, (4, 2, 80, 60), None, False, 100.2)
+      box, _, color = solid.call_args.args
+      self.assertEqual((box.x, box.y), (12, 8))
+      self.assertEqual(color, (0, 220, 255, 255))
+      dashed.assert_not_called()
+      self.o._draw_outline(self.view, self.rect, roi, None, False, 100.31)
+      self.assertEqual(solid.call_count, 4)
+      self.assertTrue(dashed.called)
+      self.assertIsNone(self.o.last_outline)
+      publish.assert_not_called()
+
+  def test_estimate_cannot_enter_lamp_job_or_label(self):
+    self.o.last_submit = 0.
+    self.o.pool = MagicMock()
+    with (patch.object(self.o.vehicle_model, 'tick', return_value=None),
+          patch.object(self.module.rl, 'draw_line_ex') as dashed,
+          patch.object(self.o, '_publish_brake_observation') as publish):
+      self.run_render()
+      self.assertTrue(dashed.called)
+      with patch.object(self.o.adaptive, 'update', return_value=core.Observation()) as update:
+        self.o.pool.submit.call_args.args[0]()
+        self.assertIsNone(update.call_args.args[2])
+      self.assertIsNone(self.o.label_sample(100.))
+      self.assertIsNone(self.o.latest_observation(100.))
+      publish.assert_not_called()
+
+  def test_new_track_and_lost_lead_do_not_keep_old_box(self):
+    with (patch.object(self.o.vehicle_model, 'tick', side_effect=[(8, 6, 64, 48), None]),
+          patch.object(self.module.rl, 'draw_line_ex') as dashed,
+          patch.object(self.module.rl, 'draw_rectangle_lines_ex') as solid):
+      self.run_render()
+      self.sm['radarState'].leadOne.radarTrackId += 1
+      self.run_render()
+      self.assertIsNone(self.o.last_outline)
+      self.assertTrue(dashed.called)
+      dashed.reset_mock()
+      self.sm['radarState'].leadOne.present = False
+      self.run_render()
+      dashed.assert_not_called()
+      self.assertEqual(solid.call_count, 2)
+
+  def test_distant_projection_only_draws_dashes(self):
+    self.config.intrinsics = np.array([[40, 650, 0], [30, 0, 650], [1, 0, 0]], float)
+    self.sm['radarState'].leadOne.dRel = 75.
+    with (patch.object(self.o.vehicle_model, 'tick') as tick,
+          patch.object(self.o, '_publish_brake_observation') as publish,
+          patch.object(self.module.rl, 'draw_line_ex') as dashed):
+      self.o._render(self.view, self.rect, self.sm, self.config, np.eye(3), 0, 100.)
+      self.assertTrue(dashed.called)
+      self.assertIsNone(self.o.previous)
+      self.assertIsNone(self.o.model_roi)
+      dashed.reset_mock()
+      self.sm['radarState'].leadOne.dRel = 99.
+      self.o._render(self.view, self.rect, self.sm, self.config, np.eye(3), 0, 100.)
+      dashed.assert_not_called()
+      tick.assert_not_called()
+      publish.assert_not_called()
+
+  def test_drawing_error_preserves_brake_evidence(self):
+    self.o.brake_observation_active = True
+    with patch.object(self.module.rl, 'draw_line_ex', side_effect=RuntimeError):
+      self.o._draw_outline(self.view, self.rect, (0, 0, 80, 60), None, False, 100.)
+    self.assertTrue(self.o.brake_observation_active)
+
   def test_edge_outline_follows_current_projection_between_detections(self):
     self.o.display = (99.9, (4, 3, 72, 54), 2, core.Observation(), (3.6, 2.7, 28.8, 21.6))
     with patch.object(self.o.vehicle_model, 'tick', return_value=None), patch.object(self.module.rl, 'draw_rectangle_lines_ex') as draw:

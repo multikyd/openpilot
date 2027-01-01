@@ -38,10 +38,11 @@ ACTUATOR_FIELDS = tuple(car.CarControl.Actuators.schema.fields.keys())
 
 
 def lane_curve_command(CP, v_ego, psis, curvatures, distances, actuator_delay,
-                       smoothing_seconds, previous_curvature, steering_pressed, *, exit_limit=None):
+                       smoothing_seconds, previous_curvature, steering_pressed, *, exit_limit=None, use_mpc_preview=False):
+  use_mpc_preview = use_mpc_preview and not steering_pressed and exit_limit is None
   # Preview compensation must use the same smoothing time as the final filter.
   curvature = get_lag_adjusted_curvature(CP, v_ego, psis, curvatures,
-                                        actuator_delay + smoothing_seconds, distances)
+                                        actuator_delay + smoothing_seconds, distances, use_mpc_preview)
   tau = smoothing_seconds
   if (not steering_pressed and v_ego > 6.0 and smoothing_seconds > 0.15 and
       np.all(np.isfinite([curvature, previous_curvature])) and
@@ -50,7 +51,7 @@ def lane_curve_command(CP, v_ego, psis, curvatures, distances, actuator_delay,
     entry = float(np.interp(abs(curvature) - abs(previous_curvature), [0.0001, 0.0008], [0.0, 1.0]))
     tau -= turn * entry * (smoothing_seconds - 0.15)
     curvature = get_lag_adjusted_curvature(CP, v_ego, psis, curvatures,
-                                          actuator_delay + tau, distances)
+                                          actuator_delay + tau, distances, use_mpc_preview)
   # KYD: limit the unfiltered request once, before smoothing and normal jerk limits.
   if exit_limit is not None:
     side, remaining_turn, strength = exit_limit
@@ -282,7 +283,10 @@ class Controls:
         new_desired_curvature, effective_lat_smoothing = lane_curve_command(
           self.CP, CS.vEgo, lat_plan.psis, lat_plan.curvatures, lat_plan.distances,
           steer_actuator_delay, self.lat_smooth_seconds, self.desired_curvature, CS.steeringPressed,
-          exit_limit=exit_limit)
+          exit_limit=exit_limit,
+          use_mpc_preview=(fresh and lat_plan.mpcSolutionValid and lat_plan.useLaneLines and
+                           lat_plan.lProb >= .65 and lat_plan.rProb >= .65 and
+                           not (CS.leftBlinker or CS.rightBlinker or CS.leftBlindspot or CS.rightBlindspot)))
     else:
       # Constrain the model action before smoothing; adding a correction after
       # this filter would feed it back as a new baseline every control tick.

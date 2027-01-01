@@ -23,7 +23,7 @@ class TestSpasSync(unittest.TestCase):
     self.ctrl = NS(CP=NS(flags=0, safetyConfigs=[NS(safetyParam=signals.SAFETY_FLAG)]), CAN=NS(ECAN=0),
                    packer=CANPacker(DBC), spas_sender=app, blinker_test=app, signal_params=None,
                    overtake_signal_test=None, tbt_blinker=None, frame=0, last_spas_direction_ns=None,
-                   last_spas2_rx=None, last_spas2_tx_counter=None)
+                   next_auto_signal_frame=None, last_spas2_rx=None, last_spas2_tx_counter=None)
     self.cs = NS(out=NS(canValid=True, gearShifter="drive", standstill=True, doorOpen=False,
                         leftBlinker=False, rightBlinker=False), stock_spas_mode=0)
 
@@ -46,6 +46,116 @@ class TestSpasSync(unittest.TestCase):
       check.update([(ns, msgs)])
       self.assertEqual(check.stock_spas2, (ns, data[2]))
       return data[2], cmd
+
+  def start_navigation(self, action="left"):
+    app = self.ctrl.blinker_test
+    app.request_path.unlink()
+    base = app.request_path.parent
+    self.ctrl.tbt_blinker = signals.BlinkerTestSender(base / "nav", base / "nav_status", base / "nav_cancel", tbt=True)
+    self.ctrl.signal_params = NS(get_bool=lambda key: key == "NavTurnSignalExperiment")
+    signals.write_json(self.ctrl.tbt_blinker.request_path,
+                       dict(action=action, id="nav", start=100., deadline=110., expires=100.6, stationary=False))
+    self.cs.out = NS(**vars(self.cs.out), blinkerStalkSupported=True, blinkerStalkValid=True,
+                     seatbeltUnlatched=False, vEgo=6., gasPressed=False)
+    self.cs.out.standstill = False
+    self.assertEqual(self.tick(0, 10), (11, 0))
+
+  def test_navigation_late_sample_rebases_cadence(self):
+    self.start_navigation("right")
+    self.assertEqual(self.tick(20, 11), (12, 4))
+    self.assertIsNone(self.tick(40, 11))
+    self.assertEqual(self.tick(50, 12), (13, 4))
+    self.assertIsNone(self.tick(60, 13))
+    self.assertEqual(self.tick(70), (14, 4))
+    self.assertEqual(self.ctrl.spas_sender.sent, 3)
+
+  def test_navigation_short_interval_waits(self):
+    self.start_navigation()
+    self.assertEqual(self.tick(20, 11), (12, 3))
+    self.assertIsNone(self.tick(34, 12, frame=4))
+    self.assertEqual(self.tick(44, frame=5), (13, 3))
+    self.assertIsNone(self.tick(54, 13, frame=6))
+
+  def test_navigation_stalk_preempts_retry(self):
+    self.start_navigation()
+    self.tick(20, 11)
+    self.assertIsNone(self.tick(40))
+    self.cs.out.leftBlinkerStalk = True
+    for i in range(10):
+      self.assertEqual(self.tick(50 + 20 * i, 12 + i), (13 + i, 0))
+      self.assertIsNone(self.tick(60 + 20 * i))
+    self.assertIsNone(self.ctrl.next_auto_signal_frame)
+
+  def test_turn_resumes_on_fresh_stalk_and_new_stock_counter(self):
+    self.start_navigation("right")
+    tx = self.ctrl.tbt_blinker
+    request = signals.read_json(tx.request_path)
+    signals.write_json(tx.request_path, dict(request, turn_entered=True))
+    self.assertEqual(self.tick(20, 11), (12, 4))
+    self.cs.out.blinkerStalkValid = False
+    for ms in (40, 60, 80):
+      self.assertIsNone(self.tick(ms, 11 + ms // 20))
+    self.cs.out.blinkerStalkValid = True
+    self.assertEqual(self.tick(100, 16), (17, 4))
+    self.assertEqual(tx.sent, 2)
+
+  def test_navigation_stock_loss(self):
+    self.start_navigation()
+    self.tick(20, 11)
+    for ms in range(40, 80, 10):
+      self.assertIsNone(self.tick(ms))
+    self.assertEqual(self.tick(80), (13, 0))
+    self.assertEqual(self.tick(100, 15), (16, 0))
+
+  def start_overtake(self):
+    base = self.ctrl.blinker_test.request_path.parent
+    self.ctrl.blinker_test.request_path.unlink()
+    passing = signals.BlinkerTestSender(base / "pass", base / "pass_status", base / "pass_cancel",
+                                        allow_moving=True, moving_road_test=True)
+    self.ctrl.overtake_signal_test = passing
+    self.ctrl.signal_params = NS(get_bool=lambda key: key in ("AutomaticOvertakeEnabled", "MovingBlinkerRoadTest"))
+    signals.write_json(passing.request_path, dict(action="left", id="pass", start=100., deadline=110., expires=100.6))
+    self.cs.out = NS(**vars(self.cs.out), blinkerStalkSupported=True, blinkerStalkValid=True,
+                     leftBlinkerStalk=False, rightBlinkerStalk=False, vEgo=25.)
+    self.cs.out.standstill = False
+    self.cs.left_lamp_raw = False
+    self.assertEqual(self.tick(0, 10), (11, 0))
+    self.assertEqual(self.tick(20, 11), (12, 3))
+    return passing
+
+  def test_overtake_late_sample_with_navigation_disabled(self):
+    passing = self.start_overtake()
+    self.assertIsNone(self.tick(40, 11))
+    self.assertEqual(self.tick(50, 12), (13, 3))
+    self.assertIsNone(self.tick(60, 13))
+    self.assertEqual(self.tick(70), (14, 3))
+    self.assertEqual(passing.sent, 3)
+
+  def test_overtake_min_interval_and_stalk(self):
+    self.start_overtake()
+    self.assertIsNone(self.tick(34, 12, frame=4))
+    self.assertEqual(self.tick(44, frame=5), (13, 3))
+    self.assertIsNone(self.tick(70))
+    self.cs.out.rightBlinkerStalk = True
+    self.assertEqual(self.tick(80, 13), (14, 0))
+
+  def test_overtake_preserves_lamp_pause(self):
+    passing = self.start_overtake()
+    passing.cadence.retry_at = 100.15
+    self.assertIsNone(self.tick(40))
+    self.assertEqual(self.ctrl.next_auto_signal_frame, 6)
+    for ms in range(50, 160, 10):
+      self.assertIsNone(self.tick(ms, ms // 10 + 10))
+    self.assertEqual(self.tick(160, 26), (27, 3))
+
+  def test_overtake_flash_limit_preempts_retry(self):
+    passing = self.start_overtake()
+    passing.flashes = signals.OVERTAKE_FLASH_LIMIT - 1
+    self.cs.left_lamp_raw = True
+    self.assertIsNone(self.tick(40))
+    self.cs.left_lamp_raw = False
+    self.assertEqual(self.tick(50, 12), (13, 0))
+    self.assertEqual(passing.reason, "flashes_complete")
 
   def test_nominal_50_hz_and_wrap(self):
     for i in range(50):

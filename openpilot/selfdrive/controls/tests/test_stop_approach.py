@@ -37,6 +37,31 @@ class TestStopApproach(unittest.TestCase):
     car.radarTrackId += 1
     self.assertEqual(tick(24), -1.1)
 
+  def test_e2e_queue_surplus_taper_preserves_normal_gap_and_stop(self):
+    helper = m.LeadTransition()
+    car = lead(dRel=4.8, vLead=.2, vRel=-.8, aLeadK=-.3)
+    radar = NS(leadOne=car, leadTwo=lead(present=False))
+
+    def step(i, gap=2.5, stop=False, still=False):
+      car.dRel -= .04
+      return helper.update(radar, 1., -.9, i*.05, i*.05, enabled=True,
+                           stopping=stop, standstill=still, approach=True, gap=gap)
+
+    for i in range(4):
+      self.assertEqual(step(i), -.9)
+    self.assertEqual(step(4), -.9)
+    for i in range(5, 12):
+      result = step(i)
+      self.assertLessEqual(result, -1.15/(2.*(car.dRel-2.5-.35)))
+    self.assertGreater(result, -.9+helper.approach_trim)
+    self.assertEqual(step(12, stop=True), -.9)
+    self.assertEqual(step(13, still=True), -.9)
+    # The existing stationary fallback still trims by 0.6 m/s³.
+    self.assertAlmostEqual(step(14, gap=1.8), -.87)
+    car.dRel = 3.1
+    for i in range(15, 22):
+      self.assertEqual(step(i), -.9)
+
   def test_rolling_queue_eases_only_excess_model_braking_before_stop(self):
     helper = m.LeadTransition()
     car = lead(dRel=8., vLead=.8, vRel=-.8, aLeadK=-.2, dPath=-.75)

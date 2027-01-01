@@ -389,12 +389,25 @@ void pandad_run(Panda *panda) {
     rk.keepTime();
   }
 
-  // Close relay on exit to prevent a fault
-  if (is_onroad && !engaged) {
+  // KYD: stop the sender before the relay handoff. Keep reading bus health
+  // during a managed reboot so manager can reject a failed or unstable return.
+  send_thread.join();
+  if (!engaged && Hardware::get_device_type() == cereal::InitData::DeviceType::MICI && Params().getBool("DoReboot")) {
+    panda->set_safety_model(cereal::CarParams::SafetyModel::NO_OUTPUT);
+    const uint64_t start = nanos_since_boot();
+    uint64_t next_health = start;
+    while (nanos_since_boot() - start < 2000000000ULL) {
+      can_recv(panda, &pm);
+      const uint64_t now = nanos_since_boot();
+      if (now >= next_health) {
+        process_panda_state(panda, &pm, false, false, false);
+        next_health = now + 100000000ULL;
+      }
+      util::sleep_for(10);
+    }
+  } else if (is_onroad && !engaged) {
     panda->set_safety_model(cereal::CarParams::SafetyModel::NO_OUTPUT);
   }
-
-  send_thread.join();
 }
 
 void pandad_main_thread(std::string serial) {

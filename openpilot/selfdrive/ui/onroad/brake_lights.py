@@ -46,6 +46,17 @@ def project_search(matrix, distance, lateral, ground_z, shape):
   """Project a 2.2 m x 1.9 m lead search plane, using the UI's calibrated convention."""
   if not all(math.isfinite(v) for v in (distance, lateral, ground_z)) or not 3 < distance < 65:
     return None
+  return _project_plane(matrix, distance, lateral, ground_z, shape, 42, 32)
+
+
+def project_display(matrix, distance, lateral, ground_z, shape):
+  """KYD: distant lead geometry for drawing only. Never feed this into lamp detection."""
+  if not all(math.isfinite(v) for v in (distance, lateral, ground_z)) or not 3 < distance < 100:
+    return None
+  return _project_plane(matrix, distance, lateral, ground_z, shape, 12, 10)
+
+
+def _project_plane(matrix, distance, lateral, ground_z, shape, min_width, min_height):
   points = np.array([[distance, -lateral + dy, ground_z + dz] for dy, dz in
                      ((-1.1, -1.9), (1.1, -1.9), (-1.1, .05), (1.1, .05))])
   q = np.asarray(matrix) @ points.T
@@ -58,7 +69,7 @@ def project_search(matrix, distance, lateral, ground_z, shape):
   # The lead search plane includes road below the lamps. At short distances that
   # ground plane can cross the bottom edge while the lamps remain fully visible.
   # Permit limited bottom clipping; never shift a clipped side onto another car.
-  if x0 < 0 or y0 < 0 or x1 >= w or y0 >= h or x1-x0 < 42 or y1-y0 < 32:
+  if x0 < 0 or y0 < 0 or x1 >= w or y0 >= h or x1-x0 < min_width or y1-y0 < min_height:
     return None
   if y1 > h and (h-y0)/(y1-y0) < .75:
     return None

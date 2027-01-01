@@ -175,14 +175,14 @@ class TestOvertakeSignalTest(unittest.TestCase):
 
   def test_offline_left_lamp_lifecycle(self):
     # Synthetic phase trace only, no modeld, vehicle connection or production file paths.
-    sender = BlinkerTestSender(self.test.request, self.test.status, self.test.cancel, allow_moving=True)
+    sender = BlinkerTestSender(self.test.request, self.test.status, self.test.cancel, allow_moving=True, moving_road_test=True)
     for tick in range(251):
       now = 100. + tick * .02
       phase = ('off' if tick < 50 else 'preLaneChange' if tick < 100 else 'laneChangeStarting' if tick < 125
                else 'laneChangeMerging' if tick < 200 else 'laneChangeFinishing' if tick < 250 else 'off')
       cs = self.run_trace(phase, now, lead=63 if tick < 50 else 99, advice=tick < 50,
                           direction='none' if tick == 50 else 'left')
-      result = sender.update(now, cs, NS(), True, overtake_lamp=tick % 40 >= 10)
+      result = sender.update(now, cs, NS(), True, overtake_lamp=10 <= tick % 40 < 30, raw_lamps=(10 <= tick % 40 < 30, False))
       if tick == 1:
         key = self.test.identity
       if 50 <= tick < 250:
@@ -241,7 +241,7 @@ class TestOvertakeSignalTest(unittest.TestCase):
 
   def test_ten_completed_raw_flashes_stop_even_with_held_indicator(self):
     sender = BlinkerTestSender(self.test.request, self.test.status, self.test.cancel, allow_moving=True)
-    cs = NS(canValid=True, gearShifter='drive', standstill=False, doorOpen=False, blinkerStalkSupported=True,
+    cs = NS(vEgo=9., canValid=True, gearShifter='drive', standstill=False, doorOpen=False, blinkerStalkSupported=True,
             blinkerStalkValid=True, leftBlinkerStalk=False, rightBlinkerStalk=False, leftBlinker=False, rightBlinker=False)
     for tick in range(401):
       now = 100. + tick * .02
@@ -249,7 +249,7 @@ class TestOvertakeSignalTest(unittest.TestCase):
       cs.leftBlinker = tick >= 20
       self.run_trace('off' if tick < 40 else 'preLaneChange' if tick < 50 else 'laneChangeMerging',
                      now, lead=63 if tick < 40 else -1, advice=tick < 40)
-      command = sender.update(now, cs, NS(), True, overtake_lamp=lamp)
+      command = sender.update(now, cs, NS(), True, overtake_lamp=lamp, raw_lamps=(lamp, False))
       self.assertEqual(command, 0 if tick in (0, 400) else 3)
     self.assertEqual(sender.flashes, 10)
     self.assertEqual(sender.reason, 'flashes_complete')
@@ -332,6 +332,15 @@ class TestOvertakeCountdown(unittest.TestCase):
     self.assertEqual(self.plan.phase, 'signal_left')
     self.assertTrue(self.plan.pass_advised)
     self.assertEqual(read_json(self.test.request)['action'], 'left')
+
+  def test_unverified_rear_never_requests_left_lamp(self):
+    radar = self.sm['radarState']
+    original = radar.leadsLeft[0]
+    for frame in range(180):
+      radar.leadsLeft = [] if frame < 80 else [original, NS(**{**vars(original), 'dRel': -25., 'radarTrackId': 71})]
+      self.assertEqual(self.tick(frame), 0)
+      self.assertFalse(self.plan.pass_advised)
+      self.assertFalse(self.test.request.exists())
 
   def test_100_approaching_80(self):
     self.approach(100., 127.49)
