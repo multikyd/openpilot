@@ -53,6 +53,28 @@ class TestLaneCurveExitGuard(unittest.TestCase):
           for i in range(20):
             self.assertIsNone(self.sample(1.+i*.05))
 
+  def test_early_tracking_needs_strong_middle_lane_evidence(self):
+    self.setup_bend()
+    self.cs.leftBlindspot = self.cs.rightBlindspot = False
+    x = np.linspace(0., 40., 33)
+    y = .0014*x*x
+    self.model.position = NS(x=x, y=y)
+    self.model.laneLines = [NS(x=x, y=y+delta-.09) for delta in (-4.,-1.35,1.35,4.)]
+    self.model.action.desiredCurvature = .0025
+    self.plan = NS(mpcSolutionValid=True, useLaneLines=True, lProb=.95, rProb=.95,
+                   curvatures=np.linspace(.002, .0028, 9), dPathPoints=y-.15, position=NS(x=x,y=y))
+    self.model.meta.laneWidthLeft = 3.
+    for i in range(12):
+      self.assertIsNone(self.sample(.05*i))
+    self.model.meta.laneWidthRight = 3.
+    for i in range(12, 15):
+      self.assertIsNone(self.sample(.05*i))
+    for i in range(15, 27):
+      limit = self.sample(.05*i)
+    self.assertTrue(0. < limit[2] < .25)
+    self.model.laneLineProbs[2] = .85
+    self.assertIsNone(self.sample(1.4))
+
   def test_mirrored_exit_requires_distinct_frames_and_agreeing_previews(self):
     for side in (-1, 1):
       self.setup_bend(side)
