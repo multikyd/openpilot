@@ -57,5 +57,9 @@ class BumpApproach:
       energy = (2. * final_decel - (final_decel - initial_decel) * room / braking_span) * room
       cap = math.sqrt(crossing_speed**2 + energy) * 3.6
       cap = max(target, min(prior_cap, cap))
+    # A turn onto the reviewed street can leave us at crossing speed
+    # well before the normal braking ramp. Avoid accelerating back up.
+    if channel == 'reviewed' and distance <= 75.:
+      cap = min(cap, target if speed <= target+2. else speed)
     self.states[channel] = (now, distance, entry_speed, cap, reserve, braking_span)
     return cap

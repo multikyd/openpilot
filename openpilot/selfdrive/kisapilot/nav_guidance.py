@@ -915,13 +915,17 @@ class NavigationGuidance:
       self.bump_memory.pending = None
       self.bump_display = None
     nav_distance = self.xSpdDist if self.xSpdType == 22 and self.guidance_level > 1 else None
+    # The receiver can publish a new packet during bump-memory processing.
+    # Sample the clock after reading its stamp so that a fresh packet cannot
+    # look future-dated and reset a confirmed crossing inside 35 m.
     packet = self.navigation_packet_stamp
+    reviewed_now = time.monotonic()
     self.reviewed_notice = self.reviewed_site.update(
-      bump_now, self.bump_memory.position, gps.horizontalAccuracy if self.bump_memory.position else 0.,
+      reviewed_now, self.bump_memory.position, gps.horizontalAccuracy if self.bump_memory.position else 0.,
       v_ego, nav_distance if nav_distance is not None else plus_distance, self.autoNaviSpeedBumpSpeed,
       enabled=(learning_enabled and self.autoNaviSpeedCtrlMode >= 2 and self.roadcate > 1 and
                self.guidance_level > 1 and getattr(self, 'navi_source', '') in ('tmap', 'naver-map') and
-               packet is not None and 0. <= bump_now-packet < 3. and CS is not None and CS.canValid))
+               packet is not None and 0. <= reviewed_now-packet < 3. and CS is not None and CS.canValid))
     # Record source changes once per encounter, without logging every frame.
     memory_key = None
     if self.bump_display is not None:

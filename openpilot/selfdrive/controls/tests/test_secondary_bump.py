@@ -58,7 +58,7 @@ class TestSecondaryBump(unittest.TestCase):
     h = instance()
     h.nSdiPlusType = -1
     h.xSpdType, h.xSpdLimit = 22, 30
-    for i in range(85):
+    for i in range(100):
       now = 100.+i*.1
       distance = 80.-i
       nav = distance-12 if distance > 20 else None if distance > 16 else distance+125
@@ -66,15 +66,57 @@ class TestSecondaryBump(unittest.TestCase):
       fix = (now, *offset(37., 127., 0., -distance), 0.)
       h.reviewed_notice = tracker.update(now, fix, 1.7, 10., nav, 30., enabled=True)
       best, result = caps(h, now)
-      if -1 <= distance <= 14:
+      if -14 <= distance <= 14:
         self.assertEqual(best, (20., 'bump'))
         self.assertAlmostEqual(result['bump_control_distance'], max(0., distance), places=5)
         self.assertEqual(result['bump_control_target'], 20.)
         self.assertEqual(h._ui_bump_notice(now, 10.)[0], 20)
-      if distance < -2:
+      if distance < -15:
         self.assertIsNone(h.reviewed_notice)
         self.assertEqual(h.xSpdDist, nav)
         self.assertEqual(best, (40., 'road'))
+
+  def test_packet_arriving_during_memory_update_keeps_reviewed_notice(self):
+    from openpilot.selfdrive.kisapilot.bump_learning import offset
+    from openpilot.selfdrive.kisapilot.reviewed_bump import ReviewedBump
+    h = instance()
+    h.reviewed_site = ReviewedBump(dict(lat=37., lon=127., heading=0.))
+    h.navi_source = 'naver-map'
+    index = next(i for i, node in enumerate(UPDATE.body) if isinstance(node, ast.Assign)
+                 and getattr(node.targets[0], 'id', None) == 'packet')
+    block = compile(ast.Module(body=UPDATE.body[index:index+3], type_ignores=[]), str(PATH), 'exec')
+    for i in range(55):
+      now, distance = 100.+i*.1, 40.-i*.8
+      h.navigation_packet_stamp = now-.002
+      h.bump_memory.position = (now-.01, *offset(37., 127., 0., -distance), 0.)
+      exec(block, dict(self=h, CS=NS(canValid=True), learning_enabled=True, gps=NS(horizontalAccuracy=1.5),
+                       time=NS(monotonic=lambda:now), bump_now=now-.005, nav_distance=distance-12., v_ego=8.))
+      if i > 4:
+        self.assertEqual(h.reviewed_notice[0], 20.)
+
+  def test_opposing_approach_requires_its_own_marker_and_lane(self):
+    from openpilot.selfdrive.kisapilot.bump_learning import offset
+    from openpilot.selfdrive.kisapilot.reviewed_bump import ReviewedBump
+    site = dict(lat=37., lon=127., heading=0.)
+    for lateral, marker, expected in ((-3., True, True), (-3., False, False), (0., True, False),
+                                      (3., True, False), (-7., True, False)):
+      tracker = ReviewedBump(site)
+      for i in range(8):
+        now = 100.+i*.1
+        lat, lon = offset(37., 127., 0., 70.-i)
+        fix = (now, *offset(lat, lon, 90., lateral), 180.)
+        notice = tracker.update(now, fix, 1.5, 10., 60.-i if marker else None, 30., enabled=True)
+      self.assertEqual(notice is not None, expected)
+      if expected:
+        self.assertEqual(notice[0], 20.)
+
+  def test_reviewed_turn_prevents_reacceleration_before_normal_ramp(self):
+    profile = BumpApproach()
+    for i, speed in enumerate((20.7, 24., 29., 34.)):
+      args = (100.+.1*i, 74.-i, 20., speed, 1.5, 1.5, .8)
+      self.assertEqual(profile.update(*args, 'reviewed', cruise_speed=40.), 20.)
+      self.assertGreater(profile.update(*args, 'main', cruise_speed=40.), 20.)
+    self.assertEqual(BumpApproach().update(100., 74., 20., 35., 1.5, 1.5, .8, 'reviewed', 40.), 35.)
 
   def test_reviewed_notice_never_raises_a_lower_limit(self):
     h = instance()

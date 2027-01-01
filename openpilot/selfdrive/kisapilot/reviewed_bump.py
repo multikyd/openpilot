@@ -1,4 +1,4 @@
-"""Directional speed ceiling for a driver-reviewed crossing with an early map marker."""
+"""Bidirectional speed ceiling for a driver-reviewed crossing with an early map marker."""
 import base64
 import hashlib
 import json
@@ -38,6 +38,7 @@ class ReviewedBump:
 
   def reset(self):
     self.active = False
+    self.reverse = self.crossed_at = None
     self.started = self.last = self.distance = None
 
   def update(self, now, position, accuracy, speed, nav_distance, target, *, enabled):
@@ -52,9 +53,16 @@ class ReviewedBump:
     # Use the surveyed approach axis so small bearing errors at 80 m
     # do not move the crossing into and out of the lane.
     axis = self.site['heading']
+    reverse = abs((heading-axis+180.) % 360.-180.) > 90.
+    if reverse:
+      axis = (axis+180.) % 360.
     distance, cross = relative(lat, lon, axis, self.site)
-    if (abs((heading-axis+180.) % 360.-180.) > 12. or abs(cross) > 2.5 or
-        not -2. <= distance <= 100.):
+    # The opposing approach lies one lane to the left of the original
+    # track. Require its own approaching map marker, never a bearing flip.
+    in_lane = -5.5 <= cross <= -1.5 if reverse else abs(cross) <= 2.5
+    if (abs((heading-axis+180.) % 360.-180.) > 12. or not in_lane or
+        not -15. <= distance <= 100. or (self.reverse is not None and self.reverse != reverse) or
+        (self.crossed_at is not None and now-self.crossed_at > 1.7)):
       self.reset()
       return None
     if self.last is not None:
@@ -70,7 +78,12 @@ class ReviewedBump:
       if self.started is None:
         self.started = now
       self.active = now-self.started >= .3
+    self.reverse = reverse
     self.last, self.distance = now, distance
     if not self.active:
       return None
+    # Keep the rear axle and pitch settling interval under the same cap.
+    # GPS jitter around zero must never restart the hold.
+    if distance <= 0. and self.crossed_at is None:
+      self.crossed_at = now
     return min(20., target), max(0., distance)
