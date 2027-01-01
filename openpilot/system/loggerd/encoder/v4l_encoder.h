@@ -18,6 +18,7 @@ public:
     uint32_t input_format = V4L2_PIX_FMT_NV12;
     InputDoneCallback input_done_callback;
     bool max_performance = false;
+    bool constrained_baseline = false;
   };
 
   V4LEncoder(const EncoderInfo &encoder_info, int in_width, int in_height);

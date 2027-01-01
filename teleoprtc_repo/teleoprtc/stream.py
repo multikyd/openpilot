@@ -54,11 +54,12 @@ class WebRTCBaseStream(abc.ABC):
                video_producer_tracks: List[TiciVideoStreamTrack],
                audio_producer_tracks: List[Any],
                should_add_data_channel: bool,
-               bind_address: Optional[str] = None):
+               bind_address: Optional[str] = None, *, local_only: bool = False):
     config = Configuration()
     config.force_media_transport = True
     config.disable_auto_negotiation = True
-    config.ice_servers = [IceServer("stun:stun.l.google.com:19302")]
+    self.local_only = local_only
+    config.ice_servers = [] if local_only else [IceServer("stun:stun.l.google.com:19302")]
     # the peers negotiate the smaller of their limits, so this only raises it when both sides allow it
     config.max_message_size = 16 * 1024 * 1024
     if bind_address is not None:
@@ -165,7 +166,8 @@ class WebRTCBaseStream(abc.ABC):
       rtp_config.timestamp = rtp_config.start_timestamp
       rtp_config.sequence_number = random.randint(0, 0xFFFF)
 
-      packetizer = H264RtpPacketizer(NalUnit.Separator.LongStartSequence, rtp_config, 1200)
+      separator = NalUnit.Separator.StartSequence if self.local_only else NalUnit.Separator.LongStartSequence
+      packetizer = H264RtpPacketizer(separator, rtp_config, 1200)
       packetizer.add_to_chain(RtcpSrReporter(rtp_config))
       packetizer.add_to_chain(PliHandler(track.request_keyframe))
       packetizer.add_to_chain(RtcpNackResponder())

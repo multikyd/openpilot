@@ -251,7 +251,16 @@ V4LEncoder::V4LEncoder(const EncoderInfo &encoder_info, int in_width, int in_hei
       util::safe_ioctl(fd, VIDIOC_S_CTRL, &ctrl, "VIDIOC_S_CTRL failed");
     }
   } else {
-    if (encoder_info.is_live) {
+    if (options.constrained_baseline) {
+      struct v4l2_control ctrls[] = {
+        { .id = V4L2_CID_MPEG_VIDEO_H264_PROFILE, .value = V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE},
+        { .id = V4L2_CID_MPEG_VIDEO_H264_LEVEL, .value = V4L2_MPEG_VIDEO_H264_LEVEL_3_1},
+        { .id = V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE, .value = V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC},
+      };
+      for (auto ctrl : ctrls) {
+        util::safe_ioctl(fd, VIDIOC_S_CTRL, &ctrl, "monitor H264 control failed");
+      }
+    } else if (encoder_info.is_live) {
       struct v4l2_control ctrls[] = {
         { .id = V4L2_CID_MPEG_VIDEO_H264_PROFILE, .value = V4L2_MPEG_VIDEO_H264_PROFILE_HIGH},
         { .id = V4L2_CID_MPEG_VIDEO_H264_LEVEL, .value = V4L2_MPEG_VIDEO_H264_LEVEL_3_1},

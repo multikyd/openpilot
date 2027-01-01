@@ -1,3 +1,5 @@
+import asyncio
+import json
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
@@ -193,3 +195,94 @@ class MonitorTests(unittest.TestCase):
       kind, body = dm.encode(raw, compact=True)
       self.assertEqual(kind, 'rgb565')
       self.assertEqual(len(body), dm.SIZE[0]*dm.SIZE[1]//2)
+
+  def test_rtc_signaling(self):
+    from flask import Flask
+    from openpilot.selfdrive.kisapilot import monitor_rtc as rtc
+    app = Flask(__name__)
+    dm.register(app)
+    client = app.test_client()
+    env = {'werkzeug.socket': NS(getsockname=lambda: ('192.168.43.1', 5005)), 'REMOTE_ADDR': '192.168.43.2'}
+    url = '/monitor/rtc'
+    sdp = 'm=video 9 RTP/SAVPF 100\r\na=recvonly\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n'
+    self.assertEqual(client.post(url, json={'sdp': sdp}).status_code, 403)
+    self.assertEqual(client.get(url).status_code, 405)
+    with patch.object(dm, 'direct_view', return_value=True), patch.object(rtc.os, 'access', return_value=False):
+      for offer in ['', 'm=audio 9 RTP/SAVPF 100\r\n'+sdp, sdp.replace('recvonly', 'sendonly')]:
+        self.assertEqual(client.post(url, json={'sdp': offer}, environ_overrides=env).status_code, 400)
+      self.assertEqual(client.post(url, json={'sdp': sdp}, environ_overrides=env).status_code, 503)
+
+  def test_rtc_waits_for_ui_and_pairs_packet(self):
+    from openpilot.selfdrive.kisapilot.monitor_rtc import ScreenTrack
+    async def receive():
+      sent = []
+      replies = iter([None, (10.05, {'speed': 42})])
+      track = ScreenTrack(NS(get=lambda *a, **kw: next(replies)), 10.)
+      track.offset = 0xfffffff0
+      channel = NS(is_open=lambda: True, send=sent.append)
+      track.stream = NS(get_messaging_channel=lambda: channel, get_receiver_report_stats=lambda: {})
+      async def start():
+        self.assertEqual(sent, ['waiting'])
+        data = asyncio.StreamReader()
+        data.feed_data(b'\x03\0\0\0abc')
+        track.process = NS(stdin=NS(write=lambda command: None), stdout=data)
+      track.open = start
+      try:
+        packet = await track.recv()
+        self.assertEqual((packet.pts, bytes(packet)), (4500, b'abc'))
+        meta = json.loads(sent[-1])
+        self.assertEqual((meta['rtp'], meta['speed']), (4484, 42))
+      finally:
+        track.process = None
+        await track.close()
+    asyncio.run(receive())
+
+  def test_rtc_bitrate_and_keyframe(self):
+    from openpilot.selfdrive.kisapilot.monitor_rtc import ScreenTrack
+    track = ScreenTrack(None, 0.)
+    report = NS(fraction_lost=0, highest_seq_no=100)
+    track.stream = NS(get_receiver_report_stats=lambda: {'road': report})
+    self.assertEqual(track.command(), bytes([0]))
+    report.fraction_lost, report.highest_seq_no = 10, 101
+    track.request_keyframe()
+    self.assertEqual(track.command(), bytes([3]))
+    self.assertEqual(track.command(), bytes([2]))
+    track.low_until = 0.
+    self.assertEqual(track.command(), bytes([0]))
+
+  def test_rtc_capture_at_20_hz_without_jpeg(self):
+    capture = dm.ScreenCapture()
+    view = NS(client=NS(timestamp_eof=0), frame=True, _model_renderer=NS(_car_space_transform=self.transform),
+              _content_rect=NS(width=450))
+    rect = NS(width=536, height=240, x=0, y=0)
+    pixels = np.zeros((240, 536, 4), dtype=np.uint8)
+    samples = []
+    for tick in range(60):
+      now = 100. + tick/60.
+      view.client.timestamp_eof = int((now-.015)*1e9)
+      self.sm.sync(now)
+      dm.SLOT.write_bytes(dm.HEADER.pack(-now, 0))
+      with patch.object(dm.time, 'monotonic', return_value=now):
+        capture.capture(view, rect, self.sm, lambda: samples.append(tick) or pixels, False)
+    self.assertEqual(samples, list(range(0, 60, 3)))
+
+  def test_rtc_reads_raw_slot(self):
+    capture = dm.ScreenCapture()
+    view = NS(client=NS(timestamp_eof=0), frame=True, _model_renderer=NS(_car_space_transform=self.transform),
+              _content_rect=NS(width=450))
+    rect = NS(width=536, height=240, x=0, y=0)
+    pixels = np.full((240, 536, 4), 71, dtype=np.uint8)
+    raw = bytearray(pixels.nbytes)
+    with ThreadPoolExecutor(1) as pool, patch.object(dm, 'encode', side_effect=AssertionError):
+      reply = pool.submit(dm.Preview().get, 0., screen=raw)
+      while not reply.done():
+        now = time.monotonic()
+        self.sm.sync(now)
+        view.client.timestamp_eof = int(now*1e9)
+        capture.capture(view, rect, self.sm, lambda: pixels, False)
+        time.sleep(.005)
+      stamp, info = reply.result()
+    self.assertGreater(stamp, 0.)
+    self.assertEqual(info['speed'], 36)
+    self.assertEqual(raw, pixels.tobytes())
+    self.assertFalse(dm.SLOT.exists())

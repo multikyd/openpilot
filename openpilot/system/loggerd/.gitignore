@@ -1,4 +1,5 @@
 loggerd
 encoderd
+monitor_encoder
 bootlog
 tests/test_logger

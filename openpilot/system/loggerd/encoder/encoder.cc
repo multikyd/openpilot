@@ -6,7 +6,10 @@ VideoEncoder::VideoEncoder(const EncoderInfo &encoder_info, int in_width, int in
   out_width = encoder_info.frame_width > 0 ? encoder_info.frame_width : in_width;
   out_height = encoder_info.frame_height > 0 ? encoder_info.frame_height : in_height;
 
-  pm.reset(new PubMaster(std::vector{encoder_info.publish_name}));
+  // A callback-only screen encoder has no cereal service and must not bind a camera publisher.
+  if (encoder_info.publish_name[0]) {
+    pm.reset(new PubMaster(std::vector{encoder_info.publish_name}));
+  }
 }
 
 void VideoEncoder::publisher_publish(int segment_num, uint32_t idx, VisionIpcBufExtra &extra,

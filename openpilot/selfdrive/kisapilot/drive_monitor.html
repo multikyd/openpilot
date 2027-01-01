@@ -83,7 +83,7 @@ function show(meta,img,age){
     ctx.strokeStyle='#ffda77';ctx.lineWidth=5;ctx.stroke();
   }
   camera.hidden=false;el('wait').hidden=true;
-  el('live').textContent=meta.e2e?'●  C4  E2E':'●  C4 주행 화면';
+  el('live').textContent=(meta.e2e?'●  C4  E2E':'●  C4 주행 화면')+(meta.rtp!=null?' · RTC':'');
   el('delay').textContent='지연 추정  '+Math.ceil(age)+' ms';
   el('speed').textContent=meta.speed??'—';
   el('accel').textContent=meta.accel==null?'—':meta.accel.toFixed(1);
@@ -121,11 +121,101 @@ async function* packets(reader){
     yield [JSON.parse(decoder.decode(header)),body.buffer];
   }
 }
+// Receive only the composited C4 screen. Telemetry is paired by RTP timestamp,
+// never by arrival order or by a clock shared between the phone and the car.
+async function watchRTC(id,signal){
+  const video=document.createElement('video');
+  if(!window.RTCPeerConnection||!video.requestVideoFrameCallback)return;
+  const pc=new RTCPeerConnection({iceServers:[]});
+  const channel=pc.createDataChannel('data',{ordered:false,maxRetransmits:0});
+  const metadata=new Map();
+  let done,timer,callback,begin,current,anchor;
+  const ended=new Promise(resolve=>{done=resolve});
+  function watchdog(ms){clearTimeout(timer);timer=setTimeout(done,ms)}
+  function display(meta){
+    const age=performance.now()-begin-meta.elapsed;
+    if(!Number.isFinite(age)||age<0||age>=350)return;
+    show(meta,video,age);
+    watchdog(950);
+  }
+  function next(_,info){
+    if(signal.aborted||generation!==id)return;
+    if(!Number.isFinite(info.rtpTimestamp)){done();return}
+    current=info.rtpTimestamp>>>0;
+    const meta=metadata.get(current);
+    if(meta)display(meta);
+    else if(anchor){
+      // Video can arrive before its data packet. Never reuse another frame's prediction.
+      const delta=((current-anchor.rtp)|0)/90;
+      if(delta>0&&delta<500)display({elapsed:anchor.elapsed+delta,rtp:current,w:anchor.w,h:anchor.h,state:'waiting'});
+    }
+    callback=video.requestVideoFrameCallback(next);
+  }
+  channel.onmessage=event=>{
+    if(signal.aborted||generation!==id)return;
+    if(event.data==='waiting'){
+      if(!anchor){hide('C4 주행 화면 대기 중');watchdog(3000)}
+      return;
+    }
+    const meta=JSON.parse(event.data);
+    if(!anchor||meta.elapsed>anchor.elapsed)anchor=meta;
+    metadata.set(meta.rtp,meta);
+    if(metadata.size>16)metadata.delete(metadata.keys().next().value);
+    if(meta.rtp===current)display(meta);
+  };
+  pc.onconnectionstatechange=()=>{if(['failed','closed'].includes(pc.connectionState))done()};
+  const heartbeat=setInterval(()=>{if(channel.readyState==='open')channel.send('view')},500);
+  channel.onclose=()=>done();
+  pc.ontrack=e=>{
+    video.muted=true;video.playsInline=true;
+    video.srcObject=new MediaStream([e.track]);
+    video.play().catch(done);
+    callback=video.requestVideoFrameCallback(next);
+  };
+  signal.addEventListener('abort',done,{once:true});
+  const post=new AbortController();
+  try{
+    const rx=pc.addTransceiver('video',{direction:'recvonly'});
+    const h264=RTCRtpReceiver.getCapabilities('video').codecs.filter(c=>
+      c.mimeType.toLowerCase()==='video/h264'&&/packetization-mode=1/.test(c.sdpFmtpLine));
+    if(!h264.length||!rx.setCodecPreferences)return;
+    h264.sort((a,b)=>Number(/profile-level-id=42e0/i.test(b.sdpFmtpLine))-Number(/profile-level-id=42e0/i.test(a.sdpFmtpLine)));
+    rx.setCodecPreferences(h264);
+    if('jitterBufferTarget' in rx.receiver)rx.receiver.jitterBufferTarget=0;
+    await pc.setLocalDescription(await pc.createOffer());
+    // Local host candidates only. The browser initiates ICE checks to the C4.
+    if(signal.aborted)return;
+    begin=performance.now();
+    watchdog(4500);
+    const reply=await Promise.race([ended,fetch('rtc',{method:'POST',cache:'no-store',signal:post.signal,
+      headers:{'Content-Type':'application/json','X-Monitor-View':'1','X-Monitor-Token':token},
+      body:JSON.stringify({sdp:pc.localDescription.sdp})})]);
+    if(!reply?.ok||signal.aborted)return;
+    await pc.setRemoteDescription(await reply.json());
+    watchdog(3000);
+    await ended;
+    return !!anchor;
+  }finally{
+    clearInterval(heartbeat);clearTimeout(timer);post.abort();signal.removeEventListener('abort',done);
+    if(callback!=null)video.cancelVideoFrameCallback(callback);
+    channel.onmessage=null;pc.ontrack=null;pc.close();
+    if(frame===video)hide('영상 재연결 중');
+    video.srcObject=null;
+  }
+}
 async function run(){
   if(active||document.hidden)return;
   active=true;
   const id=++generation;
   let streaming=typeof ReadableStream!=='undefined'&&typeof TextDecoder!=='undefined';
+  for(let attempt=0;attempt<2;attempt++){
+    const rtc=new AbortController();
+    pending=rtc;
+    let played=false;
+    try{played=await watchRTC(id,rtc.signal)}catch(e){console.warn('Falling back to HTTP preview',e)}
+    if(generation!==id)return;
+    if(!played)break;
+  }
   let compactUntil=0, failures=0;
   while(generation===id){
     const begin=performance.now(), controller=new AbortController();

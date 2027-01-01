@@ -16,6 +16,7 @@ from collections import deque
 PAIR = Path("/dev/shm/kyd-monitor-pair")
 PAIRED = Path("/data/.kyd-drive-monitor")
 PERIOD = 0.1
+RTC_PERIOD = 1 / 20
 MAX_AGE = 0.25
 # Model coordinates start at the camera, but the front bumper is what stops at the line.
 # Estimate (m) for a mount at the top of the IONIQ 5 PE windshield, rounded up: too small draws the line too near.
@@ -160,6 +161,7 @@ class ScreenCapture:
     self.braking = Braking()
     self.telemetry_retry = 0.
     self.active_until = 0.
+    self.rtc_due = self.last_stamp = 0.
 
   def capture(self, view, rect, sm, screen, alert):
     now = time.monotonic()
@@ -174,11 +176,19 @@ class ScreenCapture:
         if len(request) != HEADER.size:
           return
         started, length = HEADER.unpack(request)
-        if length or not 0 <= now - started < .22 or view.frame is None or view.client is None:
+        # Negative request time selects native WebRTC capture. A completed slot
+        # always carries the positive camera timestamp, as in the HTTP protocol.
+        rtc = started < 0
+        if length or not 0 <= now - abs(started) < .22 or view.frame is None or view.client is None:
           return
         self.active_until = now + .5
         stamp = view.client.timestamp_eof * 1e-9
         if not 0 <= now - stamp < MAX_AGE:
+          if rtc:
+            self.due = now
+          return
+        if rtc and (stamp <= self.last_stamp or now < self.rtc_due):
+          self.due = now
           return
         rgba = screen()
         w, h = SIZE
@@ -198,7 +208,13 @@ class ScreenCapture:
         meta = json.dumps(info, allow_nan=False).encode()
         if f.write(meta) == len(meta) and f.write(memoryview(rgba).cast('B')) == w*h*4:
           os.pwrite(f.fileno(), HEADER.pack(stamp, len(meta)), 0)
-          self.due = now + PERIOD - .012
+          self.last_stamp = stamp
+          if rtc:
+            # Anchor deadlines to prevent display refresh jitter from accumulating.
+            self.rtc_due = max(self.rtc_due + RTC_PERIOD, now + RTC_PERIOD - .008)
+            self.due = self.rtc_due
+          else:
+            self.due = now + PERIOD - .012
     except (FileNotFoundError, BlockingIOError):
       # A viewer can reconnect between captures. Only poll slowly when idle.
       self.due = now if now < self.active_until else now + .09
@@ -228,7 +244,7 @@ class Preview:
   def __init__(self):
     self.lock = threading.Lock()
 
-  def get(self, after, compact=False):
+  def get(self, after, compact=False, *, screen=None):
     import fcntl
     if not self.lock.acquire(False):
       return None
@@ -237,7 +253,7 @@ class Preview:
       with open(os.open(SLOT, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600), 'r+b', buffering=0) as f:
         try:
           f.truncate(0)
-          f.write(HEADER.pack(start, 0))
+          f.write(HEADER.pack(start if screen is None else -start, 0))
           while time.monotonic() - start < .23:
             time.sleep(.006)
             stamp, length = HEADER.unpack(os.pread(f.fileno(), HEADER.size, 0))
@@ -248,6 +264,10 @@ class Preview:
               return None
             info = json.loads(f.read(length))
             w, h = SIZE
+            if screen is not None:
+              if f.readinto(screen) != w*h*4 or time.monotonic() - stamp >= MAX_AGE:
+                return None
+              return stamp, info
             raw = f.read(w*h*4)
             if len(raw) != w*h*4:
               return None
@@ -289,6 +309,15 @@ def register(app):
     # Cumulative server time keeps network backlog visible to the client.
     meta = json.dumps(dict(info, age=math.ceil(age*1000), wait=math.floor((now-start)*1000)), allow_nan=False)
     return stamp, meta, data
+
+  @app.post('/monitor/rtc')
+  def negotiate():
+    if not direct_view(request) and not previously_paired(request.headers.get('X-Monitor-Token', '')):
+      return '', 403
+    if not request.is_json or not 0 < (request.content_length or 0) <= 65536:
+      return '', 400
+    from openpilot.selfdrive.kisapilot.monitor_rtc import answer
+    return answer(request.get_json(), request.environ["werkzeug.socket"].getsockname()[0], request.remote_addr, preview)
 
   @app.get('/monitor/frame')
   @app.get('/monitor/stream')
