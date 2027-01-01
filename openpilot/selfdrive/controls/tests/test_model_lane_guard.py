@@ -30,6 +30,29 @@ class TestLaneCurveExitGuard(unittest.TestCase):
   def sample(self, stamp, fresh=True):
     return self.guard.limit(self.model, self.plan, self.cs, stamp, fresh=fresh, camera_offset=0.)
 
+  def test_sustained_bend_needs_measured_and_predicted_inside_error(self):
+    for side in (1, -1):
+      self.setup_bend(side)
+      self.cs.leftBlindspot = self.cs.rightBlindspot = False
+      x = np.linspace(0., 40., 33)
+      y = side*.0014*x*x
+      self.model.position = NS(x=x, y=y)
+      self.model.laneLines = [NS(x=x, y=y+delta-side*.28) for delta in (-4.,-1.4,1.4,4.)]
+      self.model.action.desiredCurvature = side*.0025
+      self.plan = NS(mpcSolutionValid=True, useLaneLines=True, lProb=.95, rProb=.95,
+                     curvatures=side*np.linspace(.002, .0028, 9), dPathPoints=y-side*.32, position=NS(x=x,y=y))
+      for _ in range(10):
+        self.assertIsNone(self.sample(0.))
+      for i in range(1, 15):
+        limit = self.sample(i*.05)
+      self.assertEqual(limit, (side, .002, 1., .10))
+      for obj, attr, value in ((self.cs,'leftBlindspot',True), (self.cs,'steeringPressed',True),
+                               (self.plan,'useLaneLines',False), (self.plan,'rProb',.5),
+                               (self.plan,'position',NS(x=x,y=y-side*.28)), (self.plan,'dPathPoints',y)):
+        with patch.object(obj, attr, value):
+          for i in range(20):
+            self.assertIsNone(self.sample(1.+i*.05))
+
   def test_mirrored_exit_requires_distinct_frames_and_agreeing_previews(self):
     for side in (-1, 1):
       self.setup_bend(side)

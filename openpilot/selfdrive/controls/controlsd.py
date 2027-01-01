@@ -39,7 +39,10 @@ ACTUATOR_FIELDS = tuple(car.CarControl.Actuators.schema.fields.keys())
 
 def lane_curve_command(CP, v_ego, psis, curvatures, distances, actuator_delay,
                        smoothing_seconds, previous_curvature, steering_pressed, *, exit_limit=None, use_mpc_preview=False):
-  use_mpc_preview = use_mpc_preview and not steering_pressed and exit_limit is None
+  # Keep the normal delay compensation for tracking. Only the existing
+  # curve-exit limits replace it.
+  tracking = exit_limit is not None and len(exit_limit) == 4
+  use_mpc_preview = use_mpc_preview and not steering_pressed and (exit_limit is None or tracking)
   # Preview compensation must use the same smoothing time as the final filter.
   curvature = get_lag_adjusted_curvature(CP, v_ego, psis, curvatures,
                                         actuator_delay + smoothing_seconds, distances, use_mpc_preview)
@@ -54,10 +57,11 @@ def lane_curve_command(CP, v_ego, psis, curvatures, distances, actuator_delay,
                                           actuator_delay + tau, distances, use_mpc_preview)
   # KYD: limit the unfiltered request once, before smoothing and normal jerk limits.
   if exit_limit is not None:
-    side, remaining_turn, strength = exit_limit
+    side, remaining_turn, strength = exit_limit[:3]
+    max_accel_change = exit_limit[3] if tracking else .65
     excess = side * curvature - remaining_turn
     if excess > 0.:
-      curvature -= side * strength * min(excess, .65 / v_ego**2)
+      curvature -= side * strength * min(excess, max_accel_change / v_ego**2)
   alpha = 1 - np.exp(-DT_CTRL / tau) if tau > 0 else 1.0
   return float(alpha * curvature + (1 - alpha) * previous_curvature), tau
 

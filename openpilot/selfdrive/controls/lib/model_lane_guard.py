@@ -17,6 +17,7 @@ class LaneCurveExitGuard:
   def reset(self):
     self._reset_inside()
     self._reset_geometry()
+    self.tracking_since = None
 
   def _reset_inside(self):
     self.side = 0
@@ -68,6 +69,38 @@ class LaneCurveExitGuard:
     fade = float(np.clip((.28-(stamp-self.geometry_seen))/.16, 0., 1.))
     return side, max(floor, self.geometry_floor), self.geometry_strength*fade
 
+  def _tracking_limit(self, model, plan, cs, stamp, side, initial, preview, action, offset, clearance, prob, std, camera_offset):
+    # On a sustained bend the delayed curvature can miss the MPC's early
+    # correction. Require the solved path itself to remain inside both the
+    # lane centre and the requested path before retaining that correction.
+    if (not getattr(plan, 'useLaneLines', False) or not 10. <= cs.vEgo <= 22. or
+        not .0012 <= initial <= .0045 or not initial < preview <= initial+.0015 or
+        not 0. < action <= preview+.0003 or offset <= .12 or clearance >= 1.32 or
+        prob < .8 or std > .20 or not (plan.lProb >= .75 and plan.rProb >= .75) or
+        cs.leftBlindspot or cs.rightBlindspot):
+      self.tracking_since = None
+      return None
+    stations = np.array([0., .3, .6])*cs.vEgo
+    try:
+      left, right = (LanePositionGuard.sample(model.laneLines[i], stations)+camera_offset for i in (1, 2))
+      solved = LanePositionGuard.sample(plan.position, stations)
+      target = LanePositionGuard.sample_path(model.position.x, plan.dPathPoints, stations)
+    except (AttributeError, TypeError, ValueError):
+      self.tracking_since = None
+      return None
+    widths = right-left
+    inside = side*(solved-.5*(left+right))
+    if (min(widths) < 2.55 or max(widths) > 3.6 or np.ptp(widths) > .25 or
+        min(inside) <= .10 or min(side*(solved-target)) <= .12 or
+        min(target-left if side > 0 else right-target) < 1.2):
+      self.tracking_since = None
+      return None
+    if self.tracking_since is None or self.tracking_side != side or not 0. <= stamp-self.tracking_last <= .15:
+      self.tracking_since = stamp
+    self.tracking_side, self.tracking_last = side, stamp
+    strength = min(1., (stamp-self.tracking_since-.15)/.45, (min(inside)-.10)/.13)
+    return (side, initial, strength, .10) if strength > 0. else None
+
   def limit(self, model, plan, cs, stamp, *, fresh, camera_offset):
     if (not fresh or not plan.mpcSolutionValid or not 8. <= cs.vEgo <= 35. or
         cs.steeringPressed or cs.leftBlinker or cs.rightBlinker or
@@ -100,10 +133,12 @@ class LaneCurveExitGuard:
 
     geometry = self._geometry_limit(model, side, abs(initial), preview, action, offset, path_inside,
                                     cs.vEgo, stamp, prob, std)
+    tracking = self._tracking_limit(model, plan, cs, stamp, side, abs(initial), preview, action, offset,
+                                    clearance, prob, std, camera_offset)
     if (std >= .35 or clearance >= 1.35 or offset <= .10 or path_inside < .10 or
         abs(initial) < .0012 or max(preview, action) >= abs(initial)-.0003):
       self._reset_inside()
-      return geometry
+      return geometry if geometry is not None else tracking
 
     if side != self.side or self.last_seen is None or not 0. <= stamp-self.last_seen <= .65:
       self._reset_inside()
@@ -319,7 +354,11 @@ class LanePositionGuard:
 
   @staticmethod
   def sample(path, stations):
-    x, y = np.asarray(path.x, dtype=float), np.asarray(path.y, dtype=float)
+    return LanePositionGuard.sample_path(path.x, path.y, stations)
+
+  @staticmethod
+  def sample_path(x, y, stations):
+    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
     reach = np.flatnonzero(x >= stations[-1])
     if len(x) < 8 or len(x) != len(y) or not len(reach) or x[0] > .5:
       raise ValueError('incomplete local path')
